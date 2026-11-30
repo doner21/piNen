@@ -207,4 +207,4 @@ function readCalls(file) {
     for (const directory of extraWorkspaces) fs.rmSync(directory, { recursive: true, force: true });
     fs.rmSync(runRoot, { recursive: true, force: true });
   }
-})().catch((error) => { console.error(error); process.exit(1); });
+})().catch((error) => { console.error(error); process.exitCode = 1; });

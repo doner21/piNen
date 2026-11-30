@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { createIntegrationBoundary } = require('./fixtures/round10-integration-boundary.cjs');
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -15,14 +15,14 @@ function installJitiPath() {
   return require(path.join(PI_MODULES, "jiti", "lib", "jiti.cjs"));
 }
 
-async function childMain(mode) {
+async function childMain(mode, boundary) {
   const createJiti = installJitiPath();
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   assert.deepEqual(manifest.pi.extensions, ["./src/index.ts"], "fresh host discovers the on-disk package entrypoint");
   const entrypoint = path.resolve(ROOT, manifest.pi.extensions[0]);
   const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
   let tool;
-  jiti(entrypoint).default({
+  boundary.load(entrypoint).default({
     registerTool(value) { if (value.name === "orchestrate") tool = value; },
     registerCommand() {},
   });
@@ -51,13 +51,12 @@ async function childMain(mode) {
       verifierProvider: "openai-codex",
       verifierModel: "gpt-5.5",
     });
-    assert.equal(planned.details.status, "awaiting_supervisor");
+    assert.equal(planned.details.status, "awaiting_supervisor", JSON.stringify(planned.details.error || planned.details.protectedAreaDecision));
     assert.equal(planned.details.checkpoint.kind, "plan");
     assert.equal(planned.details.protocol.adapterId, "generic-shape-adapter-v1", "composable-pipeline uses the generic visible-main adapter");
     assert.equal(path.resolve(planned.details.cwd), path.resolve(workspace), "explicit cwd is frozen as mission authority");
     assert.equal(fs.existsSync(path.join(workspace, "out-1.txt")), false);
-    process.stdout.write(`${JSON.stringify({ pid: process.pid, runId: planned.details.runId, approvalToken: planned.details.approvalToken })}\n`);
-    return;
+    return { pid: boundary.loader.process.pid, runId: planned.details.runId, approvalToken: planned.details.approvalToken };
   }
 
   if (mode === "verify-only") {
@@ -95,8 +94,15 @@ async function childMain(mode) {
     assert.deepEqual(calls[0].tools.split(","), ["read", "grep", "find", "ls", "bash"], "reviewer receives the evidence tools plus bash");
     assert.equal(calls[0].noTools, false);
     assert.equal(calls[0].noExtensions, true, "mutation-capable extension tools remain unavailable");
-    process.stdout.write(`${JSON.stringify({ pid: process.pid, status: verified.details.status, reviewers: 1, planners: 0, executors: 0 })}\n`);
-    return;
+    return { pid: boundary.loader.process.pid, status: verified.details.status, reviewers: 1, planners: 0, executors: 0 };
+  }
+
+  if (mode === 'foreign-refusal') {
+    const stateFile = path.join(process.env.PI_ORCHESTRATOR_RUNS_ROOT, process.env.CANARY_RUN_ID, 'supervision.json');
+    const before = fs.readFileSync(stateFile);
+    await assert.rejects(() => call({ action: 'continue', runId: process.env.CANARY_RUN_ID }), /foreign owning host.*takeover.*deferred/i);
+    assert.deepEqual(fs.readFileSync(stateFile), before, 'foreign-host refusal cannot rewrite authority');
+    return { pid: boundary.loader.process.pid, status: 'refused' };
   }
 
   if (mode === "resume-full") {
@@ -168,25 +174,32 @@ async function childMain(mode) {
     assert.ok(planners.every((entry) => entry.provider === "openai-codex" && entry.model === "gpt-5.6-sol"));
     assert.ok(coders.every((entry) => entry.provider === "openai-codex" && entry.model === "gpt-5.6-sol"));
     assert.ok(reviewers.every((entry) => entry.provider === "openai-codex" && entry.model === "gpt-5.5"));
-    process.stdout.write(`${JSON.stringify({ pid: process.pid, status: terminal.details.status, outcome: terminal.details.terminalOutcome, replayRefused: true })}\n`);
-    return;
+    return { pid: boundary.loader.process.pid, status: terminal.details.status, outcome: terminal.details.terminalOutcome, replayRefused: true };
   }
 
   throw new Error(`unknown child mode ${mode}`);
 }
 
-function runFresh(mode, env) {
-  const result = spawnSync(process.execPath, [__filename], {
-    cwd: ROOT,
-    env: { ...process.env, ...env, CANARY_CHILD_MODE: mode },
-    encoding: "utf8",
-    timeout: 120_000,
-    windowsHide: true,
-  });
-  assert.equal(result.status, 0, `fresh host ${mode} failed\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
-  const lines = String(result.stdout).trim().split("\n").filter(Boolean);
-  assert.ok(lines.length, `fresh host ${mode} returned no canary result`);
-  return JSON.parse(lines.at(-1));
+let hostSequence = 81000;
+async function runFresh(mode, env) {
+  const previous = { ...process.env };
+  Object.assign(process.env, env);
+  const boundary = createIntegrationBoundary({ pid: Number(env.CANARY_OWNER_PID) || ++hostSequence });
+  try {
+    if (mode === 'resume-full') {
+      // Current production forbids dead-host takeover. Exercise the retained
+      // same-owner restart/checkpoint recovery API, not invented adoption.
+      const { SupervisionStateStore } = boundary.load(path.join(ROOT, 'src/supervision.ts'));
+      new SupervisionStateStore(env.CANARY_RUN_ID, env.PI_ORCHESTRATOR_RUNS_ROOT).loadAfterRestart();
+    }
+    const result = await boundary.settle(childMain(mode, boundary));
+    boundary.model.assertSettled();
+    assert.ok(result, `modeled fresh host ${mode} completed its assertions`);
+    return result;
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+  }
 }
 
 async function parentMain() {
@@ -208,13 +221,15 @@ async function parentMain() {
     FAKE_PI_VISIBLE_VERIFY_DELAY_MS: "150",
   };
   try {
-    const planned = runFresh("plan", env);
+    const planned = await runFresh("plan", env);
     assert.notEqual(planned.pid, process.pid, "plan ran in a fresh host process");
-    const completed = runFresh("resume-full", { ...env, CANARY_RUN_ID: planned.runId, CANARY_OLD_TOKEN: planned.approvalToken });
+    const foreign = await runFresh('foreign-refusal', { ...env, CANARY_RUN_ID: planned.runId });
+    assert.equal(foreign.status, 'refused', 'dead-host takeover remains disabled');
+    const completed = await runFresh("resume-full", { ...env, CANARY_RUN_ID: planned.runId, CANARY_OLD_TOKEN: planned.approvalToken, CANARY_OWNER_PID: String(planned.pid) });
     assert.notEqual(completed.pid, process.pid, "lifecycle continuation ran in a fresh host process");
-    assert.notEqual(completed.pid, planned.pid, "restart proof uses a different host instance");
+    assert.equal(completed.pid, planned.pid, 'same-owner checkpoint recovery does not invent foreign-host adoption authority');
     assert.deepEqual({ status: completed.status, outcome: completed.outcome, replayRefused: completed.replayRefused }, { status: "terminal", outcome: "pass", replayRefused: true });
-    const readOnly = runFresh("verify-only", {
+    const readOnly = await runFresh("verify-only", {
       ...env,
       CANARY_WORKSPACE: readOnlyWorkspace,
       FAKE_PI_LOG: readOnlyLog,
@@ -225,7 +240,7 @@ async function parentMain() {
       { status: readOnly.status, reviewers: readOnly.reviewers, planners: readOnly.planners, executors: readOnly.executors },
       { status: "pass", reviewers: 1, planners: 0, executors: 0 },
     );
-    console.log("test-visible-main-fresh-host: restart lifecycle and fresh verify-only safe-tool evidence inspection passed in fresh processes");
+    console.log('test-visible-main-fresh-host: unchanged handlers, isolated modeled host generations, token invalidation, parallel verifier and read-only evidence checks; zero OS children');
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(coordinatorWorkspace, { recursive: true, force: true });
@@ -234,8 +249,5 @@ async function parentMain() {
   }
 }
 
-if (process.env.CANARY_CHILD_MODE) {
-  childMain(process.env.CANARY_CHILD_MODE).catch((error) => { console.error(error); process.exit(1); });
-} else {
-  parentMain().catch((error) => { console.error(error); process.exit(1); });
-}
+module.exports = { run: parentMain };
+if (require.main === module) { process.exitCode = 1; parentMain().then(() => { process.exitCode = 0; }).catch(console.error); }

@@ -142,6 +142,29 @@ test('environment removes worker/session inheritance, preserves normal config', 
  assert.equal(env.PI_WINDOW_CONFIG, 'local-config');
  for (const key of ['PI_MODEL', 'PI_PROVIDER', 'PI_REASONING_LEVEL', 'PI_SESSION_ID', 'PI_SESSION_FILE', 'PI_CODING_AGENT_SESSION_DIR', 'WT_SESSION', 'PI_WINDOW_REQUEST', 'PI_PARENT_SESSION']) assert.equal(env[key], undefined);
 });
+test('new-window credentials, context and mutable agent state are private copies, never inherited sessions', async () => fixture(async c => {
+ const agentDir=path.join(c.base,'agent'), folder=path.join(c.home,'existing');
+ await fs.mkdir(agentDir); await fs.mkdir(folder);
+ const contents={'settings.json':'{"defaultProvider":"fixture","defaultModel":"usual"}','auth.json':'{"fixture":{"type":"api_key","key":"not-a-credential"}}','AGENTS.md':'Usual context.','session.jsonl':'private parent conversation','router-control.json':'operator authority'};
+ for(const [name,text] of Object.entries(contents)) await fs.writeFile(path.join(agentDir,name),text);
+ const before={}; for(const name of Object.keys(contents)) {const st=await fs.stat(path.join(agentDir,name));before[name]={text:contents[name],mtime:st.mtimeMs,ctime:st.ctimeMs};}
+ await w.openWindow({mode:'open',target:folder}, {...c,agentDir,piCli:path.join(c.base,'cli.js')},  {launch:async spec=>{
+  const request=JSON.parse(await fs.readFile(spec.requestFile,'utf8'));
+  assert.notEqual(request.agentDir,agentDir); assert.equal(request.resourceAgentDir,agentDir);
+  assert.ok(w.inside(request.launchDir,request.agentDir));
+  assert.deepEqual((await fs.readdir(request.agentDir)).sort(),['AGENTS.md','auth.json','settings.json','window.json']);
+  const childConfig=await w.loadConfig({PI_CODING_AGENT_DIR:request.agentDir});
+  assert.equal(childConfig.agentDir,agentDir);assert.equal(childConfig.telegramExtension,path.join(agentDir,'extensions','telegram-pi','index.ts'));
+  for(const name of ['AGENTS.md','auth.json','settings.json']) {
+   const original=await fs.stat(path.join(agentDir,name)),copy=await fs.stat(path.join(request.agentDir,name));
+   assert.notEqual(original.ino,copy.ino,'copies have independent file identities');
+   await fs.writeFile(path.join(request.agentDir,name),'private mutation');
+  }
+  await w.publishReady(request,{topic:42,label:'existing'});
+ }});
+ const after={};for(const name of Object.keys(contents)){const st=await fs.stat(path.join(agentDir,name));after[name]={text:await fs.readFile(path.join(agentDir,name),'utf8'),mtime:st.mtimeMs,ctime:st.ctimeMs};}
+ assert.deepEqual(after,before);assert.deepEqual(await fs.readdir(folder),[]);
+}));
 test('Windows Terminal command delimiters in paths refuse before effects', async () => fixture(async c => {
  const folder = path.join(c.home, 'folder;new-tab'); await fs.mkdir(folder); let launched = false;
  await assert.rejects(w.openWindow({ mode: 'open', target: folder }, c, { launch: async () => { launched = true; throw Error('unsafe transport'); } }), /delimiter/);

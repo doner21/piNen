@@ -51,7 +51,7 @@ import {
   type GenericSupervisionRuntime,
   type SupervisionRunState,
 } from "./supervision";
-import { captureContentSignatureSnapshot } from "./write-set";
+import { captureRunContentSnapshot as captureContentSignatureSnapshot } from "./write-set";
 
 export const ADAPTIVE_SUPERVISION_V1_FEATURE_FLAG = "PI_ORCHESTRATOR_ADAPTIVE_SUPERVISION_V1" as const;
 export type AdaptiveSupervisionV1Mode = "off" | "fixture-v1";

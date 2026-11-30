@@ -527,5 +527,5 @@ function testDriftInspectionAndVerificationBounds() {
   console.log("test-visible-main-supervision: all scenarios passed");
 })().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

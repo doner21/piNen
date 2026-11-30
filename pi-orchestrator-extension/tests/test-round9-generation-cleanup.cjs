@@ -86,10 +86,13 @@ function commandProofs(base){const dir=path.join(base,'command-proofs');if(fs.ex
 const statuses=[],pending=[];
 // Wrapper environments are siblings under coordinator/tests, not necessarily
 // siblings of this nested owned scratch. Use the already retained exact paths.
-const environmentParent=path.dirname(process.env.ROUND9_OWNED_RUNTIME);
-// Include focused commands in this same owned scratch as well as manifest
-// commands. Each start record is containment-checked below; no PID/name waiver.
-const environmentDirs=[...new Set([...(selectedEnvironments??[]),...fs.readdirSync(environmentParent).filter(n=>n.startsWith('environment-')).map(n=>path.join(environmentParent,n))])];
+const focusedFile=path.join(scratch,'focused-environments.json');
+const focusedEnvironments=fs.existsSync(focusedFile)?attempt('qualification','focused_environment_registry_invalid',()=>{
+ const entries=JSON.parse(fs.readFileSync(focusedFile));assert.ok(Array.isArray(entries));
+ return entries.map(require('../tools/qualification-roots.cjs').ownedRuntime);
+}):[];
+// Discovery is explicit, not a scan of older attempts or the wider test tree.
+const environmentDirs=[...new Set([...(selectedEnvironments??[]),...(focusedEnvironments??[])])];
 for(const dir of environmentDirs){attempt('unknown','environment_evidence_unavailable',()=>{const start=path.join(dir,'started.public.json');if(selectedEnvironments?.has(path.resolve(dir)))assert.ok(fs.existsSync(start),'expected wrapper start evidence missing');if(!fs.existsSync(start))return;const started=JSON.parse(fs.readFileSync(start)),rel=path.relative(scratch,started.cwd);if(rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel)||started.pid===process.pid)return;
  commandProofs(dir);
  const checkerProof=path.join(dir,'cleanup-observed.json');if(fs.existsSync(checkerProof))walk(dir);
@@ -167,7 +170,7 @@ console.log('PASS current-source equality and independent cleanup of '+pids.size
 
 async function exerciseFailures(){
  const cp=require('node:child_process'),crypto=require('node:crypto'),ROOT=path.resolve(__dirname,'..'),parent=fs.realpathSync(process.argv[2]);
- const wrapper='C:/Users/you/pi-headless-runs/round9-final-task-bfe0e1c9-be36-4ac1-870e-bb14bd87234a/repair-after-review/coordinator/test-command.mjs';
+ const qualification=require('../tools/qualification-roots.cjs'),wrapper=qualification.wrapper;
  const preload=path.join(__dirname,'fixtures/round9-command-preload.cjs');
  const source=fs.readFileSync(__filename,'utf8'),files=require('node:vm').runInNewContext(source.match(/const files=(\[[^;]+\]);/)[1]);
  let owned=parent;while(!fs.existsSync(path.join(owned,'prepared.json'))){assert.notEqual(owned,path.dirname(owned));owned=path.dirname(owned);}
@@ -175,6 +178,7 @@ async function exerciseFailures(){
  for(const fault of ['source-mismatch','malformed-proof','malformed-proof-shape','missing-inventory','ambiguous-never-dispatched','present-unknown','command-failure','survivor']){
   const scratch=path.join(base,'c-'+crypto.randomBytes(4).toString('hex'));fs.mkdirSync(scratch);fs.mkdirSync(path.join(scratch,'runs'));fs.mkdirSync(path.join(scratch,'copy'));
   for(const relative of files){const dest=path.join(scratch,'copy',relative);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.copyFileSync(path.join(path.dirname(ROOT),relative),dest);}
+  fs.writeFileSync(path.join(scratch,'qualification-roots.json'),JSON.stringify(qualification));
   fs.writeFileSync(path.join(scratch,'prepared.json'),JSON.stringify({candidate:path.dirname(ROOT)}));
   if(fault==='source-mismatch')fs.appendFileSync(path.join(scratch,'copy',files[0]),'\n// mismatch fixture\n');
   let helper,helperClosed;
@@ -188,8 +192,8 @@ async function exerciseFailures(){
    if(fault==='present-unknown')fs.writeFileSync(path.join(scratch,'runs','phase-fixture.result.json'),JSON.stringify({kind:'subagent-phase-result',status:'complete',processTree:{rootPid:proof.testIdentity.pid,rootBorn:proof.testIdentity.born,members:[proof.testIdentity],unknown:['fixture_unresolved_creator']}}));
    if(fault==='command-failure'){fs.mkdirSync(path.join(scratch,'aggregate'));fs.writeFileSync(path.join(scratch,'aggregate','expected-commands.json'),JSON.stringify({runRoot:path.join(scratch,'runs'),aggregateEnvironment:process.env.ROUND9_OWNED_RUNTIME,commands:[{name:'failed-command'}]}));fs.writeFileSync(path.join(scratch,'aggregate','command-coverage.json'),'[]');}
    if(fault==='source-mismatch'){
-    for(const relative of ['tools/check-round9.cjs','tools/round9-runtime.cjs','tests/fixtures/round9-command-proof.cjs','src/streaming-redactor.cjs']){const dest=path.join(scratch,'copy/pi-orchestrator-extension',relative);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.copyFileSync(path.join(ROOT,relative),dest);}
-    const aggregate=cp.spawn(process.execPath,[wrapper,'--cwd',scratch,'--',process.execPath,'--require',preload,path.join(scratch,'copy/pi-orchestrator-extension/tools/check-round9.cjs'),scratch,path.dirname(ROOT),require('../tools/round9-runtime.cjs').frozen,'C:/Users/you/pi-headless-runs/round9-final-task-bfe0e1c9-be36-4ac1-870e-bb14bd87234a/repair-after-review/inputs'],{stdio:['ignore','pipe','pipe'],windowsHide:true});aggregate.stdout.resume();aggregate.stderr.resume();await new Promise(resolve=>aggregate.once('close',resolve));
+    for(const relative of ['tools/check-round9.cjs','tools/round9-runtime.cjs','tools/qualification-roots.cjs','tests/fixtures/round9-command-proof.cjs','src/streaming-redactor.cjs']){const dest=path.join(scratch,'copy/pi-orchestrator-extension',relative);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.copyFileSync(path.join(ROOT,relative),dest);}
+    const aggregate=cp.spawn(process.execPath,[wrapper,'--cwd',scratch,'--',process.execPath,'--require',preload,path.join(scratch,'copy/pi-orchestrator-extension/tools/check-round9.cjs'),scratch,path.dirname(ROOT),qualification.frozen,qualification.inputs],{stdio:['ignore','pipe','pipe'],windowsHide:true});aggregate.stdout.resume();aggregate.stderr.resume();await new Promise(resolve=>aggregate.once('close',resolve));
     const result=JSON.parse(fs.readFileSync(path.join(scratch,'aggregate/results.json')));assert.equal(result.sourceEquality,false,'actual aggregate source failure is retained');const manifest=JSON.parse(fs.readFileSync(path.join(scratch,'aggregate/expected-commands.json')));assert.ok(fs.existsSync(path.join(manifest.runRoot,'process-proof.json')),'actual aggregate finally retains independent inventory despite source failure');
    }
    const child=cp.spawn(process.execPath,[wrapper,'--cwd',scratch,'--',process.execPath,'--require',preload,__filename,scratch,'--outside'],{stdio:['ignore','pipe','pipe'],windowsHide:true});let marker='',env;child.stdout.on('data',chunk=>{marker=(marker+chunk).slice(-4096);env??=marker.match(/TEST_ENVIRONMENT ([^\r\n]+)/)?.[1];});child.stderr.resume();const ended=await new Promise(resolve=>child.once('close',(code,signal)=>resolve({code,signal})));

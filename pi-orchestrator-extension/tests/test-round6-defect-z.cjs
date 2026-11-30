@@ -5,6 +5,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
+const scheduler = require('./fixtures/round10-scheduler-boundary.cjs').createSchedulerBoundary();
+const { Date } = scheduler.globals;
 
 const ROOT = path.resolve(__dirname, "..");
 const previous = {
@@ -15,18 +17,8 @@ const piModules = path.join(ROOT, "node_modules", "@earendil-works", "pi-coding-
 process.env.NODE_PATH = [piModules, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
 Module._initPaths();
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(predicate, label, timeoutMs = 2500) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await sleep(15);
-  }
-  throw new Error(`Timed out waiting for ${label}`);
-}
+const sleep = scheduler.advance;
+const waitFor = scheduler.until;
 
 function normalizedCwd(cwd) {
   const resolved = path.resolve(cwd);
@@ -119,7 +111,7 @@ function createHarness({ extension, cwd, sessionFile }) {
         timestamp: new Date(timestamp).toISOString(),
         message: { role: "user", content: [{ type: "text", text: message }], timestamp },
       });
-      setTimeout(() => { void emit("context", { messages: [entries.at(-1).message] }); }, 0);
+      scheduler.clock.setTimeout(() => { void emit("context", { messages: [entries.at(-1).message] }); }, 0);
     },
   };
 
@@ -154,7 +146,7 @@ function loadExtension(home) {
       typebox: stubs.typebox,
     },
   });
-  return jiti(path.join(ROOT, "..", "agent", "extensions", "agent-scheduler", "index.ts")).default;
+  return scheduler.load(path.join(ROOT, "..", "agent", "extensions", "agent-scheduler", "index.ts")).default;
 }
 
 async function runScenario(name, body) {
@@ -170,7 +162,7 @@ async function runScenario(name, body) {
   }
 }
 
-(async () => {
+async function run() {
   try {
     await runScenario("retarget", async ({ home, cwd, extension }) => {
       const oldSession = path.join(home, "sessions", "missing-old.jsonl");
@@ -373,7 +365,9 @@ async function runScenario(name, body) {
       else process.env[key] = value;
     }
   }
-})().catch((error) => {
+}
+module.exports = { run };
+if (require.main === module) run().catch((error) => {
   console.error(error?.stack || error);
   process.exitCode = 1;
 });

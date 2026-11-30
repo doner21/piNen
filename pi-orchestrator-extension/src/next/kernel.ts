@@ -79,7 +79,12 @@ export class RunKernel {
         : undefined;
 
     const append = (event: Omit<NewRunEvent, "runId">): ReturnType<KernelOptions["eventStore"]["append"]> => {
-      const stored = options.eventStore.append({ ...event, runId: options.runId });
+      let stored: RunEvent;
+      try { stored = options.eventStore.append({ ...event, runId: options.runId }); }
+      catch (error) {
+        try { options.onHostFailure?.(error); } catch { /* original storage failure remains primary */ }
+        throw error;
+      }
       options.onEvent?.(stored);
       return stored;
     };
@@ -1038,14 +1043,17 @@ function linkedAbortController(parent?: AbortSignal): AbortController {
 async function boundedMap<T, R>(items: T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
   let cursor = 0;
+  let failed = false, firstFailure: unknown;
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (true) {
+    while (!failed) {
       const index = cursor++;
       if (index >= items.length) return;
-      results[index] = await worker(items[index]);
+      try { results[index] = await worker(items[index]); }
+      catch (error) { if (!failed) firstFailure = error; failed = true; return; }
     }
   });
-  await Promise.all(runners);
+  await Promise.allSettled(runners);
+  if (failed) throw firstFailure;
   return results;
 }
 

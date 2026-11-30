@@ -4,10 +4,24 @@ const {compile,SCRATCH,substrate,ts,ROOT}=require('./test-2026-10-06-round7-work
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),assert=require('node:assert/strict'),{EventEmitter}=require('node:events');
 const load=require(path.join(ROOT,'node_modules/jiti'))(__filename,{interopDefault:true,fsCache:false});
 const judgment=load(path.join(ROOT,'src/judgment.ts')),capacity=load(path.join(ROOT,'src/executor-recovery/budget-estimator.ts'));
+const publications=load(path.join(ROOT,'src/host-publications.ts'));
+const sourceRequire=id=>id.startsWith('.')?load(path.join(ROOT,'src',id)):require(id);
+// Match the launcher's current private diagnostic closure without replacing
+// retry decisions. The shared compiler remains unchanged (see reporting47).
+function providerHealthBindings(){
+ const source=fs.readFileSync(path.join(ROOT,'src/substrate.ts'),'utf8'),ast=ts.createSourceFile('substrate.ts',source,ts.ScriptTarget.Latest,true);
+ const names=['providerHealthErrors','classifyProviderHealthError','withProviderHealthError'];
+ const declarations=names.map(name=>{const node=ast.statements.find(n=>n.name?.text===name||n.declarationList?.declarations.some(d=>d.name?.text===name));assert.ok(node);return node.getText(ast).replace(/^export\s+/,'');}).join('\n');
+ const ctx=vm.createContext({...judgment,Error,Date,Number,Object,WeakMap});
+ vm.runInContext(ts.transpileModule(declarations+';globalThis.bindings={'+names.join(',')+'};',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,ctx);
+ return ctx.bindings;
+}
+let completedCases=0,activeCase='setup',completed=false;
+process.once('beforeExit',()=>{if(!completed)console.error('LAUNCH_RETRY_EXECUTION_INCOMPLETE '+activeCase+' completed='+completedCases);});
 let restored=false,probes=0,kernel={rows:[]},onRestore=()=>{};
-const generation=vm.createContext({exports:{},process,structuredClone,require:id=>id==='node:child_process'?{spawnSync:()=>({status:kernel.error?1:0,signal:null,stdout:JSON.stringify(kernel.rows)})}:id==='./process-inventory.cjs'?require(path.join(ROOT,'src/process-inventory.cjs')):require(id)});
+const generation=vm.createContext({exports:{},process,structuredClone,require:id=>id==='node:child_process'?{spawnSync:()=>({status:kernel.error?1:0,signal:null,stdout:JSON.stringify(kernel.rows)})}:id==='./process-inventory.cjs'?require(path.join(ROOT,'src/process-inventory.cjs')):sourceRequire(id)});
 vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(ROOT,'src/process-generation.ts'),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,generation);
-const context=vm.createContext({exports:{},process,structuredClone,require:id=>id==='@earendil-works/pi-coding-agent'?{ModelRuntime:{create:async()=>({getModel:(provider,id)=>({provider,id}),completeSimple:async(_m,ctx)=>{probes++;onRestore();if(!restored)throw Error('not restored');return {stopReason:'stop',content:[{type:'text',text:ctx.messages[0].content.replace('Reply with exactly ','')}]};}})}}:id==='./run-state'?{atomicWriteJsonSync:(f,v)=>fs.writeFileSync(f,JSON.stringify(v))}:require(id)});
+const context=vm.createContext({exports:{},process,structuredClone,require:id=>id==='@earendil-works/pi-coding-agent'?{ModelRuntime:{create:async()=>({getModel:(provider,id)=>({provider,id}),completeSimple:async(_m,ctx)=>{probes++;onRestore();if(!restored)throw Error('not restored');return {stopReason:'stop',content:[{type:'text',text:ctx.messages[0].content.replace('Reply with exactly ','')}]};}})}}:id==='./run-state'?{atomicWriteJsonSync:(f,v)=>fs.writeFileSync(f,JSON.stringify(v))}:sourceRequire(id)});
 vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(ROOT,'src/infrastructure-retry.ts'),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,context);
 fs.writeFileSync(path.join(process.env.PI_CODING_AGENT_DIR,'auth.json'),JSON.stringify({'owner-provider':{type:'api_key',key:'offline-fixture'}}));
 async function exercise(relative,name,label){
@@ -19,7 +33,13 @@ async function exercise(relative,name,label){
  const next=()=>queue.length?Promise.resolve(queue.shift()):new Promise(resolve=>waiters.push(resolve));
  const deps={
   withInfrastructureRetry:context.exports.withInfrastructureRetry,
-  ...generation.exports,
+  ...judgment, ...providerHealthBindings(), Error,
+  ...generation.exports, ...publications,
+  writeJsonPublicationAtomic:(f,v)=>fs.writeFileSync(f,JSON.stringify(v)),
+  refreshLiveStatus(){},
+  mergeCommandTimes:load(path.join(ROOT,'src/command-times.ts')).mergeCommandTimes,
+  reduceSilenceAlarms:load(path.join(ROOT,'src/live-status.ts')).reduceSilenceAlarms,
+  PreflightOwnershipFence:substrate.PreflightOwnershipFence,
   truncateWithNotice:text=>text,
   isNoToolInfrastructureFailure:(f,t,c)=>{telemetry={complete:c,total:t.total,failures:f.length};return substrate.isNoToolInfrastructureFailure(f,t,c);},
   READ_ONLY_EVIDENCE_TOOLS:substrate.READ_ONLY_EVIDENCE_TOOLS,VERIFIER_EVIDENCE_TOOLS:substrate.VERIFIER_EVIDENCE_TOOLS,
@@ -42,7 +62,11 @@ async function exercise(relative,name,label){
   buildWindowsEpermSpawnAttempts:(command,args,options)=>{routes.push(args.filter(a=>!String(a).includes('system-prompt')));return [{command,args,options}];},
   emptyToolCallSummary:()=>({total:0,mutating:0,byTool:{}}),recordToolCall:(v,n)=>{v.total++;v.byTool[n]=(v.byTool[n]||0)+1;},
   ActionEvidenceCollector:class{observe(){}finalize(){return {entries:[]};}},
-  spawn(){launches++;kernel={rows:[{pid:44000+launches,parentPid:100,born:'2026-10-01T00:00:00.000Z'},{pid:45000+launches,parentPid:44000+launches,born:'2026-10-01T00:00:01.000Z'}]};if(launches>1&&mode.endsWith('publication-loss'))throw Error('UNEXPECTED_PUBLICATION_REDISPATCH');if(launches>3&&['policy-auth-policy','policy-auth-continue-policy'].includes(mode))throw Error('FOURTH_POLICY_LAUNCH');if(launches>1&&['nameless','variant','unknown-event','policy-incomplete','variant-auth-policy','auth-unrestored','auth-policy','policy-cap'].includes(mode))throw Error('UNEXPECTED_REDISPATCH');const child=new EventEmitter();child.pid=44000+launches;child.stdout=new EventEmitter();child.stderr=new EventEmitter();const reader=new EventEmitter();reader.close=()=>{};child.reader=reader;active=child;if(waiters.length)waiters.shift()(child);else queue.push(child);return child;},
+  spawn(){launches++;kernel={rows:[{pid:44000+launches,parentPid:100,born:'2026-10-01T00:00:00.000Z'},{pid:45000+launches,parentPid:44000+launches,born:'2026-10-01T00:00:01.000Z'}]};if(launches>1&&mode.endsWith('publication-loss'))throw Error('UNEXPECTED_PUBLICATION_REDISPATCH');if(launches>3&&['policy-auth-policy','policy-auth-continue-policy'].includes(mode))throw Error('FOURTH_POLICY_LAUNCH');if(launches>1&&['nameless','variant','unknown-event','policy-incomplete','variant-auth-policy','auth-unrestored','auth-policy','policy-cap'].includes(mode))throw Error('UNEXPECTED_REDISPATCH');const child=new EventEmitter();child.pid=44000+launches;child.stdout=new EventEmitter();child.stderr=new EventEmitter();const reader=new EventEmitter();reader.close=()=>{};child.reader=reader;active=child;return child;},
+  activateOwnedWorker(child){
+   assert.ok(child.reader.listenerCount('line')>0&&child.stderr.listenerCount('data')>0&&child.listenerCount('close')>0,'retry fixture waits for production collectors');
+   if(waiters.length)waiters.shift()(child);else queue.push(child);
+  },
   setTimeout:()=>({unref(){}}),setInterval:()=>({unref(){}}),clearTimeout(){},clearInterval(){},getPiChildFirstJsonTimeoutMs:()=>0,
   createInterface:()=>active.reader,isPiJsonProtocolEvent:e=>e?.type!=='unrecognized_fixture_event',acknowledgeNoOutputAlarm(){},optionalString:v=>typeof v==='string'?v:undefined,
   NO_OUTPUT_MONITOR_READY_MARKER:'FIXTURE_MONITOR_READY',NO_FORCE_KILL_GUARD_READY_MARKER:'FIXTURE_GUARD_READY',
@@ -115,4 +139,4 @@ async function exercise(relative,name,label){
  if(['auth-unrestored','auth-policy','policy-auth'].includes(mode))assert.ok(probes>0,'authentication requires independent restoration');
  console.log('PASS '+name+'/'+label);
 }
-(async()=>{let failures=0;try{for(const [file,name] of [['src/index.ts','runSubagent'],['src/substrate.ts','spawnSubagent']])for(const mode of ['policy','policy-incomplete','nameless','variant','unknown-event','auth-unrestored','auth-restored','policy-auth','policy-cap','auth-policy','variant-auth-policy','policy-auth-restored','auth-policy-restored','policy-auth-policy','policy-auth-continue-policy','policy-publication-loss','auth-publication-loss',...['survivors','unknown','missing','unbound','wrong-phase','wrong-task','copied','forged-clean','restoration-change','restoration-publication-change','admission-change','unproven-reuse','missed-parent','survivors-resume'].map(f=>'auth-restored:'+f),...['survivors','unknown','admission-change','survivors-resume'].map(f=>'policy:'+f),'policy-auth-restored:second-survivors','auth-policy-restored:second-survivors','policy-auth-restored:second-survivors-resume','auth-policy-restored:second-survivors-resume','auth-unrestored:unpinned-continue','preflight:typed']){try{await exercise(file,name,mode);}catch(error){failures++;console.error('RED '+name+'/'+mode+' '+error.name+' '+(error.code??'')+' '+String(error.message).split('\n')[0]);}}assert.equal(failures,0,'production retry checks failed');process.exitCode=0;}finally{fs.rmSync(SCRATCH,{recursive:true,force:true});}})().catch(()=>{console.error('LAUNCH_RETRY_CHECK_FAILED (safe labels only)');process.exitCode=1;});
+(async()=>{let failures=0;try{for(const [file,name] of [['src/index.ts','runSubagent'],['src/substrate.ts','spawnSubagent']])for(const mode of ['policy','policy-incomplete','nameless','variant','unknown-event','auth-unrestored','auth-restored','policy-auth','policy-cap','auth-policy','variant-auth-policy','policy-auth-restored','auth-policy-restored','policy-auth-policy','policy-auth-continue-policy','policy-publication-loss','auth-publication-loss',...['survivors','unknown','missing','unbound','wrong-phase','wrong-task','copied','forged-clean','restoration-change','restoration-publication-change','admission-change','unproven-reuse','missed-parent','survivors-resume'].map(f=>'auth-restored:'+f),...['survivors','unknown','admission-change','survivors-resume'].map(f=>'policy:'+f),'policy-auth-restored:second-survivors','auth-policy-restored:second-survivors','policy-auth-restored:second-survivors-resume','auth-policy-restored:second-survivors-resume','auth-unrestored:unpinned-continue','preflight:typed']){activeCase=name+'/'+mode;try{await exercise(file,name,mode);completedCases++;}catch(error){failures++;console.error('RED '+name+'/'+mode+' '+error.name+' '+(error.code??'')+' '+String(error.message).split('\n')[0]);}}assert.equal(failures,0,'production retry checks failed');assert.equal(completedCases,82,'every complete launcher/retry case reached');completed=true;process.exitCode=0;}finally{fs.rmSync(SCRATCH,{recursive:true,force:true});}})().catch(()=>{console.error('LAUNCH_RETRY_CHECK_FAILED (safe labels only)');process.exitCode=1;});

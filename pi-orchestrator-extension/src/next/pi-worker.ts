@@ -1,6 +1,10 @@
+import { sanitizeWorkerText } from "../streaming-redactor.cjs";
+import { cleanAttempt, type AdmissionContext } from "../run-admission";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
+const { sharedFailure } = createRequire(import.meta.url)("../../../agent/shared-login/presentation.cjs");
 
 import {
   SubagentDetachedError,
@@ -24,6 +28,8 @@ import type {
 import { HashWorkspaceObserver, type WorkspaceObserver, type WorkspaceSnapshot } from "./workspace-observer";
 
 export interface PiSubprocessWorkerOptions {
+  /** Required by start; inspect remains read-only without authority. */
+  admission?: (request: WorkerRequest) => AdmissionContext;
   agents: Map<string, AgentProfile>;
   allowLocalModel: boolean;
   inheritedModel?: { provider?: string; model?: string };
@@ -48,7 +54,6 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
     });
     if (options.runDirectory) {
       this.#workerDirectory = path.resolve(options.runDirectory, "workers");
-      mkdirSync(this.#workerDirectory, { recursive: true });
     }
   }
 
@@ -64,6 +69,9 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
   }
 
   async *start(request: WorkerRequest): AsyncIterable<WorkerEvent> {
+    const admission = this.#options.admission?.(request);
+    if (!admission) throw new Error("RUN_ADMISSION_CONTEXT_REQUIRED");
+    admission.store.assert(admission);
     const agent = request.phase.agent;
     if (!agent || request.phase.kind !== "agent") {
       yield { type: "failed", category: "capability-mismatch", message: "Pi adapter requires an agent phase contract" };
@@ -80,8 +88,9 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
       }
     }
 
-    const publication = this.#publicationFor(request.workerRunId);
-    yield { type: "started", workerRunId: request.workerRunId };
+    const publication = this.#publicationFor(request.workerRunId, true);
+    const precedingIds = new Set(admission.store.outcome().attempts.map(a => a.id));
+    let startPublished = false;
     const routes = [
       { provider: agent.provider, model: agent.model },
       ...(agent.fallbacks ?? []).map((route) => ({
@@ -96,6 +105,8 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
           agent.name,
           buildPiPhasePrompt(request),
           {
+            admission: { ...admission, operation: request.phase.id,
+              ...(request.attempt > 1 || routeIndex > 0 ? { entitlement: { kind: "retry" as const, key: request.phase.id, limit: Math.max(1, request.phase.retry.maxAttempts - 1 + (agent.fallbacks?.length ?? 0)) } } : {}) },
             agents: phaseAgentProfiles(this.#options.agents, agent.name, request.phase.access),
             cwd: request.workspaceRoot,
             allowLocalModel: this.#options.allowLocalModel,
@@ -119,6 +130,10 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
           },
         );
 
+        if (!startPublished) {
+          startPublished = true;
+          yield { type: "started", workerRunId: request.workerRunId };
+        }
         const effects = this.#observeAfter(request, before);
         this.#record(request.workerRunId, "completed", effects, { exitCode: result.exitCode, ...(publication ? { publication } : {}) });
         for (const effect of effects.mutations) yield { type: "effect", effect };
@@ -144,6 +159,12 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
         yield { type: "result", output: parsed.output, exitCode: result.exitCode ?? 0, ...(publication ? { publication } : {}) };
         return;
       } catch (error) {
+        const outcome = admission.store.outcome();
+        const last = outcome.attempts.filter(a => a.operation === request.phase.id && !precedingIds.has(a.id)).at(-1);
+        if (!startPublished && last?.creation === "root_observed") {
+          startPublished = true;
+          yield { type: "started", workerRunId: request.workerRunId };
+        }
         const effects = this.#observeAfter(request, before);
         if (error instanceof SubagentDetachedError) {
           const detachedPublication: WorkerPublication = {
@@ -183,10 +204,12 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
           };
           return;
         }
-        const classified = classifyPiWorkerError(error, request.signal);
-        const safeFallback = effects.status === "none"
-          && (classified.category === "provider-transient" || classified.category === "capability-mismatch")
-          && routeIndex + 1 < routes.length;
+        const provider = [...outcome.facts].reverse().find(f => f.attemptId === last?.id && f.kind === "provider" && f.code === "PROVIDER_DIAGNOSTIC")?.detail as { type?: string } | undefined;
+        const classified = last?.creation === "released_unknown" || last?.ownership === "unknown" && last.consumed
+          ? { category: "outcome-unknown" as const, message: "Physical creation/ownership remains UNKNOWN; inspect the run admission outcome." }
+          : classifyPiWorkerError(error, request.signal, provider);
+        const safeFallback = !outcome.stopped && outcome.durableRetention === "available" && !request.signal?.aborted && effects.status === "none" && last !== undefined && cleanAttempt(last) && last.model === "failure"
+          && ["network", "timeout", "not_found"].includes(provider?.type ?? "") && routeIndex + 1 < routes.length;
         if (safeFallback) {
           const nextRoute = routes[routeIndex + 1];
           this.#options.onProgress?.(
@@ -242,7 +265,7 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
         const memory = this.#inspections.get(workerRunId);
         return {
           workerRunId,
-          state: "completed",
+          state: memory?.state === "completed" ? "completed" : "unknown",
           effects: memory?.effects ?? { status: "unsupported", mutations: [] },
           output: parsed.output,
           exitCode: result.exitCode,
@@ -289,20 +312,9 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
       try {
         const manifest = readSurvivorManifest(publication);
         const withPid = { ...publication, pid: manifest.pid };
-        if (processIsAlive(manifest.pid)) {
-          return {
-            workerRunId,
-            state: "running",
-            effects: this.#inspections.get(workerRunId)?.effects ?? { status: "unsupported", mutations: [] },
-            publication: withPid,
-          };
-        }
         return {
-          workerRunId,
-          state: "failed",
-          effects: this.#inspections.get(workerRunId)?.effects ?? { status: "unsupported", mutations: [] },
-          publication: withPid,
-          error: "survivor process exited without publishing a durable result",
+          workerRunId, state: "unknown", effects: this.#inspections.get(workerRunId)?.effects ?? { status: "unsupported", mutations: [] },
+          publication: withPid, error: "Legacy survivor generation/ownership is unbound; inspection-only, no PID-only liveness or takeover inference.",
         };
       } catch (error) {
         return {
@@ -322,11 +334,11 @@ export class PiSubprocessWorkerAdapter implements WorkerAdapter {
     };
   }
 
-  #publicationFor(workerRunId: string): WorkerPublication | undefined {
+  #publicationFor(workerRunId: string, prepare = false): WorkerPublication | undefined {
     if (!this.#workerDirectory) return undefined;
     const key = createHash("sha256").update(workerRunId).digest("hex");
     const directory = path.join(this.#workerDirectory, key);
-    mkdirSync(directory, { recursive: true });
+    if (prepare) mkdirSync(directory, { recursive: true });
     return {
       manifestFile: path.join(directory, "survivor.manifest.json"),
       resultFile: path.join(directory, "result.json"),
@@ -428,15 +440,17 @@ function formatRoute(route: { provider?: string; model?: string }): string {
   return `${route.provider ?? "default"}/${route.model ?? "default"}`;
 }
 
-export function classifyPiWorkerError(error: unknown, signal?: AbortSignal): { category: FailureCategory; message: string } {
-  const message = error instanceof Error ? error.message : String(error);
+export function classifyPiWorkerError(error: unknown, signal?: AbortSignal, provider?: { type?: string }): { category: FailureCategory; message: string } {
+  const shared = sharedFailure(error);
+  if (shared) return { category: "launch-failure", message: shared };
+  const message = sanitizeWorkerText(error instanceof Error ? error.message : String(error));
   if (error instanceof SubagentDetachedError) return { category: "detached-survivor", message };
   if (error instanceof SubagentTerminalAmbiguousError) return { category: "candidate-result-preserved", message };
   if (signal?.aborted || /\baborted\b|\bcancelled\b/i.test(message)) return { category: "cancelled", message };
-  if (/\b402\b|insufficient balance|payment required|billing/i.test(message)) {
+  if (["not_found", "setting_refusal"].includes(provider?.type ?? "")) {
     return { category: "capability-mismatch", message };
   }
-  if (/\b429\b|rate.?limit|overload|temporar|fetch failed|ECONNRESET|ETIMEDOUT|WebSocket/i.test(message)) {
+  if (["rate_limit", "network", "timeout"].includes(provider?.type ?? "")) {
     return { category: "provider-transient", message };
   }
   if (/\bspawn\b|ENOENT|EPERM|EACCES|did not launch|first_json_timeout/i.test(message)) {
@@ -457,14 +471,6 @@ function readSurvivorManifest(publication: WorkerPublication): { pid: number } {
   return { pid: manifest.pid as number };
 }
 
-function processIsAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
 
 function writeJsonAtomic(file: string, value: unknown): void {
   mkdirSync(path.dirname(file), { recursive: true });

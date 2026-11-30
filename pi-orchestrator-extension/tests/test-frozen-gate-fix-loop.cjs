@@ -350,4 +350,4 @@ async function run() {
   console.log("PASS frozen-gate-fix-loop: static rules, registry discovery, canary, happy lifecycle, spec-file-only lifecycle, spec-file missing/invalid zero-spawn, freeze-mismatch zero-spawn, tamper FAIL, retry→pass, route override, resume round-trip");
 }
 
-run().catch((error) => { console.error("test-frozen-gate-fix-loop: FAIL"); console.error(error); process.exit(1); });
+run().catch((error) => { console.error("test-frozen-gate-fix-loop: FAIL"); console.error(error); process.exitCode = 1; });

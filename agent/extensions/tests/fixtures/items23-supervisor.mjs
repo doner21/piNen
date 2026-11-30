@@ -1,0 +1,15 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+const [test, frozen, root] = process.argv.slice(2);
+const require = createRequire(path.join(frozen, 'node_modules/@earendil-works/pi-coding-agent/package.json'));
+const jiti = require('jiti')(import.meta.url, { interopDefault: true, moduleCache: false, fsCache: false });
+const { spawnOwnedWorker, activateOwnedWorker } = await jiti.import(path.join(frozen, 'pi-orchestrator-extension/src/worker-ownership.ts'));
+const child = await spawnOwnedWorker(process.execPath, [test, frozen], { cwd: path.join(root, 'workspace'), env: process.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+child.stdout.on('data', data => process.stdout.write(data));
+child.stderr.on('data', data => process.stderr.write(data));
+const done = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
+activateOwnedWorker(child);
+const result = await done;
+await child.ownership.ended;
+fs.writeFileSync(path.join(root, 'tree.json'), JSON.stringify({ result, tree: child.ownership.current() }, null, 2), { flag: 'wx' });

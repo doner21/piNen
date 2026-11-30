@@ -14,23 +14,17 @@ const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
 
-require("./fixtures/legacy-offline.cjs")();
+const offline = require("./fixtures/legacy-offline.cjs")();
 const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_PACKAGE_ROOT = path.join(
-  os.homedir(),
-  "AppData",
-  "Roaming",
-  "npm",
-  "node_modules",
-  "@earendil-works",
-  "pi-coding-agent",
-);
-const PI_NODE_MODULES = path.join(PI_PACKAGE_ROOT, "node_modules");
+const PI_PACKAGE_ROOT = offline.packageRoot;
+const PI_NODE_MODULES = offline.modules;
+assert.equal(fs.realpathSync.native(PI_PACKAGE_ROOT), PI_PACKAGE_ROOT, "fingerprint the physical SDK, not a HOME-derived alias");
+assert.equal(JSON.parse(fs.readFileSync(path.join(PI_PACKAGE_ROOT, "package.json"), "utf8")).name, "@earendil-works/pi-coding-agent");
 
 process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
 Module._initPaths();
 
-const createJiti = require(path.join(PI_NODE_MODULES, "jiti", "lib", "jiti.cjs"));
+const createJiti = require(offline.jitiPath);
 const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
 const dynamic = jiti(path.join(PROJECT_ROOT, "src", "dynamic-workflow.ts"));
 const runState = jiti(path.join(PROJECT_ROOT, "src", "run-state.ts"));
@@ -590,5 +584,5 @@ async function main() {
 main().catch((error) => {
   console.error("test-dynamic-workflow: FAIL");
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

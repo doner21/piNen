@@ -481,10 +481,10 @@ function buildTelegramUserMessage(fromName: string, fromIdPrefix: string, text: 
 
 const TelegramPiParams = Type.Object({
 	action: StringEnum(
-		["status", "send", "send_photo", "send_document", "start", "stop", "takeover", "daemon_status", "list_chats", "setup", "pair", "logon", "logoff"] as const,
+		["status", "participation_status", "send", "send_photo", "send_document", "start", "stop", "takeover", "daemon_status", "list_chats", "setup", "pair", "logon", "logoff"] as const,
 		{
 			description:
-				"Non-secret actions only. status: runtime state; send: plaintext to paired chat; " +
+				"Non-secret actions only. status: runtime state; participation_status: current-only read-only local participation facts, not historical diagnosis, eligibility, authorization or delivery proof; send: plaintext to paired chat; " +
 				"send_photo: upload a local image (JPEG/PNG/WebP, <=10MB) to paired chat; " +
 				"send_document: upload a non-secret regular local file (<=10MB) to paired chat/own topic; " +
 				"start/stop: control polling; takeover: make this session the active Telegram receiver; " +
@@ -1586,7 +1586,8 @@ export default function telegramPi(pi: ExtensionAPI): void {
 	const selected = core.selectRuntime(runtimeDir());
 	const topics = selected.mode === "topics"
 		? new TopicSession(pi, selected.dir,
-			resolve(__dirname, "../../telegram-pi/forum-router.mjs"), buildTelegramUserMessage, resolveAndValidatePhoto)
+			resolve(__dirname, "../../telegram-pi/forum-router.mjs"), buildTelegramUserMessage, resolveAndValidatePhoto,
+			core.readManagedPolicy(process.env))
 		: undefined;
 
 	// -- session lifecycle -------------------------------------------------
@@ -1596,8 +1597,8 @@ export default function telegramPi(pi: ExtensionAPI): void {
 		else runtime.onSessionStart(event, ctx);
 	});
 
-	pi.on("session_shutdown", async () => {
-		if (topics) await topics.shutdown();
+	pi.on("session_shutdown", async (event) => {
+		if (topics) await topics.shutdown(event);
 		else await runtime.onSessionShutdown();
 	});
 
@@ -1623,7 +1624,7 @@ export default function telegramPi(pi: ExtensionAPI): void {
 		name: "telegram_pi",
 		label: "Telegram Pi",
 		description:
-			"Non-secret Telegram bridge actions: status, send (plaintext to paired chat), " +
+			"Non-secret Telegram bridge actions: status, participation_status (current-only read-only local facts; not historical diagnosis, eligibility, authorization or delivery proof), send (plaintext to paired chat), " +
 			"send_photo (upload a local image JPEG/PNG/WebP <=10MB to paired chat), " +
 			"send_document (upload an explicitly requested non-secret local file <=10MB to paired chat/own topic), " +
 			"start/stop polling (or logon/logoff in topics mode), logon/logoff session topics, takeover current session, daemon_status (heartbeat), list_chats, " +
@@ -1634,6 +1635,10 @@ export default function telegramPi(pi: ExtensionAPI): void {
 		],
 		parameters: TelegramPiParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			if (params.action === "participation_status" && !topics) {
+				const value = { scope: "current-only", interpretation: "not-historical-diagnosis-eligibility-authorization-or-delivery-proof", availability: "unavailable-legacy" };
+				return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }], details: value };
+			}
 			return topics ? topics.execute(params, ctx) : runtime.executeTool(params, ctx);
 		},
 	});

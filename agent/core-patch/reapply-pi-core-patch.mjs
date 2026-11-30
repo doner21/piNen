@@ -19,7 +19,8 @@
  * only `dist/core/*` therefore cannot alter the active bundled CLI. The
  * agent_reload_runtime and agent_new_session extensions now use the public
  * command path after a stable-idle poll and do NOT depend on this private
- * patch. This patcher remains for modular-runtime/backward compatibility:
+ * patch. This patcher retains modular-runtime/backward compatibility plus
+ * owner-authorized active-bundle grep/find hiding maintenance (22 October 2026):
  *
  *   - dist/core/extensions/loader.js  (runtime stub + api delegate)
  *   - dist/core/extensions/runner.js  (runtime binding / command dispatch)
@@ -74,8 +75,10 @@
  * the bundled Pi 0.84.3+ CLI does not execute the patched dist/core files.
  */
 
+import { activeToolPatches } from "./active-tool-patches.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -192,17 +195,11 @@ const PATCHES = [
     edits: [
       {
         desc: "types.d.ts: add executeCommand to ExtensionAPI",
-        find: [
-          "    getCommands(): SlashCommandInfo[];",
-          "    /** Set the current model. Returns false if no API key available. */",
-          "    setModel(model: Model<any>): Promise<boolean>;",
-        ].join("\n"),
+        find: "    getCommands(): SlashCommandInfo[];",
         replace: [
           "    getCommands(): SlashCommandInfo[];",
           "    /** Execute a registered extension command by name using command-handler context. */",
           "    executeCommand(name: string, args?: string): Promise<void>;",
-          "    /** Set the current model. Returns false if no API key available. */",
-          "    setModel(model: Model<any>): Promise<boolean>;",
         ].join("\n"),
         sentinel: "    executeCommand(name: string, args?: string): Promise<void>;",
       },
@@ -277,6 +274,7 @@ const PATCHES = [
     file: "dist/core/tools/find.js",
     edits: [
       {
+        strict: true,
         desc: "find.js: add windowsHide:true to fd spawn",
         find: '                        const child = spawn(fdPath, args, { stdio: ["ignore", "pipe", "pipe"] });',
         replace: '                        const child = spawn(fdPath, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });',
@@ -288,6 +286,7 @@ const PATCHES = [
     file: "dist/core/tools/grep.js",
     edits: [
       {
+        strict: true,
         desc: "grep.js: add windowsHide:true to rg spawn",
         find: '                        const child = spawn(rgPath, args, { stdio: ["ignore", "pipe", "pipe"] });',
         replace: '                        const child = spawn(rgPath, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });',
@@ -377,7 +376,7 @@ function resolvePiRoot() {
     const globalRoot = execFileSync(
       process.platform === "win32" ? "npm.cmd" : "npm",
       ["root", "-g"],
-      { encoding: "utf8" }
+      { encoding: "utf8", windowsHide: true }
     ).trim();
     const p = path.join(globalRoot, "@earendil-works", "pi-coding-agent");
     if (fs.existsSync(path.join(p, "package.json")) &&
@@ -419,7 +418,10 @@ function readPiVersion(piRoot) {
  */
 function evaluate(piRoot) {
   const results = [];
-  for (const patch of PATCHES) {
+  let patches;
+  try { patches = targetPatches(piRoot); }
+  catch (error) { return [{ relFile: "active bin graph", desc: "grep/find hidden spawns", state: "unmatched", detail: error.message }]; }
+  for (const patch of patches) {
     const absFile = path.join(piRoot, patch.file);
     let content = null;
     let fileExists = false;
@@ -437,10 +439,15 @@ function evaluate(piRoot) {
         });
         continue;
       }
-      const hasSentinel = content.includes(edit.sentinel);
-      const hasAnchor = content.includes(edit.find);
+      const sentinels = content.split(edit.sentinel).length - 1;
+      const anchors = content.split(edit.find).length - 1;
+      const hasSentinel = sentinels === 1;
+      const hasAnchor = anchors === 1;
       let state, detail;
-      if (hasSentinel) {
+      if (sentinels > 1 || anchors > 1 || (edit.strict && hasSentinel && hasAnchor)) {
+        state = "unmatched";
+        detail = "ambiguous anchor/sentinel occurrences";
+      } else if (hasSentinel) {
         state = "applied";
         detail = "sentinel present";
       } else if (hasAnchor) {
@@ -457,6 +464,15 @@ function evaluate(piRoot) {
     }
   }
   return results;
+}
+
+function targetPatches(piRoot) {
+  for (const [tool, executable] of [["grep", "rg"], ["find", "fd"]]) {
+    const source = fs.readFileSync(path.join(piRoot, `dist/core/tools/${tool}.js`), "utf8");
+    const calls = [...source.matchAll(new RegExp(`\\bspawn\\(${executable}Path,\\s*args,`, "g"))];
+    if (calls.length !== 1 || !source.includes(`ensureTool("${executable}")`)) throw Error(`MODULAR_${tool}_SPAWN_DRIFT`);
+  }
+  return [...PATCHES, ...activeToolPatches(piRoot)];
 }
 
 function summarize(results) {
@@ -564,26 +580,27 @@ function cmdApply() {
   }
 
   if (s.needed === 0) {
-    console.log("All legacy compatibility edits already applied. Nothing to do (idempotent).");
-    console.log("The Pi 0.84.3+ bundled CLI does not execute these dist/core files.");
+    console.log("All modular compatibility and active bundled grep/find hiding edits already applied (idempotent).");
     console.log("agent_new_session and agent_reload_runtime use Pi's public command-dispatch API instead.");
     writeManifest({ ...readManifest(), appliedTo: [{ piRoot, version, at: new Date().toISOString() }] });
     return 0;
   }
 
+  const patches = targetPatches(piRoot);
   // --- Backup before write ---
   // We back up the full current content of every target file (even edits that
   // are already applied) so rollback restores the exact pre-apply state.
-  const ts = timestamp();
+  const ts = timestamp() + "-" + crypto.randomUUID();
   const backupDir = path.join(BACKUP_ROOT, ts);
   fs.mkdirSync(backupDir, { recursive: true });
   const backedFiles = [];
-  for (const patch of PATCHES) {
+  for (const patch of patches) {
     const absFile = path.join(piRoot, patch.file);
     const dest = path.join(backupDir, patch.file.replace(/[\\/]/g, "__"));
     fs.copyFileSync(absFile, dest);
     backedFiles.push({ rel: patch.file, backup: dest });
   }
+  fs.writeFileSync(path.join(backupDir, "targets.json"), JSON.stringify(backedFiles.map(f => f.rel)));
   // also snapshot the version
   fs.writeFileSync(
     path.join(backupDir, "VERSION.txt"),
@@ -595,7 +612,7 @@ function cmdApply() {
   // --- Apply edits ---
   let appliedNow = 0;
   let skippedAlready = 0;
-  for (const patch of PATCHES) {
+  for (const patch of patches) {
     const absFile = path.join(piRoot, patch.file);
     let content = fs.readFileSync(absFile, "utf8");
     for (const edit of patch.edits) {
@@ -637,7 +654,7 @@ function cmdApply() {
     return 2;
   }
   console.log("\nLegacy compatibility patch applied successfully and verified statically.");
-  console.log("Pi 0.84.3+ runs dist/bundle/cli.js, not these patched dist/core files.");
+  console.log("Active bundled grep/find spawns verified too; modular compatibility is separate.");
   console.log("agent_reload_runtime and agent_new_session use the supported public");
   console.log("command-dispatch API and no longer require pi.executeCommand.");
   console.log("This script did NOT trigger a reload; the companion slash command reloads extensions.");
@@ -685,7 +702,7 @@ function cmdVerify() {
     console.log("\nVerify result: NOT fully patched / structural checks failed.");
     return 1;
   }
-  console.log("\nVerify result: PASS — legacy compatibility patch is present and structurally consistent.");
+  console.log("\nVerify result: PASS — modular compatibility and active bundled grep/find hiding are present.");
   console.log("NOTE: Pi 0.84.3+ uses dist/bundle/cli.js; the agent bridges use public command dispatch.");
   return 0;
 }
@@ -702,6 +719,9 @@ function cmdStatus() {
   console.log(`  pi root:    ${piRoot}`);
   console.log(`  pi version: ${version}`);
   console.log(`  edits:      ${s.applied}/${s.total} applied, ${s.needed} needed, ${s.unmatched} unmatched`);
+  for (const result of results.filter(r => r.desc.startsWith("active bundle:") || r.relFile === "active bin graph")) {
+    console.log(`  active CLI: ${result.relFile} :: ${result.desc} [${result.state}]`);
+  }
   console.log(`  manifest:   ${PATCH_MARKER_FILE}`);
   if (manifest.appliedTo && manifest.appliedTo.length) {
     const last = manifest.appliedTo[manifest.appliedTo.length - 1];
@@ -756,7 +776,12 @@ function cmdRollback(argBackup) {
   fs.mkdirSync(preRollbackDir, { recursive: true });
 
   let restored = 0;
-  for (const patch of PATCHES) {
+  const snapshottedTargets = [];
+  const savedTargets = safeRead(path.join(backupDir, "targets.json"));
+  const restoreTargets = savedTargets ? JSON.parse(savedTargets) : PATCHES.map(p => p.file);
+  if (!Array.isArray(restoreTargets) || restoreTargets.some(f => typeof f !== "string" || path.isAbsolute(f) || f.split(/[\\/]/).includes(".."))) throw Error("UNSAFE_BACKUP_TARGETS");
+  for (const file of restoreTargets) {
+    const patch = { file };
     const absFile = path.join(piRoot, patch.file);
     const backupFile = path.join(backupDir, patch.file.replace(/[\\/]/g, "__"));
     if (!fs.existsSync(backupFile)) {
@@ -766,15 +791,17 @@ function cmdRollback(argBackup) {
     // snapshot current
     if (fs.existsSync(absFile)) {
       fs.copyFileSync(absFile, path.join(preRollbackDir, patch.file.replace(/[\\/]/g, "__")));
+      snapshottedTargets.push(patch.file);
     }
     fs.copyFileSync(backupFile, absFile);
     restored++;
     console.log(`  [restored] ${patch.file}`);
   }
+  fs.writeFileSync(path.join(preRollbackDir, "targets.json"), JSON.stringify(snapshottedTargets));
   console.log(`\nRestored ${restored} file(s) from ${backupName}.`);
   console.log(`Current (pre-rollback) state was snapshotted to:\n  ${preRollbackDir}`);
   console.log("\nTo re-apply the patch later, run: `apply`.");
-  console.log("The rollback affects only the legacy modular-runtime compatibility edits.");
+  console.log("Rollback restores the exact backed-up targets, including the active bundle when present.");
   console.log("Pi 0.84.3+ agent reload/new-session bridges use public command dispatch.");
   return 0;
 }
@@ -827,7 +854,7 @@ function main(argv) {
 // Only run when invoked directly. Importing this module is side-effect free.
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const code = main(process.argv.slice(2));
-  process.exit(typeof code === "number" ? code : 0);
+  process.exitCode = typeof code === "number" ? code : 0;
 }
 
 export { PATCHES, resolvePiRoot, evaluate, main };

@@ -3,15 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const Module = require("node:module");
-
-const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_NODE_MODULES = path.join(PROJECT_ROOT, "node_modules");
-process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
-Module._initPaths();
-const createJiti = require(path.join(PI_NODE_MODULES, "@earendil-works", "pi-coding-agent", "node_modules", "jiti", "lib", "jiti.cjs"));
-const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-const mission = jiti(path.join(PROJECT_ROOT, "src", "mission", "index.ts"));
+const { mission, safety } = require('./fixtures/round10-rpc-transport.cjs');
 
 const FAKE_CLI = path.join(__dirname, "fixtures", "fake-mission-rpc-cli.cjs");
 const PRIMARY = { provider: "openai-codex", model: "gpt-5.5", thinkingLevel: "off" };
@@ -26,20 +18,8 @@ async function collect(iterable) {
   return values;
 }
 
-function isAlive(pid) {
-  if (!pid) return false;
-  try { process.kill(pid, 0); return true; }
-  catch { return false; }
-}
-
-async function waitFor(test, timeoutMs = 5_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (test()) return true;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  return test();
-}
+function isAlive(pid) { return safety.model.inspect(pid).alive; }
+async function waitFor(test) { return safety.flushUntil(test); }
 
 async function testFakeLifecycle(root) {
   const cwd = path.join(root, "fake-workspace");
@@ -184,7 +164,8 @@ async function testIdleProtocolCorruptionTerminatesWorker(root) {
   });
   const worker = await factory.open(request(cwd));
   const pid = worker.identity.pid;
-  assert.equal(await waitFor(() => !isAlive(pid), 5_000), true, "idle protocol corruption must terminate the worker without a prompt listener");
+  safety.corruptIdle(pid);
+  assert.equal(await waitFor(() => !isAlive(pid)), true, "idle protocol corruption must terminate the worker without a prompt listener");
   assert.equal((await worker.inspect()).state, "exited");
   await worker.close();
 }
@@ -201,8 +182,10 @@ async function testSignalAbortSettlesAsFailure(root) {
   });
   const worker = await factory.open(request(cwd));
   const controller = new AbortController();
-  setTimeout(() => controller.abort(), 50);
-  const events = await collect(worker.prompt("hang until aborted", controller.signal));
+  safety.abortOnPrompt = () => controller.abort();
+  let events;
+  try { events = await collect(worker.prompt("pending until explicit prompt-entry abort", controller.signal)); }
+  finally { safety.abortOnPrompt = undefined; }
   const failed = events.find((event) => event.type === "failed");
   assert.ok(failed);
   assert.match(failed.message, /aborted by supervisor signal/);
@@ -248,7 +231,7 @@ async function testReadOnlyProfileAndEnvironmentIsolation(root) {
 }
 
 async function testWindowsTreeTermination(root) {
-  if (process.platform !== "win32") return "skipped-non-windows";
+  // The production Windows branch is exercised on every host with simulated IDs.
   const cwd = path.join(root, "tree-workspace");
   const pidFile = path.join(root, "tree-pids.json");
   fs.mkdirSync(cwd);
@@ -268,7 +251,7 @@ async function testWindowsTreeTermination(root) {
   return "passed";
 }
 
-(async () => {
+async function run() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "durable-mission-rpc-worker-"));
   const started = performance.now();
   try {
@@ -281,15 +264,15 @@ async function testWindowsTreeTermination(root) {
     await testSignalAbortSettlesAsFailure(root);
     await testReadOnlyProfileAndEnvironmentIsolation(root);
     const tree = await testWindowsTreeTermination(root);
-    console.log(`PASS durable-mission RPC worker: strict JSONL/torn-frame rejection, durable cursor/session recovery, route fallback, abort, ${tree} process-tree cleanup (${(performance.now() - started).toFixed(1)}ms)`);
+    safety.assertSettled();
+    console.log(`PASS durable-mission RPC worker: unchanged production parser/handler; durable cursor/session recovery, route fallback, prompt-entry abort, ${tree} simulated process-tree cleanup (${(performance.now() - started).toFixed(1)}ms); zero actual child processes`);
   } finally {
-    try {
-      fs.rmSync(root, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
-    } catch (error) {
-      console.error(`RPC fixture cleanup deferred for ${root}: ${error.message}`);
-    }
+    safety.assertSettled();
+    fs.rmSync(root, { recursive: true, force: true });
   }
-})().catch((error) => {
+}
+module.exports = { run };
+if (require.main === module) run().catch((error) => {
   console.error(error?.stack || error);
   process.exitCode = 1;
 });

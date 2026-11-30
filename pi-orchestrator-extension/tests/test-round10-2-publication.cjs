@@ -1,0 +1,41 @@
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+const {scratch,loader,ROOT,ts}=require('./round10-2-support.cjs'),vm=require('node:vm'),crypto=require('node:crypto');
+const root=scratch();
+(async()=>{try{
+ let queries=[],projections=0,returnedPid=44123;
+ const load=loader({'node:fs':{...fs,renameSync(from,to){if(path.basename(to)==='live-status.json')projections++;return fs.renameSync(from,to);}},'node:child_process':{spawnSync(command,args,options){assert.equal(options.windowsHide,true);const text=args.at(-1);queries.push(text);assert.match(text,/-Filter 'ProcessId = 44123'/);return {status:0,signal:null,stdout:JSON.stringify([{pid:returnedPid,parentPid:1,born:'2026-10-22T12:00:00.0000001Z'}])};}}});
+ const gen=load('process-generation.ts'),live=load('live-status.ts');
+ assert.equal(gen.snapshotProcesses(44123).rows[0].born,'2026-10-22T12:00:00.0000001Z');
+ assert.throws(()=>gen.snapshotProcesses(-1));returnedPid=44124;assert.equal(gen.snapshotProcesses(44123).error,'kernel_inventory_failed');returnedPid=44123;
+ const old={pid:44123,parentPid:1,born:'2026-10-22T12:00:00.0000001Z'};
+ const reused=gen.assessProcessTree({schemaVersion:1,rootPid:44123,rootBorn:old.born,members:[old],unknown:[],status:'survivors',survivors:[old],observedAt:'2026-10-22T12:01:00.000Z'},{rows:[{...old,born:'2026-10-22T12:00:00.0000002Z'}]});assert.equal(reused.status,'unknown');assert.ok(reused.unknown.includes('pid_reused:44123'),'100ns PID reuse is not collapsed to JS milliseconds');queries=[];
+ // Execute the actual recorder class, with only dependencies resolved at I/O.
+ const text=fs.readFileSync(path.join(ROOT,'src/substrate.ts'),'utf8'),ast=ts.createSourceFile('substrate.ts',text,ts.ScriptTarget.Latest,true);
+ const names=['SubagentPhaseResultRecorder','isValidBoundPhaseResult','deepFreezeValue'];
+ const source=names.map(n=>ast.statements.find(s=>s.name?.text===n).getText(ast)).join('\n')+'\nglobalThis.Recorder=SubagentPhaseResultRecorder;';
+ const context=vm.createContext({exports:{},process,Date,Buffer,structuredClone,queueMicrotask,path,createHash:crypto.createHash,randomBytes:crypto.randomBytes,existsSync:fs.existsSync,readFileSync:fs.readFileSync,...gen,...live,...load('run-state.ts'),...require('../src/streaming-redactor.cjs'),sanitizeSubagentResult:v=>v,...load('worker-terminal.ts')});
+ vm.runInContext(ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,context);
+ process.env.PI_ORCHESTRATOR_RUNS_ROOT=root;
+ const run=load('run-state.ts').RunStateStore.create('synthetic','verify-only','private fixture',{},[]).runDir;projections=0;
+ const file=path.join(run,'phase-0-review.result.json'),rec=new context.Recorder(file,'review','task',Date.parse('2026-10-22T12:00:00.000Z'));
+ // Durable predispatch ownership has its own synchronous state projection;
+ // the native/tool burst below must still coalesce independently.
+ projections=0;
+ const born='2026-10-22T12:00:00.0000001Z',tracker=new gen.NativeJobTracker({launchId:rec.launchId,phaseId:file},'unique',{pid:44122,parentPid:1,born});
+ rec.attachOwnership(tracker);tracker.started({pid:44123,parentPid:44122,born});
+ tracker.observe({type:'sample',sequence:1,active:1,total:1,rootClosed:false,empty:false,uncertain:false,members:[{pid:44123,parentPid:44122,born}]});
+ rec.heartbeat(1,44123);rec.observeEvent({type:'tool_execution_start',toolName:'read'});rec.observeEvent({type:'tool_execution_end',toolName:'read'});
+ assert.ok(fs.existsSync(file),'authoritative publication immediate');
+ await Promise.resolve();
+ assert.equal(projections,1,'one coalesced projection for native/tool burst through the actual recorder');
+ let projected=JSON.parse(fs.readFileSync(path.join(run,'live-status.json')));
+ assert.equal(projected.activeWorkers[0].pid,44123);assert.equal(projected.going,'going');assert.equal(queries.length,0,'run-owned native facts require no machine probe');
+ tracker.observe({type:'sample',sequence:2,active:1,total:2,rootClosed:true,empty:false,uncertain:false,members:[{pid:44124,parentPid:44123,born}]});
+ rec.incomplete('missing report',undefined,'closed');await Promise.resolve();
+ projected=JSON.parse(fs.readFileSync(path.join(run,'live-status.json')));assert.notEqual(projected.processTrees.status,'clean','root close is not descendant closure');
+ assert.ok(projected.activeWorkers.some(w=>w.pid===44124));
+ tracker.observe({type:'sample',sequence:3,active:0,total:2,rootClosed:true,empty:true,uncertain:false,members:[]});tracker.observerClosed(true);await Promise.resolve();
+ projected=JSON.parse(fs.readFileSync(path.join(run,'live-status.json')));assert.equal(projected.processTrees.status,'clean');assert.equal(projected.activeWorkers.length,0);assert.equal(queries.length,0);
+ console.log('PASS targeted exact PID/birth, recorder/native/tool publication coalescing, descendant closure and final projection; zero children');
+}finally{fs.rmSync(root,{recursive:true,force:true});}})().catch(e=>{console.error(e);process.exitCode=1;});

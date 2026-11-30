@@ -4,3 +4,11 @@ pi-orchestrator-extension/tests/test-2026-09-17-action-evidence.cjs:curl-auth-he
 pi-orchestrator-extension/tests/test-2026-09-17-action-evidence.cjs:curl-auth-header:310
 pi-orchestrator-extension/tests/test-2026-09-17-action-evidence.cjs:curl-auth-header:312
 pi-orchestrator-extension/tests/test-2026-09-21-no-output.cjs:generic-api-key:362
+# Synthetic test strings (sync 2026-11-30)
+agent/extensions/tests/item13-l3-liveness.test.cjs:generic-api-key:301
+pi-orchestrator-extension/tests/test-round10-2-provider-diagnostics.cjs:generic-api-key:11
+# SHA-256 file hashes keyed by auth/credential module paths, not secrets
+agent/shared-login/patches/runtime-policy.json:generic-api-key:8
+agent/shared-login/patches/runtime-policy.json:generic-api-key:9
+agent/shared-login/patches/runtime-policy.json:generic-api-key:11
+agent/shared-login/patches/runtime-policy.json:generic-api-key:12

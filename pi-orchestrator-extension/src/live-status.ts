@@ -3,11 +3,13 @@
  * This module reads plain JSON and never calls a store, avoiding recursive reads.
  */
 import fs from "node:fs";
+import { inspectRunAccounting, RunAdmissionStore } from "./run-admission";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { atomicWriteJsonSync } from "./run-state";
 import { snapshotProcesses, readRunProcessTrees } from "./process-generation";
 import { lifecycleEligibility, type SupervisionRunState } from "./supervision";
+import { sanitizeWorkerFailureDiagnostics, type WorkerFailureDiagnostics } from "./streaming-redactor.cjs";
 
 export type ProcessIdentityObservation =
   | { status: "dead"; evidence: string }
@@ -22,7 +24,8 @@ export function observeProcessIdentity(pid: number): ProcessIdentityObservation 
   if (pid === process.pid) return { status: "alive", startedAt: Math.round(performance.timeOrigin) };
   try {
     process.kill(pid, 0);
-    const snapshot = snapshotProcesses();
+    // Identity only, never a filtered response treated as ancestry inventory.
+    const snapshot = snapshotProcesses(pid);
     const row = snapshot.rows.find(row => row.pid === pid);
     return row ? { status: "alive", startedAt: Date.parse(row.born), birthIdentity: row.born } : { status: "unknown", reason: snapshot.error ?? "generation_not_observed" };
   } catch (error) {
@@ -50,6 +53,7 @@ export interface LiveWorker {
   launchId?: string;
 }
 export interface LiveStatus {
+  accounting: ReturnType<typeof inspectRunAccounting>;
   schemaVersion: 1;
   runId: string;
   observedAt: string;
@@ -62,6 +66,8 @@ export interface LiveStatus {
   heartbeatAt: string | null;
   activeSilenceAlarms: Array<SilenceAlarm & { phase: string }>;
   lastError: unknown;
+  /** Settled assistant failure observations, not active workers or retry grants. */
+  workerFailures: Array<{ phase: string; launchId?: string; failureDiagnostics: WorkerFailureDiagnostics }>;
   observationErrors: string[];
   processTrees: ReturnType<typeof readRunProcessTrees>;
   durableStatus?: string;
@@ -76,6 +82,8 @@ export interface LiveStatusOptions {
   runDir?: string;
   /** A store validation/read failure, retained without changing its rejection. */
   observationError?: string;
+  /** Public read-only inspection derives fresh facts without changing files. */
+  publish?: boolean;
 }
 const record = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
 const validPid = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0 && Number(value) <= 0x7fffffff;
@@ -147,7 +155,22 @@ function alarmsFromLog(text: string): SilenceAlarm[] {
 /** Refresh from disk (or the caller's just-validated state), never from the
  * previous live-status projection. Unknown evidence cannot prove absence.
  */
+const pendingPublications = new Map<string, object>();
+/** One event-turn projection per run. Authoritative phase bytes are already
+ * persisted; explicit refresh and terminal publication invalidate queued work.
+ * Microtasks add no timer, polling interval or stale cross-turn cache. */
+export function requestLiveStatusRefresh(runDir: string, options: LiveStatusOptions = {}): void {
+  if (pendingPublications.has(runDir)) return;
+  const token = {}; pendingPublications.set(runDir, token);
+  queueMicrotask(() => {
+    if (pendingPublications.get(runDir) !== token) return;
+    pendingPublications.delete(runDir);
+    try { refreshLiveStatus(runDir, options); } catch { /* Projection failure is not terminal evidence. */ }
+  });
+}
+
 export function refreshLiveStatus(runDir: string, options: LiveStatusOptions = {}, supervisionState?: unknown): LiveStatus {
+  if (options.publish !== false) pendingPublications.delete(runDir);
   const now = options.now ?? new Date();
   const observe = options.observeProcess ?? observeProcessIdentity;
   const errors: string[] = options.observationError ? [options.observationError] : [];
@@ -216,6 +239,7 @@ export function refreshLiveStatus(runDir: string, options: LiveStatusOptions = {
   const processTrees = readRunProcessTrees(runDir, options.observeProcess, { preDispatch: preExecutor });
   const candidates: Array<{ pid?: unknown; phase: string; heartbeatAt?: string; startedAt?: string; launchId?: string }> = [];
   const alarms: LiveStatus["activeSilenceAlarms"] = [];
+  const workerFailures: LiveStatus["workerFailures"] = [];
   const observedPhaseIndices = new Set<number>();
   const observedLogs = new Set<string>();
   const audit = record(state?.audit) ? state.audit : undefined;
@@ -253,6 +277,8 @@ export function refreshLiveStatus(runDir: string, options: LiveStatusOptions = {
       errors.push(`${name}: terminal worker identity/settlement unavailable`);
     }
     if (result.incompleteReason) retainError(result.incompleteReason, result.completedAt ?? result.heartbeatAt);
+    const failureDiagnostics = sanitizeWorkerFailureDiagnostics(result.failureDiagnostics);
+    if (failureDiagnostics) workerFailures.push({ phase, ...(typeof result.launchId === "string" ? { launchId: result.launchId } : {}), failureDiagnostics });
     // New recorder publications survive log capping. Old publications are
     // reconstructed from the actual JSONL stream, not from launch flags.
     let active: SilenceAlarm[] = [];
@@ -298,7 +324,13 @@ export function refreshLiveStatus(runDir: string, options: LiveStatusOptions = {
   const activeWorkers: LiveWorker[] = [];
   for (const candidate of candidates) {
     if (!validPid(candidate.pid)) { uncertain = true; continue; }
-    const observed = probe(candidate.pid);
+    const ownedTree = processTrees.trees.find(tree => tree.nativeJob && tree.rootPid === candidate.pid && tree.launchId === candidate.launchId);
+    // Kernel job accounting already binds this exact root generation. Root
+    // closure suppresses only that root; surviving descendants remain below.
+    if (ownedTree?.nativeJob?.rootClosed && !ownedTree.unknown.length) continue;
+    const observed: ProcessIdentityObservation = ownedTree && !ownedTree.unknown.length && ownedTree.rootBorn && ownedTree.nativeJob!.active > 0
+      ? { status: "alive", startedAt: Date.parse(ownedTree.rootBorn), birthIdentity: ownedTree.rootBorn }
+      : probe(candidate.pid);
     if (observed.status === "dead" && observed.evidence === "ESRCH") continue;
     const stamp = time(candidate.heartbeatAt);
     // A process born after the published heartbeat is a reused PID, not the
@@ -308,7 +340,17 @@ export function refreshLiveStatus(runDir: string, options: LiveStatusOptions = {
       (stamp !== undefined && observed.startedAt > stamp + 2_000) ||
       (launchAt !== undefined && observed.startedAt < launchAt - 2_000)
     );
-    const liveness = observed.status === "alive" && !reused && fresh(candidate.heartbeatAt) ? "alive" : "unknown";
+    // Native samples are published independently of phase heartbeats. Only
+    // the explicitly surviving SAME root generation can supply this additional
+    // positive basis; a job count or a PID-equal descendant cannot do so.
+    const nativeRootAlive = typeof candidate.launchId === "string" && candidate.launchId.length > 0
+      && ownedTree?.status === "survivors" && !ownedTree.unknown.length && fresh(ownedTree.observedAt)
+      && ownedTree.nativeJob!.launchId === candidate.launchId && ownedTree.nativeJob!.rootClosed === false
+      && ownedTree.nativeJob!.active > 0 && time(ownedTree.rootBorn) !== undefined
+      && ownedTree.nativeJob!.root.pid === candidate.pid && ownedTree.nativeJob!.root.born === ownedTree.rootBorn
+      && ownedTree.survivors.some(member => member.pid === candidate.pid && member.born === ownedTree.rootBorn
+        && member.parentPid === ownedTree.nativeJob!.root.parentPid);
+    const liveness = observed.status === "alive" && !reused && (fresh(candidate.heartbeatAt) || nativeRootAlive) ? "alive" : "unknown";
     if (liveness === "unknown") uncertain = true;
     const previous = activeWorkers.find(worker => worker.pid === candidate.pid);
     if (!previous || (previous.liveness === "unknown" && liveness === "alive")) {
@@ -320,21 +362,24 @@ export function refreshLiveStatus(runDir: string, options: LiveStatusOptions = {
   activeWorkers.sort((a, b) => a.pid - b.pid);
   if (processTrees.status !== "clean" && !preExecutor) uncertain = true;
   for (const tree of processTrees.trees) for (const member of tree.survivors) {
-    if (!activeWorkers.some(worker => worker.pid === member.pid)) activeWorkers.push({ pid: member.pid, phase: "retained process generation", liveness: "alive" });
+    if (!activeWorkers.some(worker => worker.pid === member.pid)) activeWorkers.push({ pid: member.pid, phase: "retained process generation", liveness: tree.status === "survivors" && fresh(tree.observedAt) ? "alive" : "unknown" });
   }
   const going = activeWorkers.some(worker => worker.liveness === "alive") || hostAlive ? "going" : uncertain ? "unknown" : "not going";
   const heartbeatAt = activeWorkers.map(worker => worker.heartbeatAt).filter((stamp): stamp is string => time(stamp) !== undefined).sort().at(-1)
     ?? (hostAlive ? state?.updatedAt : null);
+  let admissionOutcome: ReturnType<typeof RunAdmissionStore.inspectOutcome> | undefined;
+  try { admissionOutcome = RunAdmissionStore.inspectOutcome(runDir); } catch { /* legacy/unknown stays inspection-only */ }
   const projection: LiveStatus = {
+    accounting: inspectRunAccounting(runDir),
     schemaVersion: 1, runId, observedAt: now.toISOString(), going, manifestState,
-    durableStatus: state?.status, terminalOutcome: state?.terminalOutcome,
+    durableStatus: state?.status, terminalOutcome: admissionOutcome?.stopped ? "fail" : state?.terminalOutcome,
     lifecycle: state ? lifecycleEligibility(state as SupervisionRunState, runDir, options) : { allowedNextActions: ["inspect"], actionRefusals: { continue: "durable state unavailable", accept: "durable state unavailable" } },
     phases: (Array.isArray(manifest?.phases) ? manifest.phases : [])
       .filter((entry: unknown) => record(entry) && Number.isSafeInteger(entry.index) && entry.index >= 0 && typeof entry.name === 'string' && ['pending', 'running', 'done', 'detached', 'ambiguous-completion'].includes(entry.status))
       .map((entry: { index: number; name: string; status: string }) => ({index: entry.index, name: entry.name, status: entry.status})),
     phase: activeWorkers.length ? [...new Set(activeWorkers.map(worker => worker.phase))].join(", ") : hostAlive ? String(state?.runtime?.cursor?.stage ?? state?.status ?? "host") : null,
-    processTrees, activeWorkers, heartbeatAt, activeSilenceAlarms: alarms, lastError: options.observationError ?? lastError ?? errors.at(-1) ?? null, observationErrors: errors,
+    processTrees, activeWorkers, heartbeatAt, activeSilenceAlarms: alarms, workerFailures, lastError: options.observationError ?? lastError ?? errors.at(-1) ?? null, observationErrors: errors,
   };
-  atomicWriteJsonSync(path.join(runDir, "live-status.json"), projection);
+  if (options.publish !== false) atomicWriteJsonSync(path.join(runDir, "live-status.json"), projection);
   return projection;
 }

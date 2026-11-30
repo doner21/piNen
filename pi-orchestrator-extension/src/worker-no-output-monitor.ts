@@ -14,11 +14,14 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runConfinedCheckFromEnvironment } from "./confined-check";
+import { createStandardTestDispatch } from "./worker-standard-test-dispatch.ts";
 import { redactActionText } from "./action-evidence";
 import { sanitizeWorkerText } from "./streaming-redactor.cjs";
 import { CommandTelemetryOwner, type CommandTelemetryOwnerConfiguration } from "./command-telemetry-owner.cjs";
 
-export const NO_OUTPUT_MONITOR_READY_MARKER = "NO_OUTPUT_MONITOR_READY:v1";
+import { NO_OUTPUT_MONITOR_READY_MARKER } from "./worker-readiness";
+export { NO_OUTPUT_MONITOR_READY_MARKER } from "./worker-readiness";
 const SUPERVISOR_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "no-output-test-supervisor.cjs");
 const IO_OBSERVER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "no-output-io-observer.cjs");
 const WINDOWS_IO_SAMPLER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "windows-process-io-sampler.ps1");
@@ -1570,6 +1573,7 @@ export function processMonitorDrainTurn(
 }
 
 export default function workerNoOutputMonitor(pi: ExtensionAPI): void {
+  const standardTestDispatch = createStandardTestDispatch(pi);
   const authorizationFile = process.env.PI_ORCHESTRATOR_TEST_AUTHORIZATION_FILE;
   const authorizationSha256 = process.env.PI_ORCHESTRATOR_TEST_AUTHORIZATION_SHA256;
   const evidenceRoot = process.env.PI_ORCHESTRATOR_NO_OUTPUT_EVIDENCE_ROOT;
@@ -1581,6 +1585,10 @@ export default function workerNoOutputMonitor(pi: ExtensionAPI): void {
   pi.registerTool({
     ...registered,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const reserved = await standardTestDispatch(toolCallId, params, signal, onUpdate, ctx);
+      if (reserved !== undefined) return reserved;
+      const confined = runConfinedCheckFromEnvironment(toolCallId, params.command);
+      if (confined) return confined;
       const policy = policyFromEnvironment();
       const authKey = randomBytes(32).toString("hex");
       const commandId = `${process.env.PI_ORCHESTRATOR_WORKER_ID ?? "worker"}:${toolCallId}:${randomBytes(8).toString("hex")}`;

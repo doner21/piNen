@@ -83,4 +83,4 @@ async function run() {
   console.log("PASS dual-plan-footer: Orchestration Used narrative derives from resolved routes, no contradicting model name");
 }
 
-run().catch((error) => { console.error("test-dual-plan-footer: FAIL"); console.error(error); process.exit(1); });
+run().catch((error) => { console.error("test-dual-plan-footer: FAIL"); console.error(error); process.exitCode = 1; });

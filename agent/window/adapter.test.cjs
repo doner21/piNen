@@ -33,7 +33,7 @@ for (const stagedNew of [false, true]) test(stagedNew ? 'fresh staged new-projec
    await fs.writeFile(path.join(userAgent, 'settings.json'), JSON.stringify({ defaultProvider: 'window-fixture', defaultModel: 'usual' }));
    await fs.writeFile(path.join(userAgent, 'telegram-pi', 'deployment.json'), JSON.stringify({ version: 1, mode: 'topics', runtimeDir: telegramRuntime, chatId: -100, allowlist: [101], botUsername: 'fixture_bot' }));
    const source = (await fs.readFile(path.join(__dirname, 'e2e.cjs'), 'utf8')).split('const [action, dir] = process.argv.slice(2);')[0], output = [];
-   const sandbox = { module: { exports: {} }, __dirname, process: { ...process, env: { ...process.env, PI_WINDOW_USER_AGENT: userAgent, PI_WINDOW_E2E_ROOT: root, PI_WINDOW_FROZEN_DEPS: deps } }, console: { log: value => output.push(value) }, require: id => id === '../extensions/telegram-pi/multi-session.cjs' ? { ...core, selectRuntime: dir => core.selectRuntime(dir, {}) } : require(id) };
+   const sandbox = { module: { exports: {} }, __dirname, process: { ...process, env: { ...process.env, PI_WINDOW_USER_AGENT: userAgent, PI_WINDOW_E2E_ROOT: base, PI_WINDOW_ROUTER_RUNTIME: telegramRuntime, PI_WINDOW_FROZEN_DEPS: deps } }, console: { log: value => output.push(value) }, require: id => id === '../extensions/telegram-pi/multi-session.cjs' ? { ...core, selectRuntime: dir => core.selectRuntime(dir, {}) } : require(id) };
    require('node:vm').runInNewContext(source + '\nmodule.exports = { stage };', sandbox);
    await sandbox.module.exports.stage();
    staged = JSON.parse(await fs.readFile(path.join(output[0], 'owned.json'), 'utf8'));
@@ -44,7 +44,7 @@ for (const stagedNew of [false, true]) test(stagedNew ? 'fresh staged new-projec
     assert.equal(options.windowsHide, false, 'the requested real Terminal WINDOW must not be hidden');
     request = JSON.parse(require('node:fs').readFileSync(args.at(-1), 'utf8'));
     const command = args.slice(args.indexOf('--inheritEnvironment') + 1);
-    return originalSpawnFunction(command[0], command.slice(1), { ...options, env: { ...options.env, NODE_OPTIONS: '--require ' + JSON.stringify(observer) } });
+    return originalSpawnFunction(command[0], command.slice(1), { ...options, windowsHide: true, env: { ...options.env, NODE_OPTIONS: '--require ' + JSON.stringify(observer) } });
    };
    w = require(path.join(staged.candidate, 'window', 'window.cjs'));
    ({ agentDir, runtimeRoot, telegramRuntime } = staged.config);
@@ -122,7 +122,7 @@ export default function(pi) {
   assert.ok(starts.every(r => closed.has(r.pid)), 'every owned runtime/helper reached natural closure');
   const runtimeClosed = records.findIndex(r => r.event === 'closed' && r.pid === runtimes[0].pid);
   assert.ok(starts.filter(r => r.pid !== runtimes[0].pid).every(r => records.findIndex(e => e.event === 'closed' && e.pid === r.pid) < runtimeClosed), 'runtime disposal drains all holders before TUI process closure');
-  assert.deepEqual(new Set(holders.map(r => r.cwd.toLowerCase())), new Set([folder, request.launchDir, agentDir, telegramRuntime].map(p => p.toLowerCase())));
+  assert.deepEqual(new Set(holders.map(r => r.cwd.toLowerCase())), new Set([folder, request.launchDir, request.agentDir, telegramRuntime].map(p => p.toLowerCase())));
   assert.ok(launcherHolders.every(r => r.ready && !r.error), 'every actual preparation/launcher helper published readiness');
   if (stagedNew) {
    assert.equal(await w.run('git', ['-C', folder, 'rev-parse', '--is-inside-work-tree']), 'true\n');
@@ -137,7 +137,7 @@ test('one real cwd holder prevents replacement of the leaf and every owned ances
  const parent = path.join(base, 'parent'), leaf = path.join(parent, 'leaf'); let child;
  try {
   await fs.mkdir(leaf, { recursive: true });
-  child = spawn(process.execPath, [path.join(__dirname, 'pin.cjs')], { cwd: leaf, stdio: ['pipe', 'pipe', 'pipe'] });
+  child = spawn(process.execPath, [path.join(__dirname, 'pin.cjs')], { cwd: leaf, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('error', reject); });
   for (const dir of [base, parent, leaf]) await assert.rejects(fs.rename(dir, dir + '-moved'), /EPERM|EBUSY|EACCES/);
  } finally {
@@ -164,7 +164,7 @@ test('full bootstrap uses production Telegram factory, real IPC and persisted fi
   await fs.writeFile(path.join(folder, '.pi', 'settings.json'), JSON.stringify({ sessionDir: './forbidden', packages: ['npm:must-not-install'] }));
   await fs.writeFile(path.join(folder, '.pi', 'commands', 'sentinel.md'), 'Never migrate.');
   await fs.writeFile(path.join(folder, 'AGENTS.md'), 'Startup fixture.');
-  await fs.writeFile(path.join(agentDir, 'settings.json'), JSON.stringify({ defaultProvider: 'window-fixture', defaultModel: 'usual', packages: ['npm:must-not-install'], sessionDir: path.join(folder, 'forbidden'), retry: { enabled: false } }));
+  await fs.writeFile(path.join(agentDir, 'settings.json'), JSON.stringify({ defaultProvider: 'window-fixture', defaultModel: 'usual', packages: [], sessionDir: path.join(folder, 'forbidden'), retry: { enabled: false } }));
   const extension = path.join(base, 'observed.ts'), runner = path.join(base, 'runner.cjs');
   // The real factory owns all topic lifecycle, first-turn and privacy behavior.
   // Only model and Bot API boundaries are local fixtures. Observations add no
@@ -381,7 +381,7 @@ test('E2E staging privately copies only the existing-router session capability',
   await fs.writeFile(path.join(router, 'router-endpoint.json'), capability);
   await fs.writeFile(path.join(router, 'router-control.json'), 'operator capability must not be copied');
   const source = (await fs.readFile(path.join(__dirname, 'e2e.cjs'), 'utf8')).split('const [action, dir] = process.argv.slice(2);')[0];
-  const sandbox = { module: { exports: {} }, __dirname, process: { ...process, env: { ...process.env, PI_WINDOW_USER_AGENT: userAgent, PI_WINDOW_E2E_ROOT: root, PI_WINDOW_FROZEN_DEPS: deps } }, console: { log: value => output.push(value) }, require: id => id === '../extensions/telegram-pi/multi-session.cjs' ? { ...core, selectRuntime: dir => core.selectRuntime(dir, {}) } : require(id) };
+  const sandbox = { module: { exports: {} }, __dirname, process: { ...process, env: { ...process.env, PI_WINDOW_USER_AGENT: userAgent, PI_WINDOW_E2E_ROOT: base, PI_WINDOW_ROUTER_RUNTIME: router, PI_WINDOW_FROZEN_DEPS: deps } }, console: { log: value => output.push(value) }, require: id => id === '../extensions/telegram-pi/multi-session.cjs' ? { ...core, selectRuntime: dir => core.selectRuntime(dir, {}) } : require(id) };
   vm.runInNewContext(source + '\nmodule.exports = { stage };', sandbox);
   await sandbox.module.exports.stage();
   const info = JSON.parse(await fs.readFile(path.join(output[0], 'owned.json'), 'utf8'));

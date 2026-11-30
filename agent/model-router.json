@@ -3,9 +3,9 @@
   "routes": {
     "planner": {
       "provider": "openai-codex",
-      "model": "gpt-5.5",
+      "model": "gpt-6.2-astra",
       "thinkingLevel": "high",
-      "description": "GPT 5.5 Codex for planning and architecture reasoning"
+      "description": "Current default planner"
     },
     "planner-alt": {
       "provider": "anthropic",
@@ -14,10 +14,10 @@
       "description": "Opus 4.8 fallback for planning and architecture reasoning"
     },
     "executor": {
-      "provider": "deepseek",
-      "model": "deepseek-v4-pro",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-sol",
       "thinkingLevel": "high",
-      "description": "DeepSeek V4 Pro for implementation and code-editing execution"
+      "description": "Current default executor"
     },
     "executor-fast": {
       "provider": "openai-codex",
@@ -27,21 +27,45 @@
     },
     "verifier": {
       "provider": "openai-codex",
-      "model": "gpt-5.5",
+      "model": "gpt-6.2-astra",
       "thinkingLevel": "high",
-      "description": "GPT 5.5 Codex for verification and review"
+      "description": "Current default verifier"
     },
     "orchestrator": {
-      "provider": "deepseek",
-      "model": "deepseek-v4-pro",
+      "provider": "openai-codex",
+      "model": "gpt-6.2-astra",
       "thinkingLevel": "high",
-      "description": "DeepSeek V4 Pro as default orchestrator"
+      "description": "Current default orchestrator"
     },
     "deepseek": {
       "provider": "deepseek",
       "model": "deepseek-v4-pro",
       "thinkingLevel": "high",
       "description": "DeepSeek V4 Pro direct route"
+    },
+    "reviewer": {
+      "provider": "openai-codex",
+      "model": "gpt-6.2-astra",
+      "thinkingLevel": "high",
+      "description": "Current default reviewer"
+    },
+    "legacy-planner": {
+      "provider": "openai-codex",
+      "model": "gpt-6-astra",
+      "thinkingLevel": "high",
+      "description": "Explicit legacy selection"
+    },
+    "legacy-executor": {
+      "provider": "openai-codex",
+      "model": "gpt-6.1-sol",
+      "thinkingLevel": "high",
+      "description": "Explicit legacy selection"
+    },
+    "legacy-reviewer": {
+      "provider": "openai-codex",
+      "model": "gpt-6-astra",
+      "thinkingLevel": "high",
+      "description": "Explicit legacy selection"
     }
   }
 }

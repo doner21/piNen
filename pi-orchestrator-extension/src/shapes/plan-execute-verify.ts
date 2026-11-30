@@ -1,3 +1,6 @@
+import { closedAttempt } from "../run-admission";
+import { createRequire } from "node:module";
+const { assertRawPlan, pevPlanContract } = createRequire(import.meta.url)("../plan-safety.cjs");
 /**
  * Shape: plan-execute-verify
  * ===========================
@@ -19,7 +22,7 @@
 
 import { spawnSync } from "node:child_process";
 import { mergeCommandTimes, commandTimesFromHostResults, formatCommandTimes, summarizeCommandTimes, type CommandTimes } from "../command-times";
-import { getCommandTimesForRun, getRunProcessTrees } from "../substrate";
+import { getCommandTimesForRun, getRunProcessTrees, withSubagentPhaseLogging } from "../substrate";
 import { assessResultProcessTrees, RetryCleanupError, type ProcessTreeInventory } from "../process-generation";
 import { readFileSync, existsSync } from "node:fs";
 import {
@@ -28,6 +31,9 @@ import {
   clampIterations,
   spawnSubagent,
   SubagentInfrastructureError,
+  SubagentTerminalAmbiguousError,
+  SubagentDetachedError,
+  IncompleteWorkerReportError,
   runWorkGraph,
   buildExecutionWaves,
   formatRoutedModel,
@@ -46,7 +52,9 @@ import {
 import {
   injectContinuationGuardrail,
   buildExecutorContinuationPrompt,
-  type ExecutorContinuationContract,
+  type ContinuationRoute,
+  prepareContinuationRoute,
+  readContinuationContract as tryReadContinuationContract,
 } from "../executor-recovery/contract-types";
 
 import {
@@ -69,9 +77,9 @@ import {
 } from "../judgment";
 
 import { PEV_SHAPE_EXECUTION, decideProtectedAreaPermission } from "../supervision";
-import { atomicWriteJsonSync, runDirFor } from "../run-state";
+import { atomicWriteJsonSync, runDirFor, RunStateStore, retainTerminalWriterFailure, retainFailedWriterHandoff, assertLegacyWriterResumeSafety } from "../run-state";
 import { parseWriteSetInput } from "../write-set";
-import { captureContentSignatureSnapshot, diffContentSignatureSnapshots, type ContentSignatureSnapshot } from "../write-set";
+import { captureRunContentSnapshot as captureContentSignatureSnapshot, assertCompleteContentObservation, diffContentSignatureSnapshots, type ContentSignatureSnapshot } from "../write-set";
 
 import type {
   OrchestrationShape,
@@ -121,6 +129,7 @@ interface Plan {
 }
 
 interface ExecutorOutput {
+  admissionAttemptIds?: string[];
   processTree?: ProcessTreeInventory;
   processTrees?: ProcessTreeInventory[];
   taskId: string;
@@ -289,6 +298,7 @@ interface RoutingEvidence {
 }
 
 interface OrchestrationState {
+  runId?: string;
   attempt: number;
   spawnGuard: SpawnGuard;
   plan: Plan | null;
@@ -350,7 +360,27 @@ export const planExecuteVerifyShape: OrchestrationShape = {
     "Default paradigm for /orchestrate. Supports retries with failure feedback, " +
     "deterministic model routing checks, and auto-raised spawn ceilings.",
   execution: PEV_SHAPE_EXECUTION,
-  run: runPlanExecuteVerify,
+  run: async context => {
+    const runId = context.runId ?? `pev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    if (context.resumeState) {
+      assertLegacyWriterResumeSafety(context.resumeState);
+      // Unlike public inline PEV, this registered sibling has no restoration
+      // cursor. A valid old report is not permission to replay its writer.
+      throw new Error("REGISTERED_PEV_RESUME_REFUSED: inspection only; this controller cannot restore completed tasks without replay.");
+    }
+    if (existsSync(`${runDirFor(runId)}/state.json`)) {
+      const existing = RunStateStore.load(runId, { publish: false, skipLiveStatus: true });
+      assertLegacyWriterResumeSafety(existing);
+      if (existing.state.phases.length || existing.state.physicalAttempts?.length || existing.state.task !== context.params.task
+        || existing.state.params.cwd !== context.params.cwd) throw new Error("REGISTERED_PEV_EXISTING_RUN_REFUSED: fresh empty bound run required; no writer replay.");
+    } else RunStateStore.create(runId, "plan-execute-verify", context.params.task, JSON.parse(JSON.stringify(context.params)), []);
+    try {
+      return await withSubagentPhaseLogging(runId, () => runPlanExecuteVerify({ ...context, runId }), context.params.maxSubagents);
+    } catch (error) {
+      retainTerminalWriterFailure(runId, error);
+      throw error; // exact terminal exception; no apparently successful settlement
+    }
+  },
 };
 
 // ── Main orchestration loop ────────────────────────────────────────────────
@@ -372,8 +402,9 @@ async function runPlanExecuteVerify(
 ): Promise<OrchestrationShapeResult> {
   const { params, signal, onUpdate, inheritedModel, agents, inferredModelRouting } = context;
   const state: OrchestrationState = {
+    runId: context.runId,
     attempt: 0,
-    spawnGuard: new SpawnGuard(params.maxSubagents),
+    spawnGuard: new SpawnGuard(context.admission, params.maxSubagents),
     plan: null,
     planText: "",
     executorOutputs: [],
@@ -439,7 +470,15 @@ async function runPlanExecuteVerify(
       toModelOverride(params.plannerModel, params.plannerProvider),
     );
     state.planText = planner.text;
-    const plan = enforceTaskSizeCap(parsePlan(planner.text, params.task), computeAdaptiveTaskSizeCap(params.executorModel));
+    const planContract = pevPlanContract(params, agents);
+    assertRawPlan(planner.text, planContract);
+    const parsedPlan = parsePlan(planner.text, params.task);
+    const plan = planContract.singleWriter ? parsedPlan : enforceTaskSizeCap(parsedPlan, computeAdaptiveTaskSizeCap(params.executorModel));
+    if (planContract.singleWriter) for (const task of plan.tasks) {
+      // Approved bare public IDs are not permission to erase the admitted HIGH
+      // suffix on the actual sibling's per-task dispatch route.
+      task.agent = params.executorAgent; task.model = params.executorModel; task.provider = params.executorProvider;
+    }
     const executionWaves = buildExecutionWaves(plan.tasks);
     if (plan.protectedAreasNeeded && params.protectedAreasNeeded) plan.protectedAreasNeeded = [...new Set([...params.protectedAreasNeeded, ...plan.protectedAreasNeeded])];
     state.plan = plan;
@@ -1063,7 +1102,7 @@ function buildPlanningPrompt(
   return `Plan the following task for executor subagents. Return JSON if possible, exactly shaped as:\n{"protected_areas_needed":[],"predicted_write_set":["repo/relative/output"],"tasks":[{"id":"...","description":"...","dependsOn":[],"agent":"coder","role":"...","model":"...","provider":"...","outputType":"file_change|validation|analysis"}],"notes":"..."}\n\nINTAKE CONTRACT:\n${formatIntakeForPrompt(intake)}\n\nRules:\n- Keep task IDs stable and simple (task-1, task-2, ...).\n- Make each description self-contained.\n- Do not execute the task.\n- Carry forward all intake constraints, invariants, success criteria, failure criteria, and executor output contract into the task descriptions/notes.\n- If model routing requirements exist in intake, treat them as essential orchestrator constraints, not executor work.\n- Honor intake.orchestration_controls from natural language: maxSubagents/concurrency/looping are already normalized by the orchestrator, while requested runtime-role counts and perspectives must shape the plan.\n- If orchestration_controls.researcherCount is set, create that many research tasks assigned to agent "researcher" unless doing so would violate a hard constraint. Give each researcher a distinct perspective when perspectiveCount/perspectives are present.\n- If routing_requirements contains a runtime role such as "researcher", matching tasks must use agent "researcher" and may include the exact model/provider fields from that routing requirement for clarity. These are routing hints for the orchestrator, not work for the executor to perform.\n- If the task cannot be safely split and no runtime-role count is requested, return one task.\n- **Task-size cap**: each executor task description MUST be under ~200 words. Tasks exceeding this should be split into multiple smaller tasks. Small tasks ensure executor subagents have enough context budget to use write/edit/bash tools and produce actual file artifacts rather than text reports.\n- An executor task that only describes/analyzes and never touches files is NOT sufficient for CREATE or IMPLEMENT work — the verifier will check for actual file artifacts.\n- **OUTPUT TYPE CLASSIFICATION (REQUIRED)**: Every task MUST include an "outputType" field set to one of: "file_change" (task must produce disk artifacts — use write/edit/bash), "validation" (task checks/inspects existing state), or "analysis" (task produces reasoning only). The orchestrator enforces this contract pre-verifier. Tasks containing CREATE, IMPLEMENT, BUILD, MODIFY, ADD, WRITE, GENERATE, EDIT, CHANGE, FIX, or REFACTOR keywords MUST use "file_change". Tasks containing VERIFY, VALIDATE, CHECK, CONFIRM, TEST, ASSESS, INSPECT, or AUDIT keywords should use "validation". All others should use "analysis".\n- **ANTI-ESCAPE-CLAUSE RULE**: Task descriptions MUST NOT contain escape clauses such as "or repair", "or verify", "or validate", "or confirm", "if already done", "check if exists", "already implemented", "just check", "simply check", or "no changes needed". These phrases give executors permission to skip actual work. An implementation task that says "implement or repair X" will cause the executor to check if X exists and report "already done." Instead, write: "implement X" or "repair X" — never both with "or." If two distinct actions are needed, use two separate tasks. Do not use conditional language ("if", "already", "check if") in file_change task descriptions — be imperative and unconditional.\n\nPlanner-named runtime roles (Way 1):\n- Each task can optionally specify "agent" (the agent name to spawn for this task), "role" (a semantic hint like "code-reviewer" or "architect"), "model" (per-task model override), and "provider" (per-task provider override).\n- If "agent" names an unknown agent (not loaded from defaults or ~/.pi/agent/agents), the orchestrator falls back to the default executor agent silently.\n- Per-task "model"/"provider" are subject to the same local-model rejection and spawn ceiling as role-level overrides. They take precedence over the role-level executorModel/executorProvider but are still clamped through substrate caps.\n- Use "role" only as a hint — the orchestrator routes tasks by "agent", not by "role".\n- Omit "agent", "role", "model", and "provider" when the default executor and role-level configuration are sufficient.\n\nAttempt: ${attempt}${retryBlock}`;
 }
 
-function buildExecutorPrompt(intake: Intake, plan: Plan, task: PlanTask, gitForcingBlock?: string): string {
+function buildExecutorPrompt(intake: Intake, plan: Plan, task: PlanTask, gitForcingBlock?: string, continuationRoute?: ContinuationRoute): string {
   // ── Escape-clause scanning & rewriting (Change 4) ────────────────
   // Scan the task description for escape routes and rewrite them before
   // the executor ever sees the weak phrasing. This prevents the planner
@@ -1091,7 +1130,7 @@ function buildExecutorPrompt(intake: Intake, plan: Plan, task: PlanTask, gitForc
       ? `\n\nOUTPUT TYPE CONTRACT: This task is classified as "validation". You are checking or inspecting existing state — no file changes are expected, but you MUST provide concrete evidence (file reads, command output, test results) in your response.`
       : `\n\nOUTPUT TYPE CONTRACT: This task is classified as "analysis". You are producing reasoning or analysis — no file changes are expected, but your response must be substantive and evidence-backed.`;
   const suffixBlock = buildStructuredOutputSuffix(outputType);
-  return `You are executing one task from a deterministic orchestration.\n\nIMPORTANT: If your task is to CREATE, IMPLEMENT, BUILD, or MODIFY code/files, you MUST use write/edit/bash tools to produce actual file artifacts. A text-only response that describes what you would do — without creating or modifying any files — is a FAILURE. Always produce concrete artifacts for implementation tasks.${gitForcingSection}\n\nINTAKE CONTRACT:\n${promptMinification(intake)}\n\nFull plan:\n${JSON.stringify(plan, null, 2)}\n\nAssigned executor task:\n${JSON.stringify(sanitizedTask, null, 2)}${outputTypeBlock}\n\nComplete only the assigned task. Use Pi tools only if needed and allowed by the intake constraints.\n${injectContinuationGuardrail(task.id)}\n\n${outputRule}${suffixBlock}`;
+  return `You are executing one task from a deterministic orchestration.\n\nIMPORTANT: If your task is to CREATE, IMPLEMENT, BUILD, or MODIFY code/files, you MUST use write/edit/bash tools to produce actual file artifacts. A text-only response that describes what you would do — without creating or modifying any files — is a FAILURE. Always produce concrete artifacts for implementation tasks.${gitForcingSection}\n\nINTAKE CONTRACT:\n${promptMinification(intake)}\n\nFull plan:\n${JSON.stringify(plan, null, 2)}\n\nAssigned executor task:\n${JSON.stringify(sanitizedTask, null, 2)}${outputTypeBlock}\n\nComplete only the assigned task. Use Pi tools only if needed and allowed by the intake constraints.\n${injectContinuationGuardrail(task.id, continuationRoute)}\nIf you finish after saving a handoff, update its remaining list to empty before your final report. A bound handoff with nonempty remaining is unfinished work, even after an exit-zero brief message.\n\n${outputRule}${suffixBlock}`;
 }
 
 function buildVerificationPrompt(
@@ -1425,7 +1464,7 @@ async function spawnChecked(
   onProgress: ((text: string) => void) | undefined,
   inheritedModel: { provider?: string; model?: string } | undefined,
   modelOverride: RoleModelOverride | undefined,
-  evidenceContext?: { taskId?: string; semanticRole?: string },
+  evidenceContext?: { taskId?: string; semanticRole?: string; continuationRoute?: ContinuationRoute; continuation?: boolean; operationKey?: string },
 ): Promise<SubagentResult> {
   const role = routingRole === "planner" || routingRole === "verifier" ? routingRole : undefined;
   const launch = async (prompt: string, _stage: RoleRecoveryStage = "initial", _index = 0, planning = false): Promise<SubagentResult> => {
@@ -1434,16 +1473,23 @@ async function spawnChecked(
     const name = planning ? params.plannerAgent : agentName;
     onProgress?.(`Spawning subagent ${name} (${spawned}/${state.spawnGuard.cap}) in ${params.cwd}`);
     const timedPrompt = role === "verifier" && !planning ? `${prompt}\n\nHOST-OWNED COMMAND TIMING (measurements, not worker claims):\n${JSON.stringify(getCommandTimesForRun())}` : prompt;
-    const operation = () => spawnSubagent(name, timedPrompt, {
+    const replanParent = planning ? state.spawnGuard.admission.store.read().attempts.filter(a => a.role === "planner" && closedAttempt(a)).at(-1) : undefined;
+    if (planning && !replanParent) throw new Error("PLANNER_CONTINUATION_PREDECESSOR_REQUIRED");
+    const operation = () => spawnSubagent(name, timedPrompt, { admission: { role: planning ? "planner" : routingRole, operation: `${name}:${planning ? "planner" : routingRole}:${evidenceContext?.operationKey ?? "role"}`, ...state.spawnGuard.batch(`${state.attempt}:${routingRole}:${state.plan && (evidenceContext?.operationKey ?? evidenceContext?.taskId) ? buildExecutionWaves(state.plan.tasks).findIndex(wave => wave.some(task => task.id === (evidenceContext?.operationKey ?? evidenceContext?.taskId))) : 0}`),
+      ...(_index > 0 || evidenceContext?.continuation ? { entitlement: { kind: "continuation" as const, key: `${name}:${routingRole}`, limit: 7 } }
+        : state.attempt > 1 ? { entitlement: { kind: "retry" as const, key: `${name}:${routingRole}:${evidenceContext?.taskId ?? "role"}`, limit: params.maxRetries } } : {}),
+      ...(replanParent ? { operation: replanParent.operation, entitlement: { kind: "continuation" as const, key: replanParent.operation, limit: 7, predecessor: replanParent.id } } : {}) }, admissionScope: state.spawnGuard, 
       agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress,
-      reserveSpawn: () => { state.spawnGuard.reserve(); },
-      infrastructureRetry: { identity: JSON.stringify([name, routingRole, _stage, _index, prompt, evidenceContext]), reserve: () => {
-        if (!state.spawnGuard.wouldFit(1)) throw new Error("Substrate spawn ceiling exceeded before infrastructure retry.");
-      } },
+      // Same caller-admitted scope at inner authorization and final dispatch,
+      // including initial/recovery planners. The outer observer is too late.
+      externalEvidenceRoots: params.externalEvidenceRoots,
+      infrastructureRetry: { identity: JSON.stringify([name, routingRole, _stage, _index, prompt, evidenceContext]) },
       modelOverride: planning ? toModelOverride(params.plannerModel, params.plannerProvider) : modelOverride,
       // The initial planner is inspection-only too, not just recovery planners.
       // This also installs the capability allowlist used by the launch gate.
       readOnly: planning || role === "planner",
+      executorContinuation: !planning && routingRole === "executor" ? evidenceContext?.continuationRoute : undefined,
+      phaseMutates: !planning && routingRole === "executor",
       verifier: role === "verifier" && !planning,
       ...(role ? { recoverableRole: planning ? "planner" as const : role } : {}),
       workerExecutionConstraints: { ...params.workerExecutionConstraints, protectedAreaAuthorization: {
@@ -1454,7 +1500,11 @@ async function spawnChecked(
       } },
       commandTimingContext: { role: planning ? "planner" : role ?? "executor", stage: _stage },
     });
-    return role ? observeRoleReadOnlyLaunch(params.cwd, params.externalEvidenceRoots ?? [], operation) : operation();
+    try { return await (role ? observeRoleReadOnlyLaunch(params.cwd, params.externalEvidenceRoots ?? [], operation) : operation()); }
+    catch (error) {
+      retainFailedWriterHandoff(error, prompt, evidenceContext?.continuationRoute);
+      throw error;
+    }
   };
   const request = role ? createRoleRecoveryRequest({ role, prompt: task, acceptanceCriteria: state.intake?.successCriteria, allowReplan: params.paradigm !== "verify-only" }) : undefined;
   const result = request ? await runRoleWithRecovery(request, {
@@ -3278,6 +3328,8 @@ async function executeExecutorTaskWithRecovery(
 
   // ── Pre-execution git snapshot (Change 1 foundation) ─────────────
   const preExecSnapshot = capturePreExecutionGitSnapshot(params.cwd);
+  if (!preExecSnapshot.contentSnapshot) throw new Error("CONTENT_OBSERVATION_UNAVAILABLE: before writer dispatch; workspace unreadable.");
+  assertCompleteContentObservation(preExecSnapshot.contentSnapshot);
   const gitForcingBlock = buildGitDiffForcingBlock(preExecSnapshot);
   if (preExecSnapshot.success) {
     emit(
@@ -3289,7 +3341,8 @@ async function executeExecutorTaskWithRecovery(
     );
   }
 
-  const prompt = buildExecutorPrompt(state.intake!, plan, task, gitForcingBlock);
+  let continuationRoute = prepareContinuationRoute(state.runId, task.id, params.cwd, params.externalEvidenceRoots);
+  const prompt = buildExecutorPrompt(state.intake!, plan, task, gitForcingBlock, continuationRoute);
 
   // ── Tier 0: Pre-spawn budget estimation ────────────────────────────
   const budget = estimateExecutorContextBudget(
@@ -3338,10 +3391,11 @@ async function executeExecutorTaskWithRecovery(
     result = await spawnChecked(
       state, params, agents, resolvedAgent, "executor",
       prompt, signal, emit, inheritedModel, mergedOverride,
-      { taskId: task.id, semanticRole: task.role },
+      { taskId: task.id, semanticRole: task.role, continuationRoute, operationKey: task.id },
     );
   } catch (err) {
-    if (err instanceof SubagentInfrastructureError || err instanceof RetryCleanupError) throw err;
+    if (err instanceof SubagentTerminalAmbiguousError || err instanceof SubagentInfrastructureError || err instanceof RetryCleanupError
+      || err instanceof SubagentDetachedError || err instanceof IncompleteWorkerReportError) throw err;
     emit(`Task ${task.id}: spawn failed — ${String(err)}`);
     return {
       taskId: task.id,
@@ -3405,6 +3459,7 @@ async function executeExecutorTaskWithRecovery(
     outputSuffix: outputSuffix ?? undefined,
     toolCalls: result.toolCalls,
     commandTimes: result.commandTimes,
+    admissionAttemptIds: result.admissionAttemptIds,
     processTree: result.processTree,
     processTrees: result.processTrees,
   };
@@ -3462,16 +3517,19 @@ async function executeExecutorTaskWithRecovery(
   };
 
   // ── Tier 2: Handoff continuation (CONTINUE) ────────────────────────
-  if (state.recoveryDepth < maxDepth && state.spawnGuard.wouldFit(1)) {
+  let pendingHandoff = tryReadContinuationContract(task.id, continuationRoute)?.remaining.some(item => item.trim()) === true;
+  for (let continuation = 0; continuation < 7 && (pendingHandoff || continuation === 0) &&
+    state.recoveryDepth < maxDepth && state.spawnGuard.wouldFit(1); continuation++) {
     emit(`Task ${task.id}: attempting handoff continuation (CONTINUE)...`);
 
-    const contract = tryReadContinuationContract(task.id, params.cwd);
+    const contract = tryReadContinuationContract(task.id, continuationRoute);
+    const nextRoute = prepareContinuationRoute(state.runId, task.id, params.cwd, params.externalEvidenceRoots);
     const continuationPrompt = buildExecutorContinuationPrompt({
       taskId: task.id,
       taskDescription: task.description,
       contract: contract ?? undefined,
-      priorOutput: result.text,
-    });
+      priorOutput: output.output,
+    }) + injectContinuationGuardrail(task.id, nextRoute);
 
     const continueBefore = output.postExecSnapshot!;
     let continueResult: SubagentResult;
@@ -3479,10 +3537,12 @@ async function executeExecutorTaskWithRecovery(
       continueResult = await spawnChecked(
         state, params, agents, resolvedAgent, "executor",
         continuationPrompt, signal, emit, inheritedModel, mergedOverride,
-        { taskId: `${task.id}-continue`, semanticRole: task.role },
+        { taskId: `${task.id}-continue`, semanticRole: task.role, continuationRoute: nextRoute, continuation: true, operationKey: task.id },
       );
     } catch (error) {
-      if (error instanceof SubagentInfrastructureError || error instanceof RetryCleanupError) throw error;
+      if (pendingHandoff) throw error;
+      if (error instanceof SubagentTerminalAmbiguousError || error instanceof SubagentInfrastructureError || error instanceof RetryCleanupError
+        || error instanceof SubagentDetachedError || error instanceof IncompleteWorkerReportError) throw error;
       emit(`Task ${task.id}: handoff continuation spawn failed — escalating to split.`);
       state.recoveryLog.push(
         `[RECOVERY] ${task.id}: CONTINUE spawn failed — escalating to SPLIT.`,
@@ -3501,6 +3561,7 @@ async function executeExecutorTaskWithRecovery(
       contextBudget: budget, truncated: continueResult.truncated,
       contextExhaustionSignal: continueResult.contextExhaustionSignal, toolCalls: continueResult.toolCalls,
       commandTimes: continueResult.commandTimes,
+      admissionAttemptIds: continueResult.admissionAttemptIds,
       processTree: continueResult.processTree,
       processTrees: continueResult.processTrees,
     }, continueBefore));
@@ -3512,12 +3573,16 @@ async function executeExecutorTaskWithRecovery(
       return output;
     }
 
+    continuationRoute = nextRoute;
+    pendingHandoff = tryReadContinuationContract(task.id, continuationRoute)?.remaining.some(item => item.trim()) === true;
+    if (pendingHandoff) continue;
     emit(`Task ${task.id}: handoff continuation also exhausted — escalating to split.`);
     state.recoveryLog.push(
       `[RECOVERY] ${task.id}: CONTINUE exhausted — escalating to SPLIT.`,
     );
   }
 
+  if (pendingHandoff) throw new Error("EXECUTOR_CONTINUATION_ENTITLEMENT_OR_CAP_EXHAUSTED");
   return recoverBySplit();
 }
 
@@ -3609,22 +3674,24 @@ async function splitAndExecuteTask(
       break;
     }
 
+    const subtaskRoute = prepareContinuationRoute(state.runId, subtask.id, params.cwd, params.externalEvidenceRoots);
     const subtaskPrompt = buildSubtaskExecutorPrompt(
       subtask,
       task.description,
       partialOutput,
       split.metadata,
-    );
+    ) + injectContinuationGuardrail(subtask.id, subtaskRoute);
 
     let subtaskResult: SubagentResult;
     try {
       subtaskResult = await spawnChecked(
         state, params, agents, resolvedAgent, "executor",
         subtaskPrompt, signal, emit, inheritedModel, mergedOverride,
-        { taskId: subtask.id, semanticRole: task.role },
+        { taskId: subtask.id, semanticRole: task.role, continuationRoute: subtaskRoute, continuation: true, operationKey: task.id },
       );
     } catch (err) {
-      if (err instanceof SubagentInfrastructureError || err instanceof RetryCleanupError) throw err;
+      if (err instanceof SubagentTerminalAmbiguousError || err instanceof SubagentInfrastructureError || err instanceof RetryCleanupError
+        || err instanceof SubagentDetachedError || err instanceof IncompleteWorkerReportError) throw err;
       emit(`Task ${task.id}: subtask ${subtask.id} spawn failed — ${String(err)}`);
       subtaskOutputs.push(observeSubtask({
         taskId: subtask.id,
@@ -3651,6 +3718,7 @@ async function splitAndExecuteTask(
       contextExhaustionSignal: subtaskResult.contextExhaustionSignal,
       toolCalls: subtaskResult.toolCalls,
       commandTimes: subtaskResult.commandTimes,
+      admissionAttemptIds: subtaskResult.admissionAttemptIds,
       processTree: subtaskResult.processTree,
       processTrees: subtaskResult.processTrees,
     }));
@@ -3690,6 +3758,7 @@ async function splitAndExecuteTask(
     exitCode: allClean ? 0 : 1,
     durationMs: totalDuration,
     commandTimes: mergeCommandTimes(...subtaskOutputs.map(item => item.commandTimes)),
+    admissionAttemptIds: subtaskOutputs.flatMap(item => item.admissionAttemptIds ?? []),
     processTrees: subtaskOutputs.flatMap(item => item.processTrees ?? (item.processTree ? [item.processTree] : [])),
     contextBudget: budget,
   };
@@ -3787,44 +3856,6 @@ export function checkContextExhaustion(result: SubagentResult): boolean {
 }
 
 /**
- * Try to read an executor continuation contract from disk.
- * The continuation guardrail instructs executors to write their contract to
- * `continuation-{taskId}.md` (or in cwd).
- */
-function tryReadContinuationContract(
-  taskId: string,
-  cwd: string,
-): ExecutorContinuationContract | null {
-  const candidates = [
-    `${cwd}/continuation-${taskId}.md`,
-    `continuation-${taskId}.md`,
-  ];
-
-  for (const path of candidates) {
-    try {
-      if (!existsSync(path)) continue;
-      const raw = readFileSync(path, "utf-8");
-      // Extract JSON from markdown or raw text
-      const jsonMatch = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
-      const jsonText = jsonMatch?.[1]?.trim() ?? raw.trim();
-      if (!jsonText.startsWith("{")) continue;
-      const parsed = JSON.parse(jsonText);
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        (parsed as Record<string, unknown>).artifactType === "EXECUTOR_CONTINUATION_CONTRACT"
-      ) {
-        return parsed as ExecutorContinuationContract;
-      }
-    } catch {
-      // File doesn't exist, isn't JSON, or isn't a valid contract — skip
-    }
-  }
-
-  return null;
-}
-
-/**
  * Merge two ExecutorOutput objects into one, combining output text.
  */
 function mergeExecutorOutputs(
@@ -3857,6 +3888,7 @@ function mergeExecutorOutputs(
     exitCode: first.exitCode === 0 ? second.exitCode : first.exitCode,
     durationMs: first.durationMs + second.durationMs,
     commandTimes: mergeCommandTimes(first.commandTimes, second.commandTimes),
+    admissionAttemptIds: [...(first.admissionAttemptIds ?? []), ...(second.admissionAttemptIds ?? [])],
     processTrees: [...(first.processTrees ?? (first.processTree ? [first.processTree] : [])), ...(second.processTrees ?? (second.processTree ? [second.processTree] : []))],
     contextBudget: first.contextBudget,
     truncated: second.truncated ?? first.truncated,

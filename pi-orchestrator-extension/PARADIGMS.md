@@ -2,6 +2,24 @@
 
 This document describes the orchestration paradigms (shapes) available in the Pi orchestrate extension and how to add new ones.
 
+## Separate headless L2 write-review-fix selector (source only)
+
+`write-review-fix-v1` is one fixed public `headless_coordinator` composition, NOT a stock paradigm/workflow engine. Full exact authority/original scope plus strict workId/criteria/artifact DATA selects write-0 coder/Sol6.1 HIGH → review-0 fresh reviewer/Astra HIGH; PASS stops after two. Only fully qualified semantic FAIL and confirmed publication keeps this live composition open for diagnose-1 fresh blind read-only planner/Astra HIGH → repair-1 ONE fresh coder/Sol6.1 HIGH → review-1 fresh reviewer/Astra HIGH. All routes openai-codex, five finite seats maximum, no initial planner/sixth helper/extra repair/fallback/replay/adoption/cap reset. Repeated agent names are distinct internal seats; no caller seat field. Existing health reservations and ceiling12 remain, minimum7. Existing enumerated files, one frozen existing required `.cjs` test only; no new files/changed acceptance. Complete setup/freshness/stock admission and all other selectors/L3 remain.
+
+Diagnosis excludes added review reasoning/history/theories, repair gets validated advisory diagnosis, fresh reviews get full authority and pinned C1/C2 only and independently test once. First FAIL and every operation remain in history despite later UNKNOWN. Only confirmed terminal summary/verdict/completion qualify acceptance; stale PASS after faults cannot. Dispatch-input independence is not ambient secrecy; writer receipts lack content binding and sanitized JSON may already be canonicalized. See [contract](../agent/skills/headless-orchestration/references/run-example.md#named-write-review-fix-v1) and [canonical limits](../agent/skills/headless-orchestration/references/known-limitations.md). Source-only finite consumer-policy tests are not installed/real-model/native/whole-launch proof. Item1 kit remains PARKED; parent owns later independent review and shipping.
+
+## Separate headless L2 milestone-blind selector (source only)
+
+`milestone-blind-v1` is one fixed L2 call, not a new workflow/engine: launch or dry-run with the exact owner task/original scope and strict `blindReview` v1 criterion/artifact manifest (see [API](../agent/skills/headless-orchestration/references/run-example.md#named-milestone-blind-v1)). It selects only reviewer/openai-codex/gpt-6-astra/HIGH; no planner/writer/repair/retry/replay. Minimum three physical starts retains both health reservations; cap12/stock literal command/noForceKill remain unchanged. Code excludes coordinator/planner/writer history channels from constructed dispatch. Complete authority, including any theories in that brief, survives verbatim. This is dispatch-input-only blindness, not ambient context secrecy or model-quality certification.
+
+Content and physical identity pins recheck at guard/admission/producer/result/publication endpoints. Mandatory owner-authority covers the entire brief; criterion text is a verbatim substring, never a replacement for owner acceptance. Strict digest-bound findings/citations and separately qualified exact test accounting yield reconciled PASS/FAIL/UNKNOWN coverage; semantic FAIL remains visible even with independent qualification UNKNOWN. Default PEV, sole planner, supplied-plan, review-only, smoke and L3 are unchanged. No installation/live-model/whole-launch proof is implied.
+
+## Separate headless L2 smoke selector (source only)
+
+This is not a new `/orchestrate` engine or stock paradigm. One `headless_coordinator` call with `action:"launch",level:2,pattern:"smoke-v1",smokeChecks:["review-only-contract"]` and the complete original task/cwd/writeSet/evidence selects one fresh Astra HIGH reviewer-role **operation invoker**, zero planner/writer. The sole code-owned check maps to the ordinary `pi-test-node-file` on `agent/skills/headless-orchestration/tests/item4-review-only.test.cjs`; scope must already admit that physical test. Omit requestedHelpers/plan/reviewChecks; no caller commands/paths, extra tests, semantic review, repairs or retries. Dry-run is complete setup only. The unchanged literal stock command/config admission still applies.
+
+The helper returns exactly `{"schemaVersion":1,"pattern":"smoke-v1","checks":[{"name":"review-only-contract"}]}`. Host-owned producer identities/receipts, not self-certified PASS or echoed tool IDs, determine exact named PASS/FAIL/UNKNOWN coverage in `smoke-result.json` and completion/status `smokeCoverage`. Missing/unqualified authority is UNKNOWN. Task acceptance remains not-assessed and durable verdict unknown; no semantic reviewer-verdict publication. Scope/runtime/closure and ordinary/default/review-only/supplied-plan/L3 fences remain. This source-only slice is not installation or live-model/full acceptance proof.
+
 ## Available Paradigms
 
 | Name | Description |

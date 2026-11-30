@@ -90,7 +90,7 @@ async function runWinLifecycleProcessTrace(
   const { params, signal, onUpdate, inheritedModel, agents } = context;
   const emit = (text: string) => onUpdate?.({ content: [{ type: "text", text }] });
 
-  const spawnGuard = new SpawnGuard(Math.min(params.maxSubagents, 6));
+  const spawnGuard = new SpawnGuard(context.admission, Math.min(params.maxSubagents, 6));
   emit("win-lifecycle-process-trace: starting 3-phase non-invasive harness orchestration.");
 
   throwIfAborted(signal);
@@ -132,7 +132,7 @@ async function runWinLifecycleProcessTrace(
   // ── Phase 1: trace-runbook-and-harness-plan ────────────────────────────
   {
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     emit(
       `win-lifecycle-process-trace: phase 1/3 trace-runbook-and-harness-plan ` +
       `spawning planner (${spawned}/${spawnGuard.cap}).`,
@@ -140,7 +140,7 @@ async function runWinLifecycleProcessTrace(
     const result = await spawnSubagent(
       params.plannerAgent,
       buildPlannerPrompt(params.task),
-      {
+      { admission: spawnGuard.batch("phase-0", "phase-0"), admissionScope: spawnGuard, 
         agents,
         cwd: params.cwd,
         allowLocalModel: params.allowLocalModel,
@@ -161,7 +161,7 @@ async function runWinLifecycleProcessTrace(
   // ── Phase 2: non-invasive-harness-materialization ─────────────────────
   {
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     const plannerRunbook = phaseOutputs[0]?.text ?? "";
     emit(
       `win-lifecycle-process-trace: phase 2/3 non-invasive-harness-materialization ` +
@@ -170,7 +170,7 @@ async function runWinLifecycleProcessTrace(
     const result = await spawnSubagent(
       params.executorAgent,
       buildExecutorPrompt(params.task, plannerRunbook),
-      {
+      { admission: spawnGuard.batch("phase-1", "phase-1"), admissionScope: spawnGuard, 
         agents,
         cwd: params.cwd,
         allowLocalModel: params.allowLocalModel,
@@ -191,7 +191,7 @@ async function runWinLifecycleProcessTrace(
   // ── Phase 3: trace-evidence-verification ──────────────────────────────
   {
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     const executorOutput = phaseOutputs[1]?.text ?? "";
     emit(
       `win-lifecycle-process-trace: phase 3/3 trace-evidence-verification ` +
@@ -200,7 +200,7 @@ async function runWinLifecycleProcessTrace(
     const result = await spawnSubagent(
       params.verifierAgent,
       buildVerifierPrompt(params.task, executorOutput, runnerModel),
-      {
+      { admission: spawnGuard.batch("phase-2", "phase-2"), admissionScope: spawnGuard, 
         agents,
         cwd: params.cwd,
         allowLocalModel: params.allowLocalModel,

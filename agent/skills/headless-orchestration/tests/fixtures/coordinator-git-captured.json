@@ -1,0 +1,5 @@
+{
+  "description": "Exact pre-repair07 production Git wrappers, retained solely for NONEXECUTING CONTRACT RED; never launch a child with these options.",
+  "prepare": "function git(root, args) {\n  const result = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true });\n  if (result.error || result.status !== 0) throw Error('PUBLIC_TRACKED_SOURCE_REQUIRED');\n  return result.stdout.trim();\n}",
+  "pinned": "function git(root,args,input){\n const result=cp.spawnSync('git',['-C',root,...args],{input,encoding:'utf8',windowsHide:true});\n if(result.error||result.status!==0)throw Error('PINNED_SOURCE_GIT_FAILED');\n return result.stdout;\n}"
+}

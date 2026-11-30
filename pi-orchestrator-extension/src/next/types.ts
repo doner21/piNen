@@ -194,6 +194,7 @@ export interface CompiledWorkflow {
 }
 
 export interface ProcessStatus {
+  /** Positively observed root, not an authorization charge or unknown creation. */
   started: boolean;
   exitCode: number | null;
   signal?: string;
@@ -321,6 +322,7 @@ export interface RunEvent {
   seq: number;
   at: string;
   type:
+    | "run.admission.outcome"
     | "run.created"
     | "run.resumed"
     | "run.paused"
@@ -409,6 +411,8 @@ export interface RunProjection {
 }
 
 export interface KernelOptions {
+  /** HOST failure observation; never grants admission. */
+  onHostFailure?: (error: unknown) => void;
   runId: string;
   workspaceRoot: string;
   input: Record<string, JsonPrimitive>;

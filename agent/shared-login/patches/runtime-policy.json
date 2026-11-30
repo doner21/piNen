@@ -1,0 +1,33 @@
+{
+  "targets": {
+    "node_modules/@earendil-works/pi-ai/dist/auth/oauth/openai-codex.js": "4628ca3876eae1e2522ee26093d322d85bd3eda241166d0c14d1e42dfdca8172",
+    "dist/cli.js": "301519f65779f7b5eabe601d37ea574856e211aff2309540197a1ced37b92f9e",
+    "dist/bundle/cli.js": "aa8ae878ff59ce9f814ac072075d75482f1379be41e120a47afd193d766a16d5",
+    "dist/main.js": "f0f43fb69a0d4286958355ad98330366eead70d6e508e999d00f0cc22a47fd82",
+    "dist/migrations.js": "654e597a0232d1e16e3b883630590bd2bb7f3fb74f76c584ef40aa61ee812d19",
+    "dist/cli/auth-check.js": "547237ec2136f6e35f8b8b904918c2a9d86bd1efa3c43f8e131cadc428c69b73",
+    "dist/cli/credential-print.js": "99403026f5e4feb22584f28e15c7e5f9740da2f4d6381ef73d74a10d2e4c15b4",
+    "dist/core/model-runtime.js": "a2768a5dffe2e404a58ecaf894d10120f7383bedc70969634aff1e24d387b44d",
+    "dist/core/runtime-credentials.js": "bc2c8b17a3a4d2258219614b5bdba083bc61fe83fa6bad378c73387355428571",
+    "dist/core/auth-storage.js": "1c423af2ffb626f80be27df8562863f6bb6dba6144d5700f26efa180fa8bfa28",
+    "node_modules/@earendil-works/pi-ai/dist/compat.js": "11db106ba00acf3878ee96477fb3635ffea9384cbe1bc8bf40dc3420c1323f6b",
+    "node_modules/@earendil-works/pi-ai/dist/models.js": "192ba19fd6ea9707b5ce5a4118a69ab272cc1b077385747c2de95b09eb7e0e1e",
+    "node_modules/@earendil-works/pi-ai/dist/auth/resolve.js": "6a5d642b992569cad27b1c9261390a3569472b77c1a3559b81a3450462a223e2",
+    "dist/bundle/chunks/chunk-OJP47DM6.js": "46ef6047529c07cd495b35505d075e4338b592d3da7e75df215405ff74bcb39f",
+    "dist/bundle/chunks/chunk-RCZIEVGO.js": "9c5633702b97bb5f5b0d9cc1a5620443939c4a38de89470a635e41492a7a556d",
+    "dist/core/agent-session.js": "925486f3bbd03c5bae44c639e0a31387bbc0a0013dff08cce455e082ef66fbc7",
+    "dist/core/agent-session-runtime.js": "031af818bbb1f92f1296f5ab3813cb0ff55d898ecfa0fe4b6a755e3f93b8ec5d",
+    "dist/core/cooperative-replacement.js": "af3769225d27e0c21880143e8a0386f4d9630fd98c3f61fde194653975423348",
+    "dist/core/host-work.js": "5c83fcd47455a602c84c8d3f10aaeb2c030b412db9b9d21938cd70c07b030d96",
+    "dist/modes/interactive/host-controller.js": "b2b33d234d18c6be9ab2119cee061da1112e4fdbb5286d964a60919443ad533f",
+    "dist/modes/interactive/host-operations.js": "7da7602560d1d0627f2759e983c6e44ece43f1d60b5f65098a05ef1c20c29511",
+    "dist/modes/interactive/interactive-mode.js": "a52be51a73643f006280995b7fd91758613fb4be272249abeb7487112529be00"
+  },
+  "diagnosticTargets": {
+    "node_modules/@earendil-works/pi-ai/dist/api/openai-codex-responses.js": "c2cb0c519e59b50527c6f2ecc8b948e0e5bb7de045ce60b1f97e154e16b99298",
+    "dist/bundle/chunks/openai-codex-responses-QDSOTBBO.js": "3bf650af1bf58bdb748f4030d23fea454d00e255b1731ca4dcb9c691dce7335f"
+  },
+  "unchangedTargets": {
+    "dist/index.js": "fb691e7ec7841ecf9a3dff588b65f310d18f6d34e808089f9d5cd6b133957b6d"
+  }
+}

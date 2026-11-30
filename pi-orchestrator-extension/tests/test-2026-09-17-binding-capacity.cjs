@@ -21,6 +21,7 @@ process.env.PI_CODING_AGENT_DIR = agentDir;
 for (const directory of [workspace, agentDir, process.env.PI_ORCHESTRATOR_RUNS_ROOT, process.env.PI_ORCHESTRATOR_NEXT_RUNS_ROOT]) {
   fs.mkdirSync(directory);
 }
+require('./fixtures/round10-ordinary-safety.cjs').privateSettings(agentDir);
 function restoreRoots() {
   for (const [key, value] of Object.entries(previousRoots)) {
     if (value === undefined) delete process.env[key];

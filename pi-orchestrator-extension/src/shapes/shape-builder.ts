@@ -95,7 +95,7 @@ async function runShapeBuilder(
 ): Promise<OrchestrationShapeResult> {
   const { params, signal, onUpdate, inheritedModel, agents } = context;
   const emit = (text: string) => onUpdate?.({ content: [{ type: "text", text }] });
-  const spawnGuard = new SpawnGuard(Math.min(params.maxSubagents, 2));
+  const spawnGuard = new SpawnGuard(context.admission, Math.min(params.maxSubagents, 2));
 
   emit("Shape-builder: deterministic meta-constructor starting.");
   throwIfAborted(signal);
@@ -158,22 +158,29 @@ async function runShapeBuilder(
   const anchoredEdits: ShapeBuilderAnchoredEdit[] = [
     // index.ts: import
     {
-      path: "src/index.ts",
+      path: "src/ordinary-registration.ts",
       anchor: "// shape-builder generated imports:end",
       action: "insert",
       content: `import { ${toIdentifierName(targetName)} } from "./shapes/${targetName}";`,
     },
     // index.ts: registry entry
     {
-      path: "src/index.ts",
+      path: "src/ordinary-registration.ts",
       anchor: "// shape-builder generated registry entries:end",
       action: "insert",
       content: `  ["${targetName}", ${toIdentifierName(targetName)}],`,
     },
     // index.ts: paradigm valid-values name
     {
-      path: "src/index.ts",
+      path: "src/ordinary-registration.ts",
       anchor: "// shape-builder generated paradigm names:end",
+      action: "insert",
+      content: `  "${targetName}",`,
+    },
+    // The public entry exposes names without loading ordinary implementations.
+    {
+      path: "src/native-shape-names.ts",
+      anchor: "// shape-builder generated native names:end",
       action: "insert",
       content: `  "${targetName}",`,
     },
@@ -312,7 +319,7 @@ async function runShapeBuilder(
 
   // ── Step 10: Spawn independent verifier ─────────────────────────────────
   emit("Shape-builder: spawning independent implementation verifier...");
-  const spawned = spawnGuard.reserve();
+  const spawned = spawnGuard.spawned;
   emit(`Shape-builder: verifier spawn (${spawned}/${spawnGuard.cap}).`);
 
   // Clone verifier profile with read/bash/grep tools
@@ -334,7 +341,7 @@ async function runShapeBuilder(
     const verifierResult = await spawnSubagent(
       params.verifierAgent,
       verifierPrompt,
-      {
+      { admission: spawnGuard.batch("implementation-verification", "implementation-verification"), admissionScope: spawnGuard, 
         agents: verifierAgents,
         cwd: params.cwd,
         allowLocalModel: params.allowLocalModel,

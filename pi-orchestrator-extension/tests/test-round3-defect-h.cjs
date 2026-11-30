@@ -5,6 +5,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
+const scheduler = require('./fixtures/round10-scheduler-boundary.cjs').createSchedulerBoundary();
+const { Date } = scheduler.globals;
 
 const ROOT = path.resolve(__dirname, "..");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "round3-defect-h-"));
@@ -61,18 +63,8 @@ const ctx = {
   ui: { notify() {} },
 };
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(predicate, label, timeoutMs = 2500) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await sleep(20);
-  }
-  throw new Error(`Timed out waiting for ${label}`);
-}
+const sleep = scheduler.advance;
+const waitFor = scheduler.until;
 
 async function emit(name, event = {}) {
   for (const handler of listeners.get(name) || []) await handler(event, ctx);
@@ -102,7 +94,7 @@ function injectPending(id, message) {
   fs.writeFileSync(storePath, JSON.stringify(store, null, 2));
 }
 
-(async () => {
+async function run() {
   try {
     const stubs = {
       piAi: path.join(home, "stub-pi-ai.cjs"),
@@ -122,7 +114,7 @@ function injectPending(id, message) {
         typebox: stubs.typebox,
       },
     });
-    const extension = jiti(path.join(ROOT, "..", "agent", "extensions", "agent-scheduler", "index.ts")).default;
+    const extension = scheduler.load(path.join(ROOT, "..", "agent", "extensions", "agent-scheduler", "index.ts")).default;
     extension(pi);
 
     await emit("session_start", { reason: "startup" });
@@ -188,7 +180,9 @@ function injectPending(id, message) {
     }
     fs.rmSync(home, { recursive: true, force: true });
   }
-})().catch((error) => {
+}
+module.exports = { run };
+if (require.main === module) run().catch((error) => {
   console.error(error?.stack || error);
   process.exitCode = 1;
 });

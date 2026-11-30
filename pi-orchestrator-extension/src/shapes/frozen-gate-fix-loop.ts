@@ -47,7 +47,7 @@ import {
   truncateWithNotice,
   type SubagentResult,
 } from "../substrate";
-import { RunStateStore, collectSurvivorResult, type TerminalNoRetryState } from "../run-state";
+import { RunStateStore, collectSurvivorResult, assertLegacyWriterResumeSafety, type TerminalNoRetryState } from "../run-state";
 import {
   captureWriteSetSnapshot,
   evaluateWriteSetObservation,
@@ -56,7 +56,6 @@ import {
 import { resolveRouteOverride, formatRouteLabel } from "../routes";
 import {
   runDeterministicPhase,
-  checkpointPayload,
   formatDeterministicPhaseForReport,
   DeterministicPhaseError,
   type DeterministicPhaseOutput,
@@ -140,7 +139,7 @@ async function runFrozenGateFixLoop(context: OrchestrationShapeContext): Promise
 
   const maxRetries = Number.isFinite(params.maxRetries) && params.maxRetries >= 0 ? params.maxRetries : DEFAULT_MAX_RETRIES;
   const maxAttempts = clampIterations(maxRetries + 1);
-  const spawnGuard = new SpawnGuard(Math.min(params.maxSubagents, maxAttempts * 2));
+  const spawnGuard = new SpawnGuard(context.admission, Math.min(params.maxSubagents, maxAttempts * 2));
 
   // Pre-allocated stage names for index stability across resume.
   const stageNames = ["freeze-verify"];
@@ -179,6 +178,7 @@ async function runFrozenGateFixLoop(context: OrchestrationShapeContext): Promise
   // phases restore from checkpoint / collect a survivor / respawn.
   const runId = context.runId;
   const resume = context.resumeState;
+  if (resume) assertLegacyWriterResumeSafety(resume);
   const store = resume
     ? RunStateStore.open(resume.state.runId)
     : runId
@@ -417,11 +417,11 @@ async function runFrozenGateFixLoop(context: OrchestrationShapeContext): Promise
     }
 
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     emit(`frozen-gate-fix-loop: ${name} spawning ${agentName} (${spawned}/${spawnGuard.cap}).`);
     let result: SubagentResult;
     try {
-      result = await spawnSubagent(agentName, prompt, {
+      result = await spawnSubagent(agentName, prompt, { admission: spawnGuard.batch(name, name), admissionScope: spawnGuard, 
         agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress: emit,
         modelOverride: route,
         phaseMutates: mutatingPhase,
@@ -447,6 +447,7 @@ async function runFrozenGateFixLoop(context: OrchestrationShapeContext): Promise
           recordedAt: new Date().toISOString(),
           errorMessage: error.info.errorMessage,
           agentName: error.info.agentName,
+          phaseResultFile: error.info.phaseResultFile,
           exitCode: error.info.exitCode,
           spawnedCount: Math.max(1, spawnGuard.spawned),
         }, error.info.candidate);
@@ -484,7 +485,7 @@ async function runDeterministicVerify(
 ): Promise<DeterministicPhaseOutput> {
   emit(`frozen-gate-fix-loop: ${name} (DETERMINISTIC verify-hash, no LLM).`);
   const out = await runDeterministicPhase({ op: "verify-hash", cwd, inputs: { path: docAbs, reference } });
-  store?.checkpointPhase(indexOf(name), name, checkpointPayload(out));
+  store?.checkpointDeterministicPhase(indexOf(name), name, out);
   return out;
 }
 

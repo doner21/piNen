@@ -12,8 +12,21 @@ function check(ok,label){if(!ok)throw Object.assign(Error(label),{safeLabel:true
  const log=path.join(dir,'phase.log');appendSubagentPhaseLog(log,'stdout',payload);
  appendSubagentPhaseLog(log,'stdout',secret);appendSubagentPhaseLog(log,'stderr','refresh_');appendSubagentPhaseLog(log,'stderr','token='+secret);
  check(!fs.readFileSync(log,'utf8').includes(secret),'shared phase log redaction');
+ // Modeled unit protocol, not a spawned worker or an OS-generation observation.
+ // Use the installed SDK producer for a final assistant message; the payload is
+ // report TEXT containing hostile provider JSON, not an assistant error field.
+ // No PID, process tree, ownership, or terminal facts are supplied by this test.
+ const {fauxAssistantMessage}=require(path.join(ROOT,'node_modules/@earendil-works/pi-ai'));
+ const report=fauxAssistantMessage(payload,{stopReason:'stop'});
+ const result={agentName:'worker',task:'binding task',text:payload,stderr:payload,exitCode:0,durationMs:0,events:3};
+ const unreported=new SubagentPhaseResultRecorder(path.join(dir,'unreported.result.json'),'worker','binding task',Date.now());
+ unreported.complete({...result});
+ check(unreported.readComplete()===undefined,'missing terminal protocol is never a successful result');
  const recorder=new SubagentPhaseResultRecorder(path.join(dir,'phase.result.json'),'worker','binding task',Date.now());
- recorder.complete({agentName:'worker',task:'binding task',text:payload,stderr:payload,exitCode:0,durationMs:0,events:0});
+ recorder.observeEvent({type:'agent_start'});
+ recorder.observeEvent({type:'message_end',message:report});
+ recorder.observeEvent({type:'agent_end',messages:[report]});
+ recorder.complete(result);
  check(!fs.readFileSync(recorder.file,'utf8').includes(secret),'shared phase result redaction');
  const saved=recorder.readComplete();check(saved?.task==='binding task'&&saved?.agentName==='worker','authoritative phase bindings preserved');
  const failed=new SubagentPhaseResultRecorder(path.join(dir,'failure.result.json'),'worker','binding task',Date.now());

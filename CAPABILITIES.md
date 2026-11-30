@@ -34,6 +34,9 @@ Shared orchestration capabilities include:
 - read-only discovery planning on PEV/dual-plan plus deterministic predicted-write-set enforcement on PEV/frozen-gate;
 - terminal no-retry handling when a mutating child loses its result stream;
 - Windows child-process recovery/evidence;
+- round 10 hardening: owned worker launch and readiness, health-only startup checks, run admission, portable discovery, plan-safety and write-scope checks, retained-partial inspection after a failed writer, structured provider-error diagnostics, and one fresh same-route replacement after a pure transport failure;
+- an optional Windows Job Object observer (`pi-orchestrator-extension/native/windows-job-observer.cs`, built locally with `npm run build:native-observer`; observation only, no process control);
+- Level 2 headless coordination (`headless_coordinator` tool and `headless-orchestration` skill) with fixed named patterns: write-review-fix, milestone-blind review and smoke checks;
 - plain-language completion reports without extra policy paperwork.
 
 ## Persistent memory
@@ -71,7 +74,10 @@ The committed `graphify-brain/` starts empty.
 - explicit continuation/handoff contracts;
 - optional idempotent Pi core patch for command dispatch;
 - startup/shutdown Graphify maintenance coordination;
-- automated isolated Git backup refs with gitleaks and protected-path gates.
+- automated isolated Git backup refs with gitleaks and protected-path gates;
+- scheduler store ownership, overdue-wake drain and successor delivery across sessions;
+- `/new` window feature (`agent/window`): open, hand over, refresh and recover Pi windows, with per-window notes and status;
+- shared login (`agent/shared-login`): one local login service shared by Pi windows, plus a portable standard-Pi recovery setup (`agent/shared-login/portable/setup-standard.ps1`, see `agent/docs/NEW-MACHINE-SETUP.md`).
 
 ## Tool and service integrations
 
@@ -79,7 +85,7 @@ The committed `graphify-brain/` starts empty.
 - **Search:** DuckDuckGo Lite/direct search with browser fallback, image search, reverse-image workflows, Tavily MCP.
 - **MCP:** lazy server connection, progressive tool discovery, direct server calls, OAuth flow support.
 - **Gmail:** send, inbox list, read, and IMAP search with multi-account config.
-- **Telegram:** paired-chat bridge, active-session takeover, daemon fallback, text and photo sending.
+- **Telegram:** paired-chat bridge, active-session takeover, daemon fallback, text and photo sending; forum-topic router with one topic per Pi window, queued messages, a router supervisor, and document sending with a credential filter.
 - **Spotify:** full MCP playback, search, devices, queue, albums, saved tracks, top items, and playlist CRUD/reorder; clean-start playlist helper.
 - **Railway:** projects, services, environments, deploys, domains, variables, storage, metrics, logs, templates, and docs.
 - **Domains:** GoDaddy domain suggestions and availability checks.
@@ -92,7 +98,8 @@ Major extension groups:
 - scheduling, reload, new-session, and context awareness;
 - deterministic subagents and model routing;
 - Graphify and autonomous Graphify;
-- isolated Git backup, a retired checkpoint compatibility stub, and destructive-command confirmation;
+- isolated Git backup, a retired checkpoint compatibility stub, and destructive-command confirmation (an unanswered prompt auto-answers "No" after 10 minutes so unattended sessions do not freeze);
+- headless coordinator, session-switch status, and the `/new` window extension;
 - browser/search, Playwright, Railway, GoDaddy, MCP status;
 - Gmail, Spotify, and Telegram;
 - thinking level, verbosity, todos, logo/widget, and test utilities.
@@ -119,7 +126,9 @@ Specialist `orch-*` sidecars cover:
 
 No project-specific profiles are included.
 
-## Active skills — 48
+## Active skills — 53
+
+Added since the October sync: `engram-windowshide-reapply` (rebuild the console-hiding Engram pair) and `maxpatch` (build and troubleshoot Max/MSP patches). `headless-orchestration`, `telegram-enable` and `telegram-logon` are also included.
 
 ```text
 agent-new-session                 agent-reload

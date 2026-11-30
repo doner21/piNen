@@ -106,7 +106,7 @@ async function driveShape(params, env) {
       },
     },
   }));
-  fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "audit-model" }));
+  require('./fixtures/round10-ordinary-safety.cjs').privateSettings(agentDir, { defaultProvider: "fixture", defaultModel: "audit-model" });
   // Frozen gate doc + a completed-run evidence directory with gate-evidence files.
   const docContent = Buffer.from("FROZEN GATE SPEC v1\nAcceptance: all findings resolved.\n");
   const docPath = path.join(tmp, "gate.md");
@@ -135,6 +135,7 @@ async function driveShape(params, env) {
   ].join("\n");
 
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousCli = process.env.PI_CLI_PATH, previousLog = process.env.FAKE_PI_LOG;
   process.env.PI_CLI_PATH = path.join(__dirname, "fake-pi.cjs");
   process.env.FAKE_PI_LOG = logPath;
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -153,8 +154,8 @@ async function driveShape(params, env) {
     const auditedTreeImmutable = auditedPaths.every((file) => fs.readFileSync(file).equals(auditedBefore.get(file)));
     return { result, calls, markdown, details: result.details || {}, tmp, docPath, reference, evidenceDir, auditedTreeImmutable };
   } finally {
-    delete process.env.PI_CLI_PATH;
-    delete process.env.FAKE_PI_LOG;
+    if (previousCli === undefined) delete process.env.PI_CLI_PATH; else process.env.PI_CLI_PATH = previousCli;
+    if (previousLog === undefined) delete process.env.FAKE_PI_LOG; else process.env.FAKE_PI_LOG = previousLog;
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     for (const k of Object.keys((env && env.fakePi) || {})) delete process.env[k];
@@ -304,4 +305,4 @@ async function run() {
   console.log("PASS evidence-audit: static rules, registry discovery, canary, happy PASS (1 safe-tool verifier / 0 planners / 0 executors, immutable evidence), freeze-mismatch zero-spawn, missing-evidence-file zero-spawn, verifier fail-closed on unparseable, route override, checkpoint manifest+routes, resume round-trip");
 }
 
-run().catch((error) => { console.error("test-evidence-audit: FAIL"); console.error(error); process.exit(1); });
+run().catch((error) => { console.error("test-evidence-audit: FAIL"); console.error(error); process.exitCode = 1; });

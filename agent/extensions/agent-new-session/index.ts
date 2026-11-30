@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import {
 	type WriteDiagnosticsOptions,
+	createReplacementObservation,
 	writeDiagnostics as writeCanonicalDiagnostics,
 } from "./diagnostics.ts";
 
@@ -36,8 +37,6 @@ const POLL_INTERVAL_MS = 500;
 const IDLE_TICKS_REQUIRED = 2;
 const VERIFICATION_TIMEOUT_MS = 10_000;
 const EXECUTE_COMMAND_HARD_TIMEOUT_MS = 60_000;
-const RETRY_DELAY_MS = 2_000;
-const MAX_RETRIES = 1;
 
 // ---------------------------------------------------------------------------
 // Lifecycle-race-fix constants
@@ -57,7 +56,7 @@ const LATE_CONFIRMATION_GRACE_MS = 20_000;
 // Types
 // ---------------------------------------------------------------------------
 
-type Phase = "idle" | "polling" | "command-in-flight" | "verifying" | "done" | "failed";
+type Phase = "idle" | "polling" | "command-in-flight" | "verifying" | "done" | "failed" | "cancelled";
 
 interface ExecuteEntry {
 	ts: number;
@@ -216,12 +215,16 @@ let phase: Phase = "idle";
 let pollInterval: ReturnType<typeof setInterval> | undefined;
 let hardTimer: ReturnType<typeof setTimeout> | undefined;
 let verifyTimer: ReturnType<typeof setTimeout> | undefined;
-let retryTimer: ReturnType<typeof setTimeout> | undefined;
 let activeRequestId: string | undefined;
+/** A deferred command may claim its exact generation only once. */
+let commandRequestId: string | undefined;
+function isCurrentRequest(requestId: string): boolean {
+	return activeRequestId === requestId && phase !== "cancelled" && phase !== "idle";
+}
+/** Only a registered bridge command can own a shutdown confirmation. */
+let switchingRequest: { requestId: string; cwd: string } | undefined;
 let newSessionConfirmed = false;
-let retryCount = 0;
 let executeCommandAvailable = false;
-let lastKnownCwd: string | undefined;
 let kickoffMessage: string | undefined;
 
 /** Tracks whether a late-confirmation grace timer is active. */
@@ -231,7 +234,6 @@ function clearAllTimers(): void {
 	if (pollInterval) { clearInterval(pollInterval); pollInterval = undefined; }
 	if (hardTimer) { clearTimeout(hardTimer); hardTimer = undefined; }
 	if (verifyTimer) { clearTimeout(verifyTimer); verifyTimer = undefined; }
-	if (retryTimer) { clearTimeout(retryTimer); retryTimer = undefined; }
 	if (lateConfirmationTimer) { clearTimeout(lateConfirmationTimer); lateConfirmationTimer = undefined; }
 }
 
@@ -255,7 +257,7 @@ function resetToIdle(cwd: string): void {
 // ---------------------------------------------------------------------------
 
 function scheduleIdleNewSession(pi: ExtensionAPI, ctx: ExtensionContext, message?: string): void {
-	if (phase !== "idle" && phase !== "done" && phase !== "failed") {
+	if (phase !== "idle" && phase !== "done" && phase !== "failed" && phase !== "cancelled") {
 		void writeDiagnostics({
 			phase,
 			error: `scheduleIdleNewSession called from non-terminal phase ${phase}; coalesced`,
@@ -268,6 +270,8 @@ function scheduleIdleNewSession(pi: ExtensionAPI, ctx: ExtensionContext, message
 	newSessionConfirmed = false; // Only now safe to clear.
 	activeRequestId = `new-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 	kickoffMessage = message;
+	commandRequestId = undefined;
+	const requestId = activeRequestId;
 
 	const startedAt = Date.now();
 	const cwd = ctx.cwd;
@@ -285,6 +289,7 @@ function scheduleIdleNewSession(pi: ExtensionAPI, ctx: ExtensionContext, message
 	}, cwd, { resetForRequest: true });
 
 	pollInterval = setInterval(() => {
+		if (activeRequestId !== requestId || phase !== "polling") return;
 		attempts++;
 
 		// No give-up deadline. An owner message or scheduler wake arriving after
@@ -389,9 +394,8 @@ function fireNewSession(
 		return;
 	}
 
-	const args = kickoffMessage
-		? JSON.stringify({ kickoff: kickoffMessage })
-		: undefined;
+	// Identity is DATA carried through the public deferred command transport.
+	const args = JSON.stringify({ requestId, kickoff: kickoffMessage });
 	const commandText = args
 		? `/${NEW_SESSION_COMMAND} ${args}`
 		: `/${NEW_SESSION_COMMAND}`;
@@ -403,6 +407,7 @@ function fireNewSession(
 
 	// Single cancellable hard-timeout handle (removed dual-timeout pattern).
 	hardTimer = setTimeout(() => {
+		if (!isCurrentRequest(requestId)) return;
 		hardTimer = undefined;
 		// Hard-timeout fired. Check if confirmation arrived before the timeout.
 		if (newSessionConfirmed) {
@@ -440,11 +445,11 @@ function fireNewSession(
 		// Late-confirmation grace: if session_shutdown:new arrives within this
 		// window, it will set newSessionConfirmed=true and write canonical success.
 		lateConfirmationTimer = setTimeout(() => {
+			if (!isCurrentRequest(requestId)) return;
 			lateConfirmationTimer = undefined;
 			if (newSessionConfirmed) {
 				// Confirmation arrived during grace window. Success.
 				phase = "done";
-				retryCount = 0;
 				void writeDiagnostics({
 					requestId,
 					phase: "done",
@@ -469,15 +474,15 @@ function fireNewSession(
 					cwd,
 					executeCommandAvailable,
 				}, cwd);
-				retryCount = 0;
 				resetToIdle(cwd);
 			}
 		}, LATE_CONFIRMATION_GRACE_MS);
 	}, EXECUTE_COMMAND_HARD_TIMEOUT_MS);
 
-	// Execute command via pi.executeCommand directly (no Promise.race wrapping).
+	// Public dispatch return only acknowledges submission, not replacement.
 	void executeCommand().then(
 		() => {
+			if (!isCurrentRequest(requestId)) return;
 			if (hardTimer) { clearTimeout(hardTimer); hardTimer = undefined; }
 			const duration = Date.now() - cmdStartedAt;
 
@@ -499,16 +504,16 @@ function fireNewSession(
 
 			if (newSessionConfirmed) {
 				phase = "done";
-				retryCount = 0;
 				return;
 			}
 			phase = "verifying";
 			verifyTimer = setTimeout(
-				() => onVerificationTimeout(pi, ctx, cwd, attempts),
+				() => onVerificationTimeout(cwd, attempts, requestId),
 				VERIFICATION_TIMEOUT_MS,
 			);
 		},
 		(e: unknown) => {
+			if (!isCurrentRequest(requestId)) return;
 			if (hardTimer) { clearTimeout(hardTimer); hardTimer = undefined; }
 			const msg = e instanceof Error ? e.message : String(e);
 			const isHardTimeout = msg === "hard-timeout";
@@ -544,24 +549,25 @@ function fireNewSession(
 				cwd,
 				executeCommandAvailable,
 			}, cwd);
-			retryCount = 0;
 			resetToIdle(cwd);
 		},
 	);
 }
 
 function onVerificationTimeout(
-	pi: ExtensionAPI,
-	ctx: ExtensionContext,
 	cwd: string,
 	attempts: number,
+	requestId: string,
 ): void {
+	if (!isCurrentRequest(requestId)) return;
 	verifyTimer = undefined;
+	// Dispatch return is void, not completion. An admitted command still
+	// awaiting the SDK must never be retried behind its eventual veto.
+	if (switchingRequest?.requestId === requestId && !newSessionConfirmed) return;
 
 	// Re-check confirmation before failing (lifecycle-race-fix).
 	if (newSessionConfirmed) {
 		phase = "done";
-		retryCount = 0;
 		void writeDiagnostics({
 			requestId: activeRequestId,
 			phase: "done",
@@ -579,29 +585,13 @@ function onVerificationTimeout(
 		phase: "failed",
 		attempts,
 		newSessionSilentlyFailed: true,
-		error: "executeCommand resolved but session_shutdown{reason:new} was not observed — newSession may have been cancelled (session_before_switch) or the session switch did not take effect",
+		error: "public dispatch returned but session_shutdown{reason:new} was not observed — replacement is unconfirmed (not an explicit SDK veto)",
 		cwd,
 		executeCommandAvailable,
 	}, cwd);
 
-	if (retryCount < MAX_RETRIES) {
-		retryCount++;
-		void writeDiagnostics({
-			requestId: activeRequestId,
-			retried: true,
-			retryCount,
-			cwd,
-			executeCommandAvailable,
-		}, cwd);
-		retryTimer = setTimeout(() => {
-			retryTimer = undefined;
-			phase = "idle";
-			scheduleIdleNewSession(pi, ctx, kickoffMessage);
-		}, RETRY_DELAY_MS);
-	} else {
-		retryCount = 0;
-		resetToIdle(cwd);
-	}
+	// Missing confirmation is not authority to replay an uncertain request.
+	resetToIdle(cwd);
 }
 
 // ---------------------------------------------------------------------------
@@ -620,17 +610,21 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 	// session_shutdown: the reliable SUCCESS signal for new-session.
 	// teardownCurrent("new", ...) emits session_shutdown with reason "new"
 	// BEFORE the old instance is torn down.
-	pi.on("session_shutdown", (event: { reason?: string; targetSessionFile?: string }) => {
+	pi.on("session_shutdown", async (event: { reason?: string; targetSessionFile?: string }) => {
 		clearAllTimers();
 
-		if (event?.reason === "new") {
-			const cwd = lastKnownCwd ?? process.cwd();
+		// An unmanaged /new (including while the idle poll is waiting) is not
+		// a confirmed bridge request. Capture the command's generation/cwd.
+		const request = switchingRequest;
+		if (event?.reason === "new" && request && request.requestId === activeRequestId) {
+			const { requestId, cwd } = request;
 			newSessionConfirmed = true;
 			phase = "done";
-			retryCount = 0;
 
-			void writeDiagnostics({
-				requestId: activeRequestId,
+			// Join best-effort bookkeeping before teardown; do not leave a
+			// detached filesystem write racing extension disposal.
+			await writeDiagnostics({
+				requestId,
 				phase: "done",
 				newSessionConfirmed: true,
 				confirmedAt: Date.now(),
@@ -667,31 +661,28 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 				"the normal way work resumes. The switch waits as long as needed for " +
 				"the agent to become idle; an owner message or wake arriving first only " +
 				"delays it. Always schedule the fallback BEFORE calling agent_new_session.",
-			"The fallback wake must first read the diagnostics. If phase is " +
-				"'polling', the switch is still waiting for idle: end the turn at once " +
-				"so it can happen. If phase is 'done' and work already resumed from the " +
-				"kickoff, do nothing more. Only if phase is 'failed', tell the user once " +
-				"to run /agent-new-session.",
+			"Correlate the exact requestId returned by this tool (including a coalesced " +
+				"response). The fallback must recover that ID from the originating tool result. " +
+				"Another request's global diagnostics are UNKNOWN for this request, regardless " +
+				"of shared cwd/PI_HOME. Do not replay or override a legitimate cancellation.",
 			"The old session and all its in-memory state will be torn down. Only " +
 				"filesystem state (such as agent_scheduler schedules) survives.",
 			"The scheduled continuation's FIRST action must be to READ " +
-				"the canonical Pi-home diagnostics file `<PI_HOME>/agent/agent-new-session-diagnostics.json` " +
-				"(`~/.pi/agent/agent-new-session-diagnostics.json` by default; " +
-				"`C:/Users/you/.pi/agent/agent-new-session-diagnostics.json` on this Windows host) " +
-				"and check `newSessionConfirmed` / " +
-				"`newSessionSilentlyFailed` / `executeCommandRejected` / `phase`. If " +
-				"phase is 'done' and newSessionConfirmed is true, the switch succeeded. " +
-				"If phase is 'polling', the switch is still waiting for this session to " +
-				"go idle: end the turn. If phase is 'failed', the switch did NOT happen — " +
-				"tell the user to run /agent-new-session manually.",
+				"<PI_HOME>/agent/agent-new-session-diagnostics.json (default ~/.pi/agent/" +
+				"agent-new-session-diagnostics.json) and compare requestId with the exact returned ID. " +
+				"For that ID: polling means end the turn for idle; cancelled means the current " +
+				"session was preserved, report once without automatic replay/override. Failed " +
+				"means report the unconfirmed outcome once, not proof that replacement never happened. " +
+				"A valid exact-ID record at <PI_HOME>/agent/agent-new-session-refreshes/<requestId>.jsonl " +
+				"may confirm shutdown; absence/partial records are inconclusive.",
 			"This bridge uses pi.sendUserMessage with expandPromptTemplates:true only " +
 				"after Pi is stably idle. Do not remove that option or call it directly " +
 				"from the active tool turn; otherwise the slash command may become plain " +
 				"model input or run during streaming.",
-			"NOTE: newSessionConfirmed:true and confirmedBy:'session_shutdown:new' are " +
-				"authoritative success signals. If these are present, the session switch " +
-				"succeeded even if executeCommandRejected or hardTimeout are also present " +
-				"(those are late race artifacts that do not affect final status).",
+			"For the exact returned request ID, newSessionConfirmed:true and " +
+				"confirmedBy:'session_shutdown:new' confirm shutdown and dominate late failure " +
+				"metadata. Shutdown alone does not prove successor kickoff or resumed work. " +
+				"If work already resumed from that kickoff, the fallback must do nothing more.",
 		],
 		parameters: Type.Object(
 			{
@@ -709,8 +700,6 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 		),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			lastKnownCwd = ctx.cwd;
-
 			const entry: ExecuteEntry = {
 				ts: Date.now(),
 				phase,
@@ -739,7 +728,6 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 				};
 			}
 
-			retryCount = 0;
 			scheduleIdleNewSession(pi, ctx, params.kickoff);
 			return {
 				content: [
@@ -751,10 +739,12 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 							"and the agent becomes idle (isIdle && !hasPendingMessages), however long " +
 							"that takes; incoming messages only delay it. The old " +
 							"session is torn down; the new session starts with a clean context window. " +
-							"Success is confirmed via session_shutdown{reason:new}. STOP now — do " +
+							"Shutdown is confirmed via session_shutdown{reason:new}, not proof of successor kickoff. STOP now — do " +
 							"no further work in this runtime. Work resumes from the kickoff in the new " +
 							"session; the fallback wake reads <PI_HOME>/agent/agent-new-session-diagnostics.json " +
-							"first and ends its turn at once if the phase is still 'polling'.",
+							"first, correlates this exact returned request ID (other IDs are UNKNOWN), " +
+							"and ends its turn at once if this request is still 'polling'. " +
+							"Cancellation preserves the current session and must not be automatically replayed.",
 					},
 				],
 				details: { command: NEW_SESSION_COMMAND, deferred: true, requestId: activeRequestId, phase: "polling" },
@@ -769,23 +759,39 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 			"fresh one. Passes optional kickoff into withSession.",
 		handler: async (args, ctx) => {
 			let kickoff: string | undefined;
+			let dispatchRequestId: unknown;
+			let internalDispatch = false;
 			if (args) {
 				try {
 					const parsed = JSON.parse(args);
-					kickoff = parsed.kickoff;
+					if (parsed && typeof parsed === "object") {
+						kickoff = typeof parsed.kickoff === "string" ? parsed.kickoff : undefined;
+						internalDispatch = Object.prototype.hasOwnProperty.call(parsed, "requestId");
+						dispatchRequestId = parsed.requestId;
+					}
 				} catch {
 					kickoff = args;
 				}
 			}
 
-			const parentSession = ctx.sessionManager.getSessionFile();
-			const cwd = lastKnownCwd ?? ctx.cwd;
+			if (internalDispatch) {
+				// Never adopt the generation that happens to be current at delivery.
+				if (typeof dispatchRequestId !== "string" || dispatchRequestId !== activeRequestId ||
+					(phase !== "command-in-flight" && phase !== "verifying") ||
+					commandRequestId === dispatchRequestId || switchingRequest) return;
+			} else if (switchingRequest || phase === "polling" || phase === "command-in-flight" || phase === "verifying") {
+				return; // Local coalescing also applies to a manual command.
+			}
 
-			// A direct/manual command needs its own request generation. Tool-driven
-			// dispatch already created one in scheduleIdleNewSession().
-			if (!activeRequestId) {
+			const parentSession = ctx.sessionManager.getSessionFile();
+			const cwd = ctx.cwd;
+
+			// Manual no-arg/plain-text/JSON forms start their own generation.
+			if (!internalDispatch) {
+				clearAllTimers();
 				const startedAt = Date.now();
 				activeRequestId = `new-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
+				dispatchRequestId = activeRequestId;
 				phase = "command-in-flight";
 				newSessionConfirmed = false;
 				await writeDiagnostics({
@@ -809,36 +815,55 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 			// the entire new-session agent run; any later model/tool failure then
 			// reaches InteractiveMode's fatal replacement handler and exits to the
 			// parent shell. The scheduler continuation is the normal wake-up path.
-			const result = await ctx.newSession({
-				parentSession,
-				withSession: kickoff
-					? async (sessionCtx) => {
-						void sessionCtx.sendUserMessage(kickoff).catch((error: unknown) => {
-							const message = error instanceof Error ? error.message : String(error);
-							void writeDiagnostics({
-								requestId: activeRequestId,
-								lateErrorAfterConfirmation: `non-blocking kickoff failed: ${message}`,
-								cwd,
-								executeCommandAvailable,
-							}, cwd);
-						});
-					}
-					: undefined,
-			});
+			const request = { requestId: dispatchRequestId as string, cwd };
+			if (!isCurrentRequest(request.requestId)) return;
+			commandRequestId = request.requestId;
+			switchingRequest = request;
+			const observation = createReplacementObservation(request.requestId, Boolean(kickoff));
+			let kickoffSent = false;
+			let result: { cancelled: boolean };
+			try {
+				result = await ctx.newSession({
+					parentSession,
+					onProgress: observation.onProgress,
+					withSession: kickoff
+						? async (sessionCtx) => {
+							if (!isCurrentRequest(request.requestId) || kickoffSent) return;
+							kickoffSent = true;
+							observation.kickoff("submitted");
+							try {
+								// A wake delivered during session_start can already be running.
+								// Queue behind accepted input rather than reject the one-use kickoff.
+								const pending = sessionCtx.sendUserMessage(kickoff, { deliverAs: "followUp" });
+								observation.kickoff("accepted");
+								// Exact captured request only, including a late rejection after
+								// another request starts. Acceptance is NOT resumed work.
+								void pending.catch(() => { observation.kickoff("failed"); });
+							} catch (error) {
+								observation.kickoff("failed");
+								throw error;
+							}
+						}
+						: undefined,
+				});
+			} finally {
+				if (switchingRequest === request) switchingRequest = undefined;
+			}
 
-			if (result.cancelled) {
-				// An extension cancelled via session_before_switch.
-				// session_shutdown{reason:new} did NOT fire — the verification
-				// timer in fireNewSession will catch this as a silent failure.
-				// Write a cancellation marker for diagnostics.
-				try {
-					const cwd = lastKnownCwd ?? process.cwd();
-					await writeDiagnostics({
-						newSessionCancelled: true,
-						error: "ctx.newSession() returned { cancelled: true } — an extension cancelled via session_before_switch",
-						cwd,
-					}, cwd);
-				} catch { /* best-effort */ }
+			if (result.cancelled && isCurrentRequest(request.requestId) && !newSessionConfirmed) {
+				// Explicit SDK veto is terminal, not an unobserved switch. Keep the
+				// session and incoming work intact; retire only this bridge's work.
+				clearAllTimers();
+				phase = "cancelled";
+				await writeDiagnostics({
+					requestId: request.requestId,
+					phase: "cancelled",
+					newSessionCancelled: true,
+					newSessionSilentlyFailed: false,
+					executeCommandRejected: false,
+					error: "ctx.newSession() returned { cancelled: true } — session_before_switch veto; current session preserved; no automatic retry",
+					cwd,
+				}, cwd);
 			}
 		},
 	});

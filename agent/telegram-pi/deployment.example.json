@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "mode": "topics",
+  "runtimeDir": "C:\Users\you\.pi\agent\telegram-pi\topics",
+  "chatId": -1000000000000,
+  "allowlist": [123456789],
+  "botUsername": "your_bot_username"
+}

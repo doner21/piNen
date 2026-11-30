@@ -1,3 +1,4 @@
+import { settleLaunchBatch } from "../worker-launch";
 /**
  * Shape: preregistered-concurrency-spike
  * ======================================
@@ -16,7 +17,7 @@ import {
   truncateWithNotice,
   type SubagentResult,
 } from "../substrate";
-import { RunStateStore, collectSurvivorResult } from "../run-state";
+import { RunStateStore, collectSurvivorResult, assertLegacyWriterResumeSafety } from "../run-state";
 import { canonicalShapeRole, formatRouteLabel, resolveShapePhaseRoute } from "../routes";
 
 import { GENERIC_EXECUTOR_SHAPE_EXECUTION } from "../supervision";
@@ -74,7 +75,7 @@ async function runPreregisteredConcurrencySpike(context: OrchestrationShapeConte
     (total, phase) => total + (canonicalShapeRole(phase.role, phase.agentName, params) === "verifier" && phase.role === "verifier" ? requestedVerifierCount : 1),
     0,
   );
-  const spawnGuard = new SpawnGuard(Math.min(params.maxSubagents, Math.max(4, requiredSpawns)));
+  const spawnGuard = new SpawnGuard(context.admission, Math.min(params.maxSubagents, Math.max(4, requiredSpawns)));
 
   // Deterministic canary branch — no subagent spawn, no file mutation
   if (params.task.trim().startsWith("SHAPE_CANARY:preregistered-concurrency-spike")) {
@@ -100,6 +101,7 @@ async function runPreregisteredConcurrencySpike(context: OrchestrationShapeConte
   // a later resume invocation ({ resume: "<runId>" }) picks up where the run left off.
   const runId = context.runId;
   const resume = context.resumeState;
+  if (resume) assertLegacyWriterResumeSafety(resume);
   const store = resume
     ? RunStateStore.open(resume.state.runId)
     : runId
@@ -138,13 +140,15 @@ async function runPreregisteredConcurrencySpike(context: OrchestrationShapeConte
     throwIfAborted(signal);
     const priorOutputs = [...outputs];
     const route = resolveShapePhaseRoute(phase.role, phase.agentName, params);
-    const launches = Array.from({ length: instanceCount }, (_, instanceIndex) => {
-      const spawned = spawnGuard.reserve();
+    let phaseOutputs: SubagentResult[];
+    try {
+    phaseOutputs = await settleLaunchBatch(context.admission, Array.from({ length: instanceCount }, (_, i) => i), (_, instanceIndex) => {
+      const spawned = spawnGuard.spawned;
       emit(`preregistered-concurrency-spike: phase ${index + 1}/${PHASES.length} ${phase.name} spawning ${phase.agentName} instance ${instanceIndex + 1}/${instanceCount} on ${formatRouteLabel(route)} (${spawned}/${spawnGuard.cap}).`);
       return spawnSubagent(
         phase.agentName,
         buildPhasePrompt(phase, params.task, priorOutputs),
-        {
+        { admission: spawnGuard.batch(`phase-${index}`, `phase-${index}:${instanceIndex}`), admissionScope: spawnGuard, 
           agents,
           cwd: params.cwd,
           allowLocalModel: params.allowLocalModel,
@@ -152,6 +156,7 @@ async function runPreregisteredConcurrencySpike(context: OrchestrationShapeConte
           inheritedModel,
           onProgress: emit,
           modelOverride: route,
+          phaseMutates: phase.role === "executor",
           ...(store && instanceCount === 1
             ? {
                 abortSurvival: {
@@ -166,11 +171,6 @@ async function runPreregisteredConcurrencySpike(context: OrchestrationShapeConte
       );
     });
 
-    let phaseOutputs: SubagentResult[];
-    try {
-      // Promise.all is intentional: explicit verifierCount means independent
-      // verifier contexts run in parallel before the aggregator phase.
-      phaseOutputs = await Promise.all(launches);
     } catch (error) {
       if (error instanceof SubagentDetachedError && store) {
         store.markDetached(index, phase.name, error.manifest);

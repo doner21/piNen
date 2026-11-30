@@ -148,7 +148,7 @@ try {
   assert.equal("confirmedBy" in diagnostics, false);
 
   const canonicalDirEntries = await readdir(dirname(canonicalPath));
-  assert.deepEqual(canonicalDirEntries, ["agent-new-session-diagnostics.json"], "atomic temp files must not remain");
+  assert.deepEqual(canonicalDirEntries.sort(), ["agent-new-session-diagnostics.json", "agent-new-session-refreshes"], "only diagnostics and compact records may remain; no atomic temp files");
   assert.deepEqual(await readdir(projectA), [], "project A must remain untouched");
   assert.deepEqual(await readdir(projectB), [], "project B must remain untouched");
 

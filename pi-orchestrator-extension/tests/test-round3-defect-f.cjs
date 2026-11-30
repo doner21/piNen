@@ -4,9 +4,11 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const cp = require("node:child_process");
 const Module = require("node:module");
 
+async function run() {
+const boundary = require('./fixtures/round10-integration-boundary.cjs').createIntegrationBoundary();
+const cp = { spawnSync: boundary.spawnSync };
 const ROOT = path.resolve(__dirname, "..");
 const realFixture = JSON.parse(fs.readFileSync(path.join(
   __dirname,
@@ -67,6 +69,7 @@ if (state.status === "plan_checkpoint") {
     }],
     notes: "F commit-aware baseline fixture",
     predicted_write_set: mode === "own" ? ["out.txt"] : [],
+    protected_areas_needed: [],
   });
 } else if (state.status === "executing") {
   if (mode === "own") {
@@ -95,11 +98,14 @@ console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", 
 
 const piModules = path.join(ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "node_modules");
 process.env.NODE_PATH = [piModules, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
+process.env.PI_ORCHESTRATOR_RUNS_ROOT = path.join(home, 'runs');
 process.env.PI_CLI_PATH = worker;
 process.env.PI_NODE_PATH = process.execPath;
 process.env.PI_CODING_AGENT_DIR = agents;
+require('./fixtures/round10-ordinary-safety.cjs').privateSettings(agents, { defaultProvider: 'fixture', defaultModel: 'offline-worker' });
+boundary.addRoutes([['fixture', 'offline-worker']]);
 Module._initPaths();
-const jiti = require(path.join(piModules, "jiti", "lib", "jiti.cjs"))(__filename, { interopDefault: true, moduleCache: false, fsCache: false });
+const jiti = boundary.load;
 const extension = jiti(path.join(ROOT, "src", "index.ts")).default;
 let tool;
 extension({ registerTool(value) { if (value.name === "orchestrate") tool = value; }, registerCommand() {} });
@@ -169,12 +175,16 @@ async function externalCommitIsAdvisoryUntilSupervisorContinue() {
   assert.equal(verified.details.terminalOutcome, "pass");
 }
 
-(async () => {
+return (async () => {
   try {
     await ownExecutorCommitReachesVerifier();
     await externalCommitIsAdvisoryUntilSupervisorContinue();
     console.log("test-round3-defect-f: executor commits are expected; external commits are path advisories until acknowledged");
   } finally {
-    fs.rmSync(home, { recursive: true, force: true });
+    try { boundary.model.assertSettled(); }
+    finally { fs.rmSync(home, { recursive: true, force: true }); }
   }
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+})();
+}
+module.exports = { run };
+if (require.main === module) { process.exitCode = 1; run().then(() => { process.exitCode = 0; }).catch(console.error); }

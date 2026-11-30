@@ -17,9 +17,15 @@
  * RecoveryEntry tracks every recovery attempt so the orchestrator can enforce
  * depth limits and prevent infinite recovery loops.
  *
- * Dependencies: none. This module is pure type definitions and string/builder
- * functions. It does not import from substrate, shape, or any other module.
+ * Shared host-bound routing, physical validation and prompt/readback helpers.
+ * Does not import substrate, shapes or dispatch/recovery authority.
  */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID, createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 // ── Core contract types ────────────────────────────────────────────────────
 
@@ -37,6 +43,9 @@ export interface ExecutorContinuationContract {
   artifactType: "EXECUTOR_CONTINUATION_CONTRACT";
   /** The task ID from the plan this contract covers. */
   taskId: string;
+  /** Host-bound routing identity, never dispatch/continuation authority. */
+  runId?: string;
+  handoffId?: string;
   /** ISO-8601 timestamp when this contract was written. */
   timestamp: string;
   /** Estimated context saturation percent at time of writing (0-100). */
@@ -285,6 +294,164 @@ function computeRemainingObjectives(
   return [`(remaining from: ${truncate(taskDescription, 120)})`];
 }
 
+// ── Host-owned handoff routing (no workspace/default Temp inference) ────────
+
+export interface ContinuationRoute {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly handoffId: string;
+  readonly file: string;
+}
+const routePins = new WeakMap<ContinuationRoute, {
+  directories: Array<{ file: string; identity: string }>;
+  runDir: string; workspace: string; createdAt: string; fileIdentity?: string;
+}>();
+const inside = (root: string, value: string) => {
+  const rel = path.relative(root, value);
+  return !rel || !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`);
+};
+const identity = (stat: fs.Stats) => JSON.stringify([stat.dev, stat.ino, stat.birthtimeMs]);
+function physical(file: string): fs.Stats {
+  if (!path.isAbsolute(file) || path.resolve(file) !== file || fs.realpathSync.native(file) !== file) throw Error("CONTINUATION_CANONICAL_PHYSICAL_REQUIRED");
+  for (let current = file;; current = path.dirname(current)) {
+    if (fs.lstatSync(current).isSymbolicLink()) throw Error("CONTINUATION_LINK_REFUSED");
+    if (current === path.dirname(current)) break;
+  }
+  const stat = fs.lstatSync(file);
+  if (stat.isFile() && stat.nlink !== 1) throw Error("CONTINUATION_HARDLINK_REFUSED");
+  return stat;
+}
+function exists(file: string): boolean {
+  try { fs.lstatSync(file); return true; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+}
+function runBinding(runDir: string, runId: string, workspace: string) {
+  const file = path.join(runDir, "state.json");
+  if (!physical(file).isFile()) throw Error("CONTINUATION_RUN_BINDING_REQUIRED");
+  const state = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (state.runId !== runId || state.params?.cwd !== workspace || typeof state.createdAt !== "string") throw Error("CONTINUATION_RUN_BINDING_REFUSED");
+  return state.createdAt as string;
+}
+
+/** Only the explicitly configured, existing run-state root grants scratch
+ * authority. The default live runs root, arbitrary tempDir strings and worker
+ * paths grant none. A unique record directory survives prompt-temp cleanup.
+ * Missing/unsafe authority returns undefined BEFORE any write. */
+export function prepareContinuationRoute(
+  runId: string | undefined, taskId: string, workspace: string, evidenceRoots: string[] = [],
+): ContinuationRoute | undefined {
+  try {
+    const root = process.env.PI_ORCHESTRATOR_RUNS_ROOT;
+    if (!root || !runId || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(runId)
+      || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(taskId)) return undefined;
+    if (!physical(root).isDirectory() || !physical(workspace).isDirectory()) return undefined;
+    const runDir = path.join(root, runId);
+    if (!physical(runDir).isDirectory()) return undefined;
+    const protectedRoots = [workspace, path.join(os.homedir(), ".pi"),
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.."), ...evidenceRoots];
+    for (const forbidden of protectedRoots) {
+      // Evidence must itself be physically canonical; nonexistent protected
+      // live roots still exclude their lexical subtree.
+      if (evidenceRoots.includes(forbidden)) physical(forbidden);
+      if (inside(forbidden, root) || inside(root, forbidden)) return undefined;
+    }
+    const createdAt = runBinding(runDir, runId, workspace);
+    const directories: Array<{ file: string; identity: string }> = [];
+    for (const base of [root, runDir, workspace, ...evidenceRoots]) {
+      for (let file = base;; file = path.dirname(file)) {
+        const stat = physical(file);
+        if (!stat.isDirectory()) return undefined;
+        if (!directories.some(pin => pin.file === file)) directories.push({ file, identity: identity(stat) });
+        if (file === path.dirname(file)) break;
+      }
+    }
+    const handoffId = randomUUID(), dir = path.join(runDir, `handoff-${handoffId}`);
+    if (exists(dir) || directories.some(pin => identity(physical(pin.file)) !== pin.identity)
+      || runBinding(runDir, runId, workspace) !== createdAt) return undefined;
+    // All authority, physical path and overlap checks precede the first write.
+    fs.mkdirSync(dir, { mode: 0o700 });
+    directories.push({ file: dir, identity: identity(physical(dir)) });
+    const route = Object.freeze({ runId, taskId, handoffId, file: path.join(dir, `continuation-${taskId}.md`) });
+    routePins.set(route, { directories, runDir, workspace, createdAt });
+    return validateRoute(taskId, route) ? route : undefined;
+  } catch { return undefined; }
+}
+function validateRoute(taskId: string, route?: ContinuationRoute): route is ContinuationRoute {
+  try {
+    if (!route || route.taskId !== taskId) return false;
+    const pins = routePins.get(route);
+    if (!pins || pins.directories.some(pin => identity(physical(pin.file)) !== pin.identity)) return false;
+    if (runBinding(pins.runDir, route.runId, pins.workspace) !== pins.createdAt) return false;
+    if (exists(route.file)) {
+      const stat = physical(route.file);
+      if (!stat.isFile() || stat.size > 1024 * 1024 || pins.fileIdentity && identity(stat) !== pins.fileIdentity) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+/** Read ONLY the same opaque host route used by the producer; never scan cwd,
+ * accept a worker path, delete the record, or turn metadata into authority. */
+export function readContinuationContract(taskId: string, route?: ContinuationRoute): ExecutorContinuationContract | null {
+  if (!validateRoute(taskId, route)) return null;
+  try {
+    const stat = physical(route.file), fd = fs.openSync(route.file, "r");
+    let raw: string;
+    try {
+      if (identity(fs.fstatSync(fd)) !== identity(stat)) return null;
+      const bytes = Buffer.alloc(stat.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (!count) return null;
+        offset += count;
+      }
+      const after = fs.fstatSync(fd);
+      if (fs.readSync(fd, Buffer.alloc(1), 0, 1, bytes.length) || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs
+        || after.ctimeMs !== stat.ctimeMs || identity(after) !== identity(stat) || !validateRoute(taskId, route)
+        || identity(physical(route.file)) !== identity(stat)) return null;
+      raw = bytes.toString("utf8");
+    } finally { fs.closeSync(fd); }
+    const parsed = JSON.parse(raw.match(/```(?:json)?\s*([\s\S]*?)```/)?.[1]?.trim() ?? raw.trim());
+    if (!parsed || parsed.artifactType !== "EXECUTOR_CONTINUATION_CONTRACT" || parsed.taskId !== taskId
+      || parsed.runId !== route.runId || parsed.handoffId !== route.handoffId
+      || typeof parsed.timestamp !== "string" || !Number.isFinite(Date.parse(parsed.timestamp))
+      || !Number.isFinite(parsed.contextSaturation) || parsed.contextSaturation < 0 || parsed.contextSaturation > 100
+      || ![parsed.completed, parsed.remaining, parsed.filesTouched].every(value => Array.isArray(value) && value.every(item => typeof item === "string"))
+      || !Array.isArray(parsed.decisions) || !parsed.decisions.every((value: any) => value && typeof value.decision === "string" && typeof value.rationale === "string")
+      || typeof parsed.notes !== "string") return null;
+    routePins.get(route)!.fileIdentity = identity(stat);
+    return parsed as ExecutorContinuationContract;
+  } catch { return null; }
+}
+
+/** Durable inspection-only reference. It cannot populate routePins or grant a
+ * continuation launch. Capture only an actually available validated handoff. */
+export interface ContinuationInspectionReference {
+  route: ContinuationRoute;
+  directories: Array<{ file: string; identity: string }>;
+  workspace: string; createdAt: string; fileIdentity: string; sha256: string;
+}
+export function captureContinuationInspection(route?: ContinuationRoute): ContinuationInspectionReference | undefined {
+  if (!route || !readContinuationContract(route.taskId, route)) return undefined;
+  const pins = routePins.get(route)!;
+  return { route: { ...route }, directories: pins.directories.map(pin => ({ ...pin })), workspace: pins.workspace,
+    createdAt: pins.createdAt, fileIdentity: identity(physical(route.file)), sha256: createHash("sha256").update(fs.readFileSync(route.file)).digest("hex") };
+}
+export function inspectContinuationReference(value: ContinuationInspectionReference | undefined, runId: string, runDir: string): { path?: string; status: "available" | "unavailable" } {
+  try {
+    if (!value || value.route.runId !== runId || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(value.route.taskId)
+      || !/^[a-f0-9-]{36}$/.test(value.route.handoffId) || process.env.PI_ORCHESTRATOR_RUNS_ROOT !== path.dirname(runDir)
+      || value.route.file !== path.join(runDir, `handoff-${value.route.handoffId}`, `continuation-${value.route.taskId}.md`)
+      || !Array.isArray(value.directories) || !value.directories.length
+      || value.directories.some(pin => identity(physical(pin.file)) !== pin.identity)
+      || runBinding(runDir, runId, value.workspace) !== value.createdAt
+      || identity(physical(value.route.file)) !== value.fileIdentity
+      || createHash("sha256").update(fs.readFileSync(value.route.file)).digest("hex") !== value.sha256) throw new Error();
+    return { path: value.route.file, status: "available" };
+  } catch { return { status: "unavailable" }; }
+}
+
 // ── Continuation guardrail ─────────────────────────────────────────────────
 
 /**
@@ -298,11 +465,10 @@ function computeRemainingObjectives(
  */
 export function injectContinuationGuardrail(
   taskId: string,
-  tempDir?: string,
+  route?: ContinuationRoute,
 ): string {
-  const contractPath = tempDir
-    ? `${tempDir}/continuation-${taskId}.md`
-    : `continuation-${taskId}.md`;
+  if (!validateRoute(taskId, route)) return "\nCONTINUATION_FILE_OUTPUT_REFUSED: no valid authorized run/task-owned external handoff destination. Do not write any continuation file (including in cwd or inferred Temp). Return remaining context inline if possible. This grants no retry, replay, extra worker or continuation authority.\n";
+  const contractPath = route.file;
   return [
     "",
     "── CONTINUATION GUARDRAIL ──",
@@ -317,7 +483,9 @@ export function injectContinuationGuardrail(
     "```json",
     "{",
     '  "artifactType": "EXECUTOR_CONTINUATION_CONTRACT",',
-    `  "taskId": "${taskId}",`,
+    `  "taskId": ${JSON.stringify(taskId)},`,
+    `  "runId": ${JSON.stringify(route.runId)},`,
+    `  "handoffId": ${JSON.stringify(route.handoffId)},`,
     '  "timestamp": "<ISO-8601 now>",',
     '  "contextSaturation": <0-100>,',
     '  "completed": ["<list of completed sub-objectives>"],',
@@ -331,7 +499,8 @@ export function injectContinuationGuardrail(
     "```",
     "",
     "Do NOT include this contract in your final text output.",
-    "Write it ONLY to the specified file path.",
+    "Write it ONLY to the specified file path. Retain it for host readback; do not delete it.",
+    "This exact record-only scratch grant permits no other output or worker/replay/continuation dispatch.",
     "After writing the contract, proceed with your remaining work if possible.",
     "If you are fully exhausted, signal with a brief final message and stop.",
     "── END GUARDRAIL ──",
@@ -346,15 +515,9 @@ export function injectContinuationGuardrail(
  */
 export function injectContinuationGuardrailSystemPrompt(
   taskId: string,
+  route?: ContinuationRoute,
 ): string {
-  return [
-    "CONTEXT EXHAUSTION SAFETY: If you detect context pressure (repetition,",
-    "output truncation, inability to hold the full task in mind), write a",
-    "continuation contract to `continuation-{taskId}.md` in JSON format with",
-    'fields: artifactType:"EXECUTOR_CONTINUATION_CONTRACT", taskId, timestamp,',
-    "contextSaturation, completed[], remaining[], filesTouched[], decisions[],",
-    "notes. Write to file only, not your output. Then try to finish or stop.",
-  ].join(" ");
+  return injectContinuationGuardrail(taskId, route);
 }
 
 // ── Continuation prompt builder ────────────────────────────────────────────

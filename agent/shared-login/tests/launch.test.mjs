@@ -1,0 +1,23 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import { validateSharedSelection, validateIsolatedLogin, childEnvironment, provisionIsolatedLogin } from '../../skills/headless-orchestration/scripts/launch.mjs';
+const root = process.env.SHARED_LOGIN_TEST_ROOT;
+const cfg = { credentialRenewalOwner: 'shared-login-service', sharedLoginDir: root, runDir: root, cwd: root, piCli: 'nonsecret-cli' };
+const deps = { environment: {} };
+assert.equal(validateSharedSelection(cfg, deps), root);
+assert.equal(validateIsolatedLogin(cfg, deps).credentialContentsRead, false);
+assert.equal(validateSharedSelection({ sharedLoginDir: root }, deps), root);
+assert.equal(validateSharedSelection({}, { environment: { PI_SHARED_LOGIN_DIR: root } }), root);
+for (const extra of [{ credentialRenewalOwner: 'independent-runtime-login' }, { credentialRenewalOwner: 'existing-single-store-no-copy' }, { agentDir: 'DO-NOT-OPEN' }, { sharedLoginDisabled: true }])
+  assert.throws(() => validateIsolatedLogin({ ...cfg, ...extra }, deps), /SHARED_LOGIN_CONFLICT/);
+assert.throws(() => validateSharedSelection(cfg, { environment: { PI_SHARED_LOGIN_DIR: '' } }), /SHARED_LOGIN_/);
+const env = childEnvironment(cfg, deps);
+assert.equal(env.PI_SHARED_LOGIN_DIR, root); assert.equal(env.PI_CLI_PATH, 'nonsecret-cli');
+assert.equal(env.PI_SESSION_FILE, undefined); assert.equal(env.PI_SESSION_ID, undefined);
+assert.equal(env.NODE_OPTIONS, undefined);
+assert.equal(env.PI_CODING_AGENT_DIR, path.join(root, 'runtime/agent'));
+const file = path.join(root, 'nonsecret-config.json'); fs.writeFileSync(file, JSON.stringify(cfg), { flag: 'wx' });
+await assert.rejects(provisionIsolatedLogin(file, 'DO-NOT-OPEN'), /SHARED_LOGIN_PROVISION_REFUSED/);
+assert.equal(fs.existsSync(path.join(root, 'runtime/agent/auth.json')), false);
+console.log('PASS nonsecret shared selection/inheritance, independent+legacy/provisioning conflicts refused before credential access, session/environment isolation retained');

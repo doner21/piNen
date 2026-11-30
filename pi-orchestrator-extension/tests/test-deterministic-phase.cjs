@@ -222,4 +222,4 @@ async function run() {
   console.log("PASS deterministic-phase: ops, verify-hash mismatch (structured), freeze-record no-overwrite, manifest fail-closed, checkpoint round-trip, no-command-execution static");
 }
 
-run().catch((error) => { console.error("test-deterministic-phase: FAIL"); console.error(error); process.exit(1); });
+run().catch((error) => { console.error("test-deterministic-phase: FAIL"); console.error(error); process.exitCode = 1; });

@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
+const writeScope = createRequire(import.meta.url)("./write-scope.cjs");
 
 // ── Predicted-write-set enforcement (predict-then-write) ──────────────
 //
@@ -31,6 +33,42 @@ export interface FileSignature {
   size: number;
   mtimeMs: number;
   sha256: string;
+  /** Physical identity/change token; not inferred from equal final bytes. */
+  identity?: string;
+}
+
+export interface DirectorySignature {
+  /** Physical object identity, separate from mutation-sensitive metadata. */
+  identity: string;
+  /** Nanosecond filesystem metadata, excluding read-induced access time. */
+  change: string;
+  /** Sorted immediate membership including entry types. */
+  members: string[];
+}
+
+export function sameDirectorySignature(left: DirectorySignature | undefined, right: DirectorySignature | undefined): boolean {
+  return Boolean(left && right && left.identity === right.identity && left.change === right.change
+    && JSON.stringify(left.members) === JSON.stringify(right.members));
+}
+
+/** Missing/unsupported metadata is UNKNOWN, never an equal-content proof.
+ * This is filesystem change evidence, not a journal or a universal OS sandbox. */
+export function captureDirectorySignature(directory: string): DirectorySignature {
+  const stat = fs.lstatSync(directory, { bigint: true });
+  const token = (value: fs.BigIntStats) => JSON.stringify([
+    String(value.dev), String(value.ino), String(value.birthtimeNs), String(value.ctimeNs), String(value.mtimeNs),
+  ]);
+  if (!stat.isDirectory() || stat.isSymbolicLink()
+    || [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs].some(value => typeof value !== "bigint" || value <= 0n)) {
+    throw new Error("DIRECTORY_CHANGE_EVIDENCE_UNKNOWN/refused");
+  }
+  const members = fs.readdirSync(directory, { withFileTypes: true }).map(entry => {
+    const type = entry.isDirectory() ? "directory" : entry.isFile() ? "file" : entry.isSymbolicLink() ? "link" : "unsupported";
+    return JSON.stringify([entry.name, type]);
+  }).sort();
+  if (token(stat) !== token(fs.lstatSync(directory, { bigint: true }))) throw new Error("DIRECTORY_CHANGED_DURING_OBSERVATION");
+  return { identity: JSON.stringify([String(stat.dev), String(stat.ino), String(stat.birthtimeNs)]),
+    change: JSON.stringify([String(stat.ctimeNs), String(stat.mtimeNs)]), members };
 }
 
 export interface WriteSetSnapshot {
@@ -51,6 +89,8 @@ export interface WriteSetObservationEvaluation extends WriteSetEvaluation {
 }
 
 export interface ExternalEvidenceSnapshot {
+  /** Root and nested directory evidence; absent historical coverage is not upgraded. */
+  directories?: Record<string, DirectorySignature>;
   /** Canonical absolute roots whose contents are evidence-only authority. */
   roots: string[];
   /** Absolute file signatures. Evidence roots are never mutation grants. */
@@ -263,9 +303,7 @@ function entryToMatcher(entry: string): (file: string) => boolean {
 }
 
 export function fileMatchesWriteSet(file: string, allowed: string[], cwd?: string): boolean {
-  const normalizedFile = normalizeWriteSetEntry(file).toLowerCase();
-  if (!normalizedFile || isWindowsReservedDevicePath(normalizedFile)) return true;
-  return allowed.some((entry) => allowedEntryVariants(entry, cwd).some((variant) => entryToMatcher(variant)(normalizedFile)));
+  return writeScope.fileMatchesWriteSet(file, allowed, cwd);
 }
 
 /**
@@ -304,17 +342,7 @@ export function evaluateWriteSet(
  * declares out-of-scope mutations — fail BEFORE any executor spawns.
  */
 export function planEntriesOutsideContract(planSet: string[], contractSet: string[]): string[] {
-  const contractNormalized = contractSet.map((entry) => normalizeWriteSetEntry(entry).toLowerCase());
-  return planSet
-    .map(normalizeWriteSetEntry)
-    .filter((entry) => Boolean(entry) && !isWindowsReservedDevicePath(entry))
-    .filter((entry) => {
-      if (fileMatchesWriteSet(entry, contractSet)) return false;
-      // A plan entry that is textually identical to a contract entry (e.g. a
-      // dir prefix or glob granted verbatim) is in scope even though it does
-      // not match as a plain file path.
-      return !contractNormalized.includes(entry.toLowerCase());
-    });
+  return writeScope.planEntriesOutsideContract(planSet, contractSet);
 }
 
 /** Snapshot cwd (always, via git) plus absolute write/evidence observation roots. */
@@ -385,17 +413,18 @@ export function evaluateWriteSetObservation(
 /** Capture declared evidence roots independently of write-set authorization. */
 export function captureExternalEvidenceSnapshot(roots: string[]): ExternalEvidenceSnapshot {
   const files: Record<string, FileSignature> = {};
+  const directories: Record<string, DirectorySignature> = {};
   const unobservableRoots: string[] = [];
   for (const root of roots.map(normalizeAbsoluteFsPath)) {
     try {
       const stat = fs.lstatSync(toNativePath(root));
       if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("not a real directory");
-      for (const [file, signature] of Object.entries(scanFileSignatures(root, true))) files[file] = signature;
+      for (const [file, signature] of Object.entries(scanFileSignatures(root, true, directories))) files[file] = signature;
     } catch {
       unobservableRoots.push(root);
     }
   }
-  return { roots: roots.map(normalizeAbsoluteFsPath), files, unobservableRoots: [...new Set(unobservableRoots)] };
+  return { roots: roots.map(normalizeAbsoluteFsPath), files, directories, unobservableRoots: [...new Set(unobservableRoots)] };
 }
 
 /** Absolute byte changes beneath read-only evidence roots. */
@@ -581,23 +610,37 @@ function sameSignature(left: FileSignature | undefined, right: FileSignature | u
 }
 
 function fileSignature(nativePath: string, stat = fs.statSync(nativePath)): FileSignature {
-  const bytes = fs.readFileSync(nativePath);
-  return {
-    size: stat.size,
-    mtimeMs: stat.mtimeMs,
-    sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
-  };
+  const fd = fs.openSync(nativePath, "r");
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) throw new Error("content_identity_changed");
+    const buffer = Buffer.allocUnsafe(256 * 1024), hash = crypto.createHash("sha256");
+    let bytes = 0, count: number;
+    while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(buffer.subarray(0, count));
+      bytes += count;
+    }
+    const closed = fs.fstatSync(fd), current = fs.lstatSync(nativePath);
+    if (current.isSymbolicLink() || bytes !== stat.size || closed.size !== stat.size || closed.mtimeMs !== stat.mtimeMs
+      || closed.ctimeMs !== stat.ctimeMs || current.dev !== stat.dev || current.ino !== stat.ino) throw new Error("content_changed_during_observation");
+    return { size: stat.size, mtimeMs: stat.mtimeMs, sha256: hash.digest("hex"),
+      identity: JSON.stringify([stat.dev, stat.ino, stat.birthtimeMs, stat.ctimeMs]) };
+  } finally { fs.closeSync(fd); }
 }
 
-function scanFileSignatures(root: string, rejectSymlinks = false): Record<string, FileSignature> {
+function scanFileSignatures(root: string, rejectSymlinks = false, directories?: Record<string, DirectorySignature>): Record<string, FileSignature> {
   const out: Record<string, FileSignature> = {};
   const rootNative = toNativePath(root);
   const walk = (dir: string) => {
+    const before = directories ? captureDirectorySignature(dir) : undefined;
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
       const file = normalizeWriteSetEntry(path.resolve(full));
-      if (isWindowsReservedDevicePath(file)) continue;
+      if (isWindowsReservedDevicePath(file)) {
+        if (rejectSymlinks) throw new Error(`unsupported evidence entry is UNKNOWN/refused: ${file}`);
+        continue;
+      }
       const stat = fs.lstatSync(full);
       if (stat.isSymbolicLink()) {
         if (rejectSymlinks) throw new Error(`symlink evidence entry is not observable: ${file}`);
@@ -607,8 +650,15 @@ function scanFileSignatures(root: string, rejectSymlinks = false): Record<string
         walk(full);
         continue;
       }
-      if (!stat.isFile()) continue;
+      if (!stat.isFile()) {
+        if (rejectSymlinks) throw new Error(`unsupported evidence entry is UNKNOWN/refused: ${file}`);
+        continue;
+      }
       out[file] = fileSignature(full, stat);
+    }
+    if (directories && before) {
+      if (!sameDirectorySignature(before, captureDirectorySignature(dir))) throw new Error("DIRECTORY_CHANGED_DURING_OBSERVATION");
+      directories[normalizeWriteSetEntry(path.resolve(dir))] = before;
     }
   };
   walk(rootNative);
@@ -618,6 +668,9 @@ function scanFileSignatures(root: string, rejectSymlinks = false): Record<string
 // ── Bounded content-level effect snapshots ────────────────────────────────
 
 export interface ContentSnapshotLimits {
+  /** Missing means the historical bounded mode; never reinterpret saved partial observations. */
+  mode?: "bounded" | "streaming-complete";
+  /** These numeric budgets apply only to bounded mode. Streaming mode hashes every regular file in fixed-size chunks. */
   maxFiles: number;
   maxTotalBytes: number;
   maxFileBytes: number;
@@ -628,13 +681,15 @@ export interface ContentSnapshotLimits {
 
 export interface ContentSignatureSnapshot {
   root: string;
+  /** Present only for fresh exhaustive observations, not historical bounded scans. */
+  directories?: Record<string, DirectorySignature>;
   files: Record<string, FileSignature>;
   limits: ContentSnapshotLimits;
   fileCount: number;
   totalBytes: number;
   truncated: boolean;
   /** Paths skipped because of a symlink, exclusion, or enforced bound. */
-  omitted: Array<{ path: string; reason: "excluded" | "symlink" | "file-limit" | "file-byte-limit" | "total-byte-limit" }>;
+  omitted: Array<{ path: string; reason: "excluded" | "symlink" | "unreadable" | "unsupported" | "file-limit" | "file-byte-limit" | "total-byte-limit"; detail?: string }>;
 }
 
 export interface ContentSignatureChange {
@@ -675,6 +730,8 @@ export function captureContentSignatureSnapshot(
   root: string,
   options: Partial<ContentSnapshotLimits> = {},
 ): ContentSignatureSnapshot {
+  if (options.mode === "streaming-complete") return captureStreamingContentSnapshot(root, options);
+  if (options.mode !== undefined && options.mode !== "bounded") throw new Error("Unknown content observation mode.");
   const rootNative = path.resolve(root);
   const rootStat = fs.lstatSync(rootNative);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
@@ -763,6 +820,76 @@ export function captureContentSignatureSnapshot(
     truncated,
     omitted,
   };
+}
+
+/** Fresh run observations are explicit and exhaustive, not enlarged historical budgets.
+ * Passing saved limits without a mode preserves their bounded interpretation. */
+export function captureRunContentSnapshot(root: string, options: Partial<ContentSnapshotLimits> = {}): ContentSignatureSnapshot {
+  const savedBoundedLimits = options.mode === undefined && (options.maxFiles !== undefined || options.maxFileBytes !== undefined || options.maxTotalBytes !== undefined);
+  return captureContentSignatureSnapshot(root, { ...options, mode: options.mode ?? (savedBoundedLimits ? "bounded" : "streaming-complete") });
+}
+
+/** Admission gate, also applied before continuation can dispatch a writer. */
+export function assertCompleteContentObservation(snapshot: ContentSignatureSnapshot): void {
+  const omissions = snapshot.omitted.filter(item => item.reason !== "excluded" || !/(?:^|\/)\.git\/$/.test(item.path));
+  if (snapshot.truncated || omissions.length) {
+    throw new Error(`CONTENT_OBSERVATION_UNAVAILABLE: before writer dispatch; ${omissions.map(item => `${item.path} (${item.reason})`).join(", ") || "historical truncated snapshot"}.`);
+  }
+}
+
+function captureStreamingContentSnapshot(root: string, options: Partial<ContentSnapshotLimits>): ContentSignatureSnapshot {
+  const native = path.resolve(root), rootStat = fs.lstatSync(native);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new Error("Content snapshot root must be a real directory.");
+  const canonical = fs.realpathSync.native(native);
+  const limits: ContentSnapshotLimits = {
+    mode: "streaming-complete", maxFiles: 2_000, maxTotalBytes: 64 * 1024 * 1024, maxFileBytes: 8 * 1024 * 1024,
+    excludeDirectories: [...new Set(options.excludeDirectories ?? [".git"])].map(item => item.toLowerCase()).sort(),
+    ...(options.scope ? { scope: options.scope.map(normalizeWriteSetEntry) } : {}),
+  };
+  if (limits.scope?.some(item => !item || path.isAbsolute(item) || /^[a-z]:/i.test(item) || item.split("/").includes("..") || /[*?\[\]{}]/.test(item))) {
+    throw new Error("Content scope requires literal workspace-relative paths.");
+  }
+  const files: Record<string, FileSignature> = Object.create(null), omitted: ContentSignatureSnapshot["omitted"] = [];
+  const directories: Record<string, DirectorySignature> = Object.create(null);
+  let totalBytes = 0, fileCount = 0;
+  const walk = (directory: string): void => {
+    const relativeDirectory = normalizeWriteSetEntry(path.relative(canonical, directory));
+    const key = relativeDirectory ? relativeDirectory + "/" : ".";
+    let entries: fs.Dirent[], before: DirectorySignature;
+    try { before = captureDirectorySignature(directory); entries = fs.readdirSync(directory, { withFileTypes: true }); }
+    catch (error) {
+      const detail = error instanceof Error ? error.message : "directory observation unavailable";
+      omitted.push({ path: key, reason: detail.startsWith("DIRECTORY_") ? "unsupported" : "unreadable", detail }); return;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(directory, entry.name), relative = normalizeWriteSetEntry(path.relative(canonical, full));
+      if (isWindowsReservedDevicePath(relative)) { omitted.push({ path: relative, reason: "unsupported" }); continue; }
+      if (limits.scope && !limits.scope.some(scope => {
+        const target = scope.replace(/\/$/, "");
+        return relative === target || relative.startsWith(target + "/") || target.startsWith(relative + "/");
+      })) continue;
+      try {
+        const stat = fs.lstatSync(full);
+        if (stat.isSymbolicLink()) omitted.push({ path: relative, reason: "symlink" });
+        else if (stat.isDirectory()) {
+          if (limits.excludeDirectories.includes(entry.name.toLowerCase())) omitted.push({ path: relative + "/", reason: "excluded" });
+          else walk(full);
+        } else if (stat.isFile()) {
+          files[relative] = fileSignature(full, stat); fileCount++; totalBytes += stat.size;
+          if (!Number.isSafeInteger(totalBytes)) throw new Error("content_byte_count_unrepresentable");
+        } else omitted.push({ path: relative, reason: "unsupported" });
+      } catch { omitted.push({ path: relative, reason: "unreadable" }); }
+    }
+    try {
+      if (!sameDirectorySignature(before, captureDirectorySignature(directory))) throw new Error("DIRECTORY_CHANGED_DURING_OBSERVATION");
+      directories[key] = before;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "directory observation unavailable";
+      omitted.push({ path: key, reason: detail.startsWith("DIRECTORY_") ? "unsupported" : "unreadable", detail });
+    }
+  };
+  walk(canonical);
+  return { root: normalizeWriteSetEntry(canonical), files, directories, limits, fileCount, totalBytes, truncated: omitted.some(item => item.reason !== "excluded"), omitted };
 }
 
 /** Byte-level changes, including mutations to paths dirty before both snapshots. */

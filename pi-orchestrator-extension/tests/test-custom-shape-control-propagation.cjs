@@ -168,5 +168,5 @@ async function run() {
 run().catch((error) => {
   console.error("test-custom-shape-control-propagation: FAIL");
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

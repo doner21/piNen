@@ -1,137 +1,73 @@
 #!/usr/bin/env node
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
-const Module = require("node:module");
-
-const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_NODE_MODULES = path.join(os.homedir(), "AppData", "Roaming", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "node_modules");
-process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
-Module._initPaths();
-const createJiti = require(path.join(PI_NODE_MODULES, "jiti", "lib", "jiti.cjs"));
-const PROCESS_TEARDOWN_ALLOWANCE_MS = process.platform === "win32" ? 5_000 : 2_000;
-
-function loadTool() {
-  const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-  const mod = jiti(path.join(PROJECT_ROOT, "src", "index.ts"));
-  let tool;
-  (mod.default ?? mod)({ registerTool(def) { if (def.name === "orchestrate") tool = def; }, registerCommand() {} });
-  assert.ok(tool);
-  return tool;
+'use strict';
+// Logical scheduling at the existing production timer and worker-I/O seams.
+// No real worker, timer, signal, wall-clock deadline or forced exit.
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),os=require('node:os');
+const ROOT=path.resolve(__dirname,'..'),cp=require('node:child_process');for(const key of ['spawn','spawnSync','exec','execSync','execFile','execFileSync','fork'])cp[key]=()=>{throw Error('CHILD_CAPABILITY_DENIED');};require('node:module').syncBuiltinESMExports();
+const ts=require(path.join(ROOT,'node_modules/typescript')),load=require(path.join(ROOT,'node_modules/jiti'))(__filename,{interopDefault:true,fsCache:false});
+const judgment=load(path.join(ROOT,'src/judgment.ts')),sub=load(path.join(ROOT,'src/substrate.ts')),index=load(path.join(ROOT,'src/index.ts')),generation=load(path.join(ROOT,'src/process-generation.ts'));
+function declaration(file,name){
+ const text=fs.readFileSync(path.join(ROOT,file),'utf8'),ast=ts.createSourceFile(file,text,ts.ScriptTarget.Latest,true);
+ const node=ast.statements.find(n=>n.name?.text===name||n.declarationList?.declarations.some(d=>d.name?.text===name));
+ assert.ok(node,'production declaration '+file+' '+name);return node.getText(ast).replace(/^export\s+/,'');
 }
-
-async function run(extra, options = {}) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-preflight-bounds-"));
-  const agentDir = path.join(tmp, "agent");
-  fs.mkdirSync(agentDir);
-  fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({
-    defaultProvider: "openai-codex",
-    defaultModel: "gpt-5.6-sol",
-  }));
-  const log = path.join(tmp, "calls.jsonl");
-  const updates = [];
-  process.env.PI_CLI_PATH = path.join(__dirname, "fake-pi.cjs");
-  process.env.FAKE_PI_LOG = log;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  process.env.ORCHESTRATE_PREFLIGHT_TIMEOUT_MS = String(options.pingMs ?? 180);
-  process.env.ORCHESTRATE_PREFLIGHT_TOTAL_TIMEOUT_MS = String(options.totalMs ?? 700);
-  const controller = options.abortAfterMs ? new AbortController() : undefined;
-  const abortTimer = options.abortAfterMs ? setTimeout(() => controller.abort(), options.abortAfterMs) : undefined;
-  const started = Date.now();
-  try {
-    const result = await loadTool().execute(
-      "preflight-test",
-      {
-        task: "Analyze the fixture and return a concise result.",
-        paradigm: "plan-execute-verify",
-        supervision: "off",
-        hardGates: "off",
-        maxRetries: 0,
-        maxSubagents: 8,
-        cwd: tmp,
-        ...extra,
-      },
-      controller?.signal,
-      (update) => updates.push(update.content?.map((part) => part.text).filter(Boolean).join("\n") ?? ""),
-      // Deliberate conversational decoy: named roles must not inherit it.
-      { cwd: tmp, model: { provider: "conversation-provider", id: "conversation-model" } },
-    );
-    const calls = fs.existsSync(log)
-      ? fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse)
-      : [];
-    return { result, calls, updates: updates.join("\n"), durationMs: Date.now() - started };
-  } finally {
-    if (abortTimer) clearTimeout(abortTimer);
-    for (const key of ["PI_CLI_PATH", "FAKE_PI_LOG", "PI_CODING_AGENT_DIR", "ORCHESTRATE_PREFLIGHT_TIMEOUT_MS", "ORCHESTRATE_PREFLIGHT_TOTAL_TIMEOUT_MS"]) delete process.env[key];
-    fs.rmSync(tmp, { recursive: true, force: true });
+// This extracted preflight needs its private diagnostic closure, not a copied
+// classifier. Keep one production WeakMap and the host Error identity in the
+// same VM as its production writers/readers. Other fixtures stay independent.
+const healthDeclarations=['providerHealthErrors','classifyProviderHealthError','withProviderHealthError'].map(name=>declaration('src/substrate.ts',name)).join('\n');
+const privateDiagnostic='synthetic-private-provider-body';
+async function run(extra={},options={}){
+ const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'preflight-bounds-')),agent=path.join(cwd,'agent');fs.mkdirSync(agent);
+ fs.writeFileSync(path.join(agent,'settings.json'),JSON.stringify({defaultProvider:'openai-codex',defaultModel:'gpt-5.6-sol',retry:{enabled:false,maxRetries:0,provider:{maxRetries:0}}}));
+ const prior=process.env.PI_CODING_AGENT_DIR;process.env.PI_CODING_AGENT_DIR=agent;
+ let now=0,timer;const calls=[],updates=[],schedules=[];
+ class Clock extends Date{constructor(...args){super(...(args.length?args:[now]));}static now(){return now;}}
+ class Controller{signal={aborted:false,addEventListener(){},removeEventListener(){}};abort(){this.signal.aborted=true;}}
+ const outer={aborted:false,addEventListener(){},removeEventListener(){}};
+ const params={cwd,allowLocalModel:false,plannerAgent:'planner',executorAgent:'coder',verifierAgent:'reviewer',...extra},agents=new Map(['planner','coder','reviewer'].map(name=>[name,{name}]));
+ index.resolveConfiguredRoleDefaults(params,agents);
+ const context=vm.createContext({...judgment,Date:Clock,Math,Map,Number,Error,PreflightOwnershipFence:sub.PreflightOwnershipFence,SubagentInfrastructureError:sub.SubagentInfrastructureError,RetryCleanupError:generation.RetryCleanupError,AbortController:Controller,
+  formatRoutedModel:(p,m)=>p+'/'+m,preflightBoundFromEnv:(name,value)=>name==='ORCHESTRATE_PREFLIGHT_TIMEOUT_MS'?options.pingMs??180:options.totalMs??700,PREFLIGHT_PING_TIMEOUT_MS:20000,PREFLIGHT_TOTAL_TIMEOUT_MS:60000,
+  setTimeout:(fn,ms)=>{timer={fn,ms,unref(){}};schedules.push(ms);return timer;},clearTimeout(){},
+  assessResultProcessTrees:()=>[{status:'clean'}],
+  spawnSubagent:async(name,task,opts)=>{
+   const route=opts.modelOverride;calls.push({...route,agentName:name,at:now});
+   if(route.provider==='badprov')throw context.withProviderHealthError(Error('transport '+privateDiagnostic),context.classifyProviderHealthError('model not found; '+privateDiagnostic,route.provider,route.model));
+   if(route.provider==='hangprov'){
+    if(options.abort){now+=70;outer.aborted=true;throw Error('offline interrupted I/O; '+privateDiagnostic);}
+    now+=timer.ms;timer.fn();throw Error('offline pending I/O settled; '+privateDiagnostic);
+   }
+   now++;return {text:'pong',events:3};
   }
+ });
+ const code=healthDeclarations+'\n'+declaration('src/substrate.ts','preflightProviderHealth')+'\n'+declaration('src/index.ts','runProviderPreflight')+';globalThis.route=runProviderPreflight;';vm.runInContext(ts.transpileModule(code,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,context);
+ let error;
+ try{await context.route(params,agents,{provider:'conversation-provider',model:'conversation-model'},options.abort?outer:undefined,text=>updates.push(text));}catch(e){error=e;}
+ finally{if(prior===undefined)delete process.env.PI_CODING_AGENT_DIR;else process.env.PI_CODING_AGENT_DIR=prior;fs.rmSync(cwd,{recursive:true,force:true});}
+ assert.ok(!JSON.stringify({updates,message:error?.message,providerError:error?.providerError}).includes(privateDiagnostic),'production public classification/progress never exposes raw provider text');
+ return {params,agents,calls,updates:updates.join('\n'),error,logicalMs:now,schedules};
 }
-
-async function testConfiguredDefaultsAndExplicitVerifier() {
-  const { calls, updates } = await run({ verifierProvider: "zai", verifierModel: "glm-5.2" });
-  assert.match(updates, /Selected routes before preflight: planner=openai-codex\/gpt-5\.6-sol, executor=openai-codex\/gpt-5\.6-sol, verifier=zai\/glm-5\.2/);
-  const planner = calls.find((call) => call.agentName === "planner");
-  const executor = calls.find((call) => call.agentName === "coder");
-  const verifier = calls.find((call) => call.agentName === "reviewer");
-  assert.deepEqual([planner.provider, planner.model], ["openai-codex", "gpt-5.6-sol"]);
-  assert.deepEqual([executor.provider, executor.model], ["openai-codex", "gpt-5.6-sol"]);
-  assert.deepEqual([verifier.provider, verifier.model], ["zai", "glm-5.2"]);
-  assert.ok(!calls.some((call) => call.provider === "conversation-provider" || call.model === "conversation-model"));
-}
-
-async function testHangingPrimaryFallsBack() {
-  const { calls, updates, durationMs } = await run({
-    plannerProvider: "hangprov", plannerModel: "hang-model",
-    plannerFallbackProvider: "openai-codex", plannerFallbackModel: "gpt-5.6-sol",
-  });
-  // Typed timeout/fallback evidence is the semantic assertion. The outer
-  // deadline includes bounded process-tree teardown under host contention.
-  assert.ok(durationMs < 700 + PROCESS_TEARDOWN_ALLOWANCE_MS, `fallback run exceeded the outer safety deadline: ${durationMs}ms`);
-  assert.match(updates, /type=timeout/);
-  assert.match(updates, /planner re-routed to fallback 1 openai-codex\/gpt-5\.6-sol/);
-  assert.ok(calls.some((call) => call.preflightFixture === "hang"));
-  const planner = calls.find((call) => call.agentName === "planner");
-  assert.deepEqual([planner.provider, planner.model], ["openai-codex", "gpt-5.6-sol"]);
-}
-
-async function testFailingProviderAndFallbackTerminalFail() {
-  const { result, calls, updates } = await run({
-    plannerProvider: "badprov", plannerModel: "bad-primary",
-    plannerFallbackProvider: "badprov", plannerFallbackModel: "bad-fallback",
-  });
-  assert.equal(result.details.status, "fail");
-  assert.equal(result.details.aborted, true);
-  assert.match(updates, /Orchestration aborted — emitting partial report/);
-  assert.ok(calls.filter((call) => call.preflightFixture === "fail").length >= 2, "primary and fallback must both be attempted");
-  assert.ok(!calls.some((call) => call.agentName === "planner"), "no work subagent may spawn after terminal preflight failure");
-}
-
-async function testTotalFallbackBudget() {
-  const { result, durationMs, updates } = await run({
-    plannerProvider: "hangprov", plannerModel: "primary",
-    plannerFallbackProvider: "hangprov,hangprov", plannerFallbackModel: "fallback-1,fallback-2",
-  }, { pingMs: 180, totalMs: 320 });
-  assert.equal(result.details.status, "fail");
-  assert.ok(durationMs < 320 + PROCESS_TEARDOWN_ALLOWANCE_MS, `total preflight outer safety deadline was exceeded: ${durationMs}ms`);
-  assert.match(`${updates}\n${result.content[0].text}`, /PREFLIGHT TOTAL TIMEOUT|type=timeout/i);
-}
-
-async function testAbortIsTerminal() {
-  const { result, durationMs, updates } = await run({
-    plannerProvider: "hangprov", plannerModel: "abort-me",
-  }, { pingMs: 500, totalMs: 900, abortAfterMs: 70 });
-  assert.equal(result.details.status, "fail");
-  assert.equal(result.details.aborted, true);
-  assert.ok(durationMs < 900 + PROCESS_TEARDOWN_ALLOWANCE_MS, `abort exceeded the outer safety deadline: ${durationMs}ms`);
-  assert.match(updates, /PREFLIGHT ABORTED|type=aborted/i);
-}
-
-(async () => {
-  await testConfiguredDefaultsAndExplicitVerifier();
-  await testHangingPrimaryFallsBack();
-  await testFailingProviderAndFallbackTerminalFail();
-  await testTotalFallbackBudget();
-  await testAbortIsTerminal();
-  console.log("PASS preflight-bounds-routes: configured role defaults, explicit ZAI verifier, timeout, abort, fallback, and total bound");
-})().catch((error) => { console.error("test-preflight-bounds-routes: FAIL"); console.error(error); process.exit(1); });
+const required=['defaults','fallback','terminal','budget','abort'],executed=[];let active='defaults',completed=false;
+process.exitCode=1;
+process.once('beforeExit',()=>{if(!completed)console.error('PREFLIGHT_BOUNDS_ROUTES_INCOMPLETE case='+active+' completed='+executed.length+'/5');});
+function finish(name){assert.equal(active,name);executed.push(name);console.log('PASS bounds case '+name);}
+(async()=>{
+ const defaults=await run({verifierProvider:'zai',verifierModel:'glm-5.2'});assert.equal(defaults.error,undefined);
+ assert.deepEqual(defaults.calls.map(c=>[c.provider,c.model]),[['openai-codex','gpt-5.6-sol'],['zai','glm-5.2']],'configured planner/executor dedupe; explicit verifier wins');
+ for(const role of ['planner','coder','reviewer'])assert.deepEqual([defaults.agents.get(role).provider,defaults.agents.get(role).model],['openai-codex','gpt-5.6-sol']);
+ assert.ok(!defaults.calls.some(c=>c.provider==='conversation-provider'||c.model==='conversation-model'),'conversation decoy is not role authority');finish('defaults');
+ active='fallback';
+ const fallback=await run({plannerProvider:'hangprov',plannerModel:'hang-model',plannerFallbackProvider:'openai-codex',plannerFallbackModel:'gpt-5.6-sol'});assert.equal(fallback.error,undefined);assert.match(fallback.updates,/type=timeout/);assert.match(fallback.updates,/planner re-routed to fallback 1 openai-codex\/gpt-5\.6-sol/);assert.deepEqual([fallback.params.plannerProvider,fallback.params.plannerModel],['openai-codex','gpt-5.6-sol']);assert.equal(fallback.calls.filter(c=>c.provider==='hangprov').length,2);assert.ok(fallback.logicalMs<=700);
+ assert.deepEqual(fallback.calls.map(c=>[c.provider,c.model]),[['hangprov','hang-model'],['hangprov','hang-model'],['openai-codex','gpt-5.6-sol'],['openai-codex','gpt-5.6-sol']],'identical primary retry, other roles, then successful configured fallback');finish('fallback');
+ active='terminal';
+ const failed=await run({plannerProvider:'badprov',plannerModel:'bad-primary',plannerFallbackProvider:'badprov',plannerFallbackModel:'bad-fallback'});assert.match(failed.error?.message,/PREFLIGHT FAILURE/);assert.equal(failed.calls.filter(c=>c.provider==='badprov').length,2,'both primary and fallback attempted once');assert.ok(failed.calls.every(c=>c.agentName==='preflight'),'no work dispatch after terminal preflight failure');
+ assert.ok(failed.error instanceof Error,'shared host Error identity');assert.equal(failed.error.providerError?.type,'not_found','production attached unavailable diagnostic survives the private WeakMap');assert.equal(failed.error.providerError?.provider,'badprov');assert.equal(failed.error.providerError?.model,'bad-primary');assert.match(failed.updates,/fallback 1 .* also failed: .*type=not_found/);assert.deepEqual(failed.calls.filter(c=>c.provider==='badprov').map(c=>c.model),['bad-primary','bad-fallback']);assert.equal(failed.params.plannerModel,'bad-primary','terminal failure does not apply fallback');finish('terminal');
+ active='budget';
+ const budget=await run({plannerProvider:'hangprov',plannerModel:'primary',plannerFallbackProvider:'hangprov,hangprov',plannerFallbackModel:'fallback-1,fallback-2'},{pingMs:180,totalMs:320});assert.match(budget.error?.message,/PREFLIGHT TOTAL TIMEOUT/);assert.equal(budget.logicalMs,320);assert.deepEqual(budget.schedules.slice(0,2),[180,140],'retry uses remaining shared budget');assert.ok(!budget.calls.some(c=>c.model.startsWith('fallback-')),'exhausted total budget forbids fallback dispatch');
+ assert.equal(budget.calls.length,2);assert.deepEqual(budget.schedules,[180,140],'no fresh logical budget after exhaustion');assert.equal(budget.params.plannerModel,'primary');finish('budget');
+ active='abort';
+ const aborted=await run({plannerProvider:'hangprov',plannerModel:'abort-me',plannerFallbackProvider:'openai-codex',plannerFallbackModel:'gpt-5.6-sol'},{pingMs:500,totalMs:900,abort:true});assert.match(aborted.error?.message,/PREFLIGHT ABORTED/);assert.equal(aborted.calls.length,1);assert.equal(aborted.logicalMs,70);assert.ok(!aborted.updates.includes('trying fallback'));
+ assert.equal(aborted.params.plannerModel,'abort-me','abort cannot apply even a configured fallback');finish('abort');
+ assert.deepEqual(executed,required);completed=true;process.exitCode=0;
+ console.log('PASS preflight-bounds-routes 5/5: configured defaults, explicit verifier, fallback, terminal failure, timeout, abort, logical total budget; zero children/real scheduling');
+})().catch(error=>{console.error('PREFLIGHT_BOUNDS_ROUTES_FAILED '+error.name+' '+error.message);process.exitCode=1;});

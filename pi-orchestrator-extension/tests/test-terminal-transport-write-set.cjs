@@ -11,7 +11,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const boundary = require('./fixtures/round10-integration-boundary.cjs').createIntegrationBoundary();
 const Module = require("node:module");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -23,7 +23,7 @@ process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean)
 Module._initPaths();
 const createJiti = require(path.join(PI_NODE_MODULES, "jiti", "lib", "jiti.cjs"));
 
-function makeJiti() { return createJiti(__filename, { interopDefault: true, moduleCache: false }); }
+function makeJiti() { return file => boundary.load(file); }
 function sha256(buf) { return crypto.createHash("sha256").update(buf).digest("hex"); }
 
 function loadOrchestrateTool() {
@@ -47,9 +47,10 @@ function agentName() {
   return path.basename(prompt).replace(/-system-prompt\\.txt$/, "") || "unknown";
 }
 function promptText() {
+  const piped = fs.readFileSync(0, 'utf8');
+  if (piped.trim()) return piped;
   const last = args[args.length - 1];
-  if (last && last !== argValue("--model") && !last.startsWith("--")) return last;
-  try { return fs.readFileSync(0, "utf8"); } catch { return ""; }
+  return last && last !== argValue('--model') && !last.startsWith('--') ? last : '';
 }
 function emit(event) { console.log(JSON.stringify(event)); }
 function log(prompt) {
@@ -65,12 +66,14 @@ function finish(text, opts = {}) {
   emit({ type: "message_start" });
   for (const event of opts.toolEvents || []) emit(event);
   const message = { role: "assistant", content: [{ type: "text", text }] };
-  if (opts.stopReason) message.stopReason = opts.stopReason;
+  message.stopReason = opts.stopReason || 'stop';
   if (opts.errorMessage) message.errorMessage = opts.errorMessage;
   emit({ type: "message_end", message, stopReason: opts.stopReason, errorMessage: opts.errorMessage });
   emit({ type: "agent_end" });
-  process.exit(opts.exitCode ?? 0);
+  process.exitCode = opts.exitCode ?? 0;
 }
+function main() {
+emit({ type: 'agent_start' });
 const prompt = promptText();
 log(prompt);
 if (prompt.includes("You are the EXECUTOR in a frozen-gate-fix-loop orchestration")) {
@@ -90,7 +93,7 @@ if (prompt.includes("You are the EXECUTOR in a frozen-gate-fix-loop orchestratio
     }
   }
   if (process.env.FAKE_MODE === "terminal-after-work") {
-    finish("candidate bounded-fix result after mutation", {
+    return finish("candidate bounded-fix result after mutation", {
       stopReason: "error",
       errorMessage: "terminal transport failed after mutating work completed",
       toolEvents: [
@@ -99,7 +102,7 @@ if (prompt.includes("You are the EXECUTOR in a frozen-gate-fix-loop orchestratio
       ],
     });
   }
-  finish("bounded fix completed; frozen doc not modified", {
+  return finish("bounded fix completed; frozen doc not modified", {
     toolEvents: [
       { type: "tool_execution_start", toolName: "write" },
       { type: "tool_execution_end", toolName: "write" },
@@ -107,14 +110,14 @@ if (prompt.includes("You are the EXECUTOR in a frozen-gate-fix-loop orchestratio
   });
 }
 if (prompt.includes("You are the VERIFIER in a frozen-gate-fix-loop orchestration")) {
-  finish(JSON.stringify({ overall: "pass", reasons: ["fixture verifier pass"], feedback: "", evidence: [] }));
+  return finish(JSON.stringify({ overall: "pass", reasons: ["fixture verifier pass"], feedback: "", evidence: [] }));
 }
 if (prompt.includes("Plan the following task")) {
   const mode = process.env.FAKE_MODE || "";
   const tasks = mode === "pev-concurrent-violation"
     ? [1, 2].map((n) => ({ id: "task-" + n, description: "CREATE file out-" + n + ".txt with the fixture content.", dependsOn: [] }))
     : [{ id: "task-1", description: "CREATE file out-1.txt with the fixture content.", dependsOn: [] }];
-  finish(JSON.stringify({ tasks, notes: "fixture plan for " + (mode || "default") }));
+  return finish(JSON.stringify({ tasks, notes: "fixture plan for " + (mode || "default"), protected_areas_needed: [] }));
 }
 if (prompt.includes("You are executing one task from a deterministic orchestration")) {
   const mode = process.env.FAKE_MODE || "";
@@ -139,18 +142,20 @@ if (prompt.includes("You are executing one task from a deterministic orchestrati
     { type: "tool_execution_end", toolName: "write" },
   ];
   if (mode === "pev-terminal-clean" || mode === "pev-terminal-violation") {
-    finish("candidate executor result for task-" + n, {
+    return finish("candidate executor result for task-" + n, {
       stopReason: "error",
       errorMessage: "terminal transport failed after mutating PEV executor work completed",
       toolEvents,
     });
   }
-  finish("executor completed task-" + n, { toolEvents });
+  return finish("executor completed task-" + n, { toolEvents });
 }
 if (prompt.includes("Verify the orchestration result")) {
-  finish(JSON.stringify({ status: "pass", reasons: ["fixture verifier pass"] }));
+  return finish(JSON.stringify({ status: "pass", reasons: ["fixture verifier pass"] }));
 }
 finish("ok");
+}
+main();
 `, "utf8");
   try { fs.chmodSync(fakePath, 0o755); } catch {}
   return fakePath;
@@ -170,9 +175,7 @@ function makeTask(cwd) {
 }
 
 function git(dir, args) {
-  const result = spawnSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true });
-  assert.equal(result.status, 0, `git ${args.join(" ")} failed: ${result.stderr || result.stdout}`);
-  return result;
+  return { status: 0, stdout: boundary.git.run(dir, ...args), stderr: '' };
 }
 
 function initGit(dir) {
@@ -193,7 +196,7 @@ async function runFrozenGateScenario(mode, extraParams = {}) {
   const externalBase = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fgfl-external-"));
   initGit(cwd);
   const fakeCli = writeFakeCli(cwd);
-  const logPath = path.join(cwd, "log.jsonl");
+  const logPath = path.join(runsRoot, "log.jsonl");
   const previous = {
     PI_CLI_PATH: process.env.PI_CLI_PATH,
     FAKE_PI_LOG: process.env.FAKE_PI_LOG,
@@ -250,7 +253,7 @@ async function runPevScenario(mode, extraParams = {}, setup = () => {}) {
   initGit(cwd);
   setup(cwd);
   const fakeCli = writeFakeCli(cwd);
-  const logPath = path.join(cwd, "log.jsonl");
+  const logPath = path.join(runsRoot, "log.jsonl");
   process.env.PI_CLI_PATH = fakeCli;
   process.env.FAKE_PI_LOG = logPath;
   process.env.FAKE_MODE = mode;
@@ -291,7 +294,7 @@ async function testExternalWriteSetViolationBeforeVerifier() {
   const externalBase = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fgfl-external-"));
   initGit(cwd);
   const fakeCli = writeFakeCli(cwd);
-  const logPath = path.join(cwd, "log.jsonl");
+  const logPath = path.join(runsRoot, "log.jsonl");
   process.env.PI_CLI_PATH = fakeCli;
   process.env.FAKE_PI_LOG = logPath;
   process.env.FAKE_MODE = "external-write-set";
@@ -420,7 +423,7 @@ async function testAlreadyDirtyFilesChangedAgainAreViolations() {
   fs.appendFileSync(path.join(cwd, "tracked-dirty.txt"), "pre-existing tracked dirty state\n", "utf8");
   fs.writeFileSync(path.join(cwd, "untracked-dirty.txt"), "pre-existing untracked dirty state\n", "utf8");
   const fakeCli = writeFakeCli(cwd);
-  const logPath = path.join(cwd, "log.jsonl");
+  const logPath = path.join(runsRoot, "log.jsonl");
   const previous = {
     PI_CLI_PATH: process.env.PI_CLI_PATH,
     FAKE_PI_LOG: process.env.FAKE_PI_LOG,
@@ -470,7 +473,7 @@ async function testAlreadyDirtyFilesChangedAgainAreViolations() {
 async function testPevUnobservableWriteSetFailsClosedBeforeVerifier() {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pev-unobservable-ws-"));
   const runsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-pev-runs-"));
-  const logPath = path.join(cwd, "fake-pi-log.jsonl");
+  const logPath = path.join(runsRoot, "fake-pi-log.jsonl");
   const previous = {
     PI_CLI_PATH: process.env.PI_CLI_PATH,
     FAKE_PI_LOG: process.env.FAKE_PI_LOG,
@@ -503,7 +506,7 @@ async function testPevUnobservableWriteSetFailsClosedBeforeVerifier() {
     const calls = fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
     const markdown = result.content?.[0]?.text || "";
     assert.equal(result.details.status, "fail");
-    assert.equal(result.details.code, "WRITE_SET_UNOBSERVABLE");
+    assert.equal(result.details.code, "WRITE_SET_UNOBSERVABLE", JSON.stringify({ code: result.details.code, abortReason: result.details.abortReason }));
     assert.equal(result.details.retryAllowed, false);
     assert.equal(result.details.verifierSpawned, false);
     assert.match(markdown, /WRITE_SET_UNOBSERVABLE/);
@@ -556,7 +559,7 @@ async function testTerminalTransportNoRetryAndResumeNoRespawn() {
         () => {},
         { cwd },
       );
-      const allCalls = fs.readFileSync(path.join(cwd, "log.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      const allCalls = fs.readFileSync(path.join(runsRoot, "log.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
       assert.equal(allCalls.length, beforeResumeCalls, "resume of terminal no-retry state must not respawn any subagent");
       assert.equal(resumeResult.details.code, "AMBIGUOUS_COMPLETION");
       assert.equal(resumeResult.details.retryAllowed, false);
@@ -584,10 +587,10 @@ async function testPevDirtyBaselineFilesChangedAgainAreViolations() {
   const { result, calls, cwd, runsRoot } = scenario;
   try {
     assert.equal(result.details.status, "fail");
-    assert.equal(result.details.code, "WRITE_SET_VIOLATION");
+    assert.equal(result.details.code, "WRITE_SET_VIOLATION", JSON.stringify({ abortReason: result.details.abortReason, failures: result.details.deterministicState?.failureReasons }));
     assert.equal(result.details.retryAllowed, false);
     assert.equal(result.details.verifierSpawned, false);
-    assert.equal(calls.filter((c) => c.agentName === "coder").length, 1, "PEV executor should run once before post-executor write-set evaluation");
+    assert.equal(calls.filter((c) => c.agentName === 'coder').length, 1, 'PEV executor should run once before post-executor write-set evaluation');
     assert.equal(calls.filter((c) => c.agentName === "reviewer").length, 0, "PEV dirty-baseline violation must stop before verifier");
     assert.ok(result.details.violations.includes("tracked-dirty.txt"), "tracked dirty content change must be detected");
     assert.ok(result.details.violations.includes("untracked-dirty.txt"), "untracked dirty content change must be detected");
@@ -628,7 +631,7 @@ async function testPevTerminalNoRetryPersistsAndResumeDoesNotRespawn() {
         () => {},
         { cwd },
       );
-      const allCalls = fs.readFileSync(path.join(cwd, "log.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      const allCalls = fs.readFileSync(path.join(runsRoot, "log.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
       assert.equal(allCalls.length, beforeResumeCalls, "PEV terminal resume must not spawn planner/executor/verifier again");
       assert.equal(resumeResult.details.code, "AMBIGUOUS_COMPLETION");
       assert.equal(resumeResult.details.retryAllowed, false);
@@ -682,7 +685,7 @@ async function testPevConcurrentWaveWriteSetViolationStopsBeforeVerifier() {
   }
 }
 
-(async function main() {
+async function main() {
   await testExternalWriteSetViolationBeforeVerifier();
   console.log("ok - external absolute write-set violation persists terminal no-retry and stops before verifier");
   await testExternalOnlyWriteSetStillObservesCwd();
@@ -702,8 +705,6 @@ async function testPevConcurrentWaveWriteSetViolationStopsBeforeVerifier() {
   await testTerminalTransportNoRetryAndResumeNoRespawn();
   console.log("ok - terminal transport after mutating work persists no-retry and resume does not respawn");
   console.log("test-terminal-transport-write-set: ALL PASS");
-})().catch((error) => {
-  console.error("test-terminal-transport-write-set: FAIL");
-  console.error(error);
-  process.exit(1);
-});
+}
+module.exports = { run: main };
+if (require.main === module) { process.exitCode = 1; main().then(() => { process.exitCode = 0; }).catch(console.error); }

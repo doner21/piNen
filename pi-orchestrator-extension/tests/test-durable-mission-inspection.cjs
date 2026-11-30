@@ -4,15 +4,9 @@ const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const Module = require("node:module");
-
-const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_NODE_MODULES = path.join(PROJECT_ROOT, "node_modules");
-process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
-Module._initPaths();
-const createJiti = require(path.join(PI_NODE_MODULES, "@earendil-works", "pi-coding-agent", "node_modules", "jiti", "lib", "jiti.cjs"));
-const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-const mission = jiti(path.join(PROJECT_ROOT, "src", "mission", "index.ts"));
+// OS inspection and journal-owner identity are supplied by the existing logical seam.
+const boundaries = require('./fixtures/round10-mission-boundaries.cjs');
+const { mission } = boundaries;
 
 function compile(cwd) {
   return mission.compileMissionContract({
@@ -82,7 +76,7 @@ function assertBytesEqual(before) {
   for (const [file, expected] of before) assert.deepEqual(fs.readFileSync(file), expected, `${file} changed during inspection`);
 }
 
-(async () => {
+async function run() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "durable-mission-inspection-"));
   try {
     const workspace = path.join(root, "workspace");
@@ -90,7 +84,7 @@ function assertBytesEqual(before) {
     const sessions = path.join(root, "sessions");
     fs.mkdirSync(workspace);
     fs.mkdirSync(sessions);
-    fs.writeFileSync(path.join(workspace, "validate.cjs"), "process.exit(0);\n");
+    fs.writeFileSync(path.join(workspace, "validate.cjs"), "process.exitCode = 0;\n");
     const compiled = compile(workspace);
     const rejectedIdentity = mission.FileMissionJournal.create(runsRoot, "inspect-rejected-identity");
     add(rejectedIdentity, "mission.created", { missionHash: compiled.missionHash, canonicalJson: compiled.canonicalJson });
@@ -180,10 +174,10 @@ function assertBytesEqual(before) {
     assert.equal(next.safeAction.code, "inspect-session");
 
     const heldJournal = mission.FileMissionJournal.open(runsRoot, "inspect-missing-session");
-    const actualOwner = new mission.SystemProcessInspector().inspect(process.pid);
-    assert.equal(actualOwner.alive, true);
-    assert.ok(actualOwner.startedAt);
-    inspector.values.set(process.pid, actualOwner);
+    const logicalOwner = new mission.SystemProcessInspector().inspect(process.pid);
+    assert.equal(logicalOwner.alive, true);
+    assert.ok(logicalOwner.startedAt);
+    inspector.values.set(process.pid, logicalOwner);
     next = mission.inspectDurableMission({ runsRoot, runId: "inspect-missing-session", processInspector: inspector, clock: () => new Date("2026-09-02T00:00:10.000Z") });
     assert.equal(next.supervisor.state, "active");
     assert.equal(next.safeAction.code, "wait-supervisor", "an active journal owner must fence a second supervisor");
@@ -212,7 +206,7 @@ function assertBytesEqual(before) {
 
     const unfencedWorkspace = path.join(root, "unfenced-workspace");
     fs.mkdirSync(unfencedWorkspace);
-    fs.writeFileSync(path.join(unfencedWorkspace, "validate.cjs"), "process.exit(0);\n");
+    fs.writeFileSync(path.join(unfencedWorkspace, "validate.cjs"), "process.exitCode = 0;\n");
     const unfencedCompiled = compile(unfencedWorkspace);
     const unfencedRun = mission.FileMissionJournal.create(runsRoot, "inspect-unfenced-worker");
     add(unfencedRun, "mission.created", {
@@ -233,11 +227,14 @@ function assertBytesEqual(before) {
     assert.equal(next.workspaceLease.workerProcess.status, "not-recorded");
     assert.equal(next.safeAction.code, "inspect-runtime", "unfenced worker spawn window must never be reported safe to resume");
 
-    console.log("PASS durable-mission inspection: read-only state, strict contract, supervisor/process/session/lease fencing, budgets, validator, and safe action");
+    boundaries.assertSettled();
+    console.log("PASS durable-mission inspection (logical): read-only state, strict contract, supervisor/process/session/lease fencing, budgets, validator, and safe action");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-})().catch((error) => {
+}
+module.exports = { run };
+if (require.main === module) run().catch((error) => {
   console.error(error?.stack || error);
   process.exitCode = 1;
 });

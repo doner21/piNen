@@ -124,4 +124,4 @@ function workflow(name) {
     for (const key of ["PI_CLI_PATH", "PI_ORCHESTRATOR_RUNS_ROOT", "PI_ORCHESTRATOR_PROJECT_WORKFLOWS_ROOT", "PI_ORCHESTRATOR_USER_WORKFLOWS_ROOT", "FAKE_PI_LOG"]) delete process.env[key];
     fs.rmSync(temp, { recursive: true, force: true });
   }
-})().catch((error) => { console.error(error); process.exit(1); });
+})().catch((error) => { console.error(error); process.exitCode = 1; });

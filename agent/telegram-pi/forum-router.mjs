@@ -2,6 +2,7 @@
 // No Pi child, no session killing, no token files. Reuses the boot daemon entry point in topics mode.
 import core from '../extensions/telegram-pi/multi-session.cjs';
 import windows from '../window/window.cjs';
+import normalTabs from '../window/normal-tab-close.cjs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // Shared by production startup and isolated transport regressions. Only terminal
@@ -21,7 +22,8 @@ export async function main() {
   : (process.env.TELEGRAM_ALLOWED_FROM || '').split(',').filter(s => s.trim()).map(s => /^\d+$/.test(s.trim()) ? Number(s) : NaN);
  const dir = selected.dir;
  const router = new core.Router({ dir, api: new core.BotApi(token), chatId, allowlist,
-  launchWindow: windowLauncher(dir) });
+  launchWindow: windowLauncher(dir), normalTabs,
+  recoverWindow: async (input, current) => windows.openRecoveryWindow(input.target, { ...await windows.loadConfig(), telegramRuntime: dir }, {}, current) });
  let fence;
  const service = await core.serve({ router, token, expectedUsername: config?.botUsername,
   beforePoll: config ? async (router, abort) => {

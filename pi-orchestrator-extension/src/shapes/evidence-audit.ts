@@ -46,7 +46,6 @@ import { RunStateStore, collectSurvivorResult } from "../run-state";
 import { resolveRouteOverride, formatRouteLabel } from "../routes";
 import {
   runDeterministicPhase,
-  checkpointPayload,
   formatDeterministicPhaseForReport,
   DeterministicPhaseError,
   type DeterministicPhaseOutput,
@@ -124,7 +123,7 @@ async function runEvidenceAudit(context: OrchestrationShapeContext): Promise<Orc
   }
 
   // At most one verifier spawn — but keep the guard honest against maxSubagents.
-  const spawnGuard = new SpawnGuard(Math.max(1, Math.min(params.maxSubagents, 1)));
+  const spawnGuard = new SpawnGuard(context.admission, Math.max(1, Math.min(params.maxSubagents, 1)));
   const indexOf = (name: string): number => STAGE_NAMES.indexOf(name);
 
   const verifierRoute = resolveRouteOverride(params.verifierModel, params.verifierProvider);
@@ -188,7 +187,7 @@ async function runEvidenceAudit(context: OrchestrationShapeContext): Promise<Orc
   try {
     emit(`evidence-audit: evidence-manifest (DETERMINISTIC manifest, no LLM, cwd=${evidenceCwdAbs}).`);
     manifestOut = await runDeterministicPhase({ op: "manifest", cwd: evidenceCwdAbs, inputs: { paths: inputs.gateEvidenceFiles } });
-    store?.checkpointPhase(indexOf("evidence-manifest"), "evidence-manifest", checkpointPayload(manifestOut));
+    store?.checkpointDeterministicPhase(indexOf("evidence-manifest"), "evidence-manifest", manifestOut);
   } catch (error) {
     // Missing evidence file (MISSING_FILE) or invalid manifest path ⇒ zero-spawn FAIL.
     return deterministicFailReport("evidence-manifest", error, params.task, spawnGuard, routesLine, phaseRecords);
@@ -278,9 +277,9 @@ async function runEvidenceAudit(context: OrchestrationShapeContext): Promise<Orc
     }
 
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     emit(`evidence-audit: ${name} spawning ${agentName} (${spawned}/${spawnGuard.cap}).`);
-    const result = await spawnSubagent(agentName, prompt, {
+    const result = await spawnSubagent(agentName, prompt, { admission: spawnGuard.batch(name, name), admissionScope: spawnGuard, 
       agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress: emit,
       modelOverride: route,
       readOnly: true,
@@ -325,7 +324,7 @@ async function runDeterministicVerify(
 ): Promise<DeterministicPhaseOutput> {
   emit(`evidence-audit: ${name} (DETERMINISTIC verify-hash, no LLM).`);
   const out = await runDeterministicPhase({ op: "verify-hash", cwd, inputs: { path: docAbs, reference } });
-  store?.checkpointPhase(indexOf(name), name, checkpointPayload(out));
+  store?.checkpointDeterministicPhase(indexOf(name), name, out);
   return out;
 }
 

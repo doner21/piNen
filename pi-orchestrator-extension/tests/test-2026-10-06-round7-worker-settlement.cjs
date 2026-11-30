@@ -11,6 +11,11 @@ const path = require("node:path");
 const vm = require("node:vm");
 const crypto = require("node:crypto");
 const { EventEmitter } = require("node:events");
+// Capability denial precedes every product import, including generation I/O.
+const cp = require('node:child_process');
+for (const key of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) cp[key] = () => { throw Error('CHILD_CAPABILITY_DENIED'); };
+require('node:module').syncBuiltinESMExports();
+process.kill = () => { throw Error('PROCESS_CONTROL_DENIED'); };
 const ROOT = path.resolve(__dirname, "..");
 const SCRATCH = fs.mkdtempSync(path.join(os.tmpdir(), "orch-r7-settlement-"));
 for (const [key, dir] of Object.entries({ PI_CODING_AGENT_DIR: "agent", PI_ORCHESTRATOR_RUNS_ROOT: "runs", PI_ORCHESTRATOR_NEXT_RUNS_ROOT: "next" })) {
@@ -43,8 +48,8 @@ function declarations(relative, names) {
 }
 function compile(relative, name, dependencies) {
   if (fs.readFileSync(path.join(ROOT, relative), 'utf8').includes(`function ${name}Attempt(`)) name += 'Attempt';
-  const source = declarations("src/substrate.ts", ["SubagentPhaseResultRecorder", "isValidBoundPhaseResult"])
-    + "\n" + declarations(relative, [name, "buildSubagentSystemPrompt", "describeJsonEvent", "extractMessageText"]);
+  const source = declarations("src/substrate.ts", ["SubagentPhaseResultRecorder", "isValidBoundPhaseResult", "deepFreezeValue"])
+    + "\n" + declarations(relative, [name, "buildSubagentSystemPrompt", "describeJsonEvent", "extractMessageText", "truncateWithNotice"]);
   const wrapper = dependencies.withInfrastructureRetry ? declarations('src/substrate.ts', ['retryInfrastructureSubagent']) + '\n' + declarations(relative, [name.replace(/Attempt$/, '')]) : '';
   const js = ts.transpileModule(source + wrapper + `\nglobalThis.launch = ${dependencies.withInfrastructureRetry ? name.replace(/Attempt$/, '') : name}; globalThis.Recorder = SubagentPhaseResultRecorder;`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
   const context = vm.createContext({ Date: Clock, path, os, process, console, Buffer, structuredClone,
@@ -55,9 +60,20 @@ function compile(relative, name, dependencies) {
     sanitizeSubagentResult: substrate.sanitizeSubagentResult,
     isProvablyReadOnlySubagent: substrate.isProvablyReadOnlySubagent,
     isNoToolInfrastructureFailure: substrate.isNoToolInfrastructureFailure,
+    eligibleToolTransportReplacement: substrate.eligibleToolTransportReplacement,
+    SubagentTransportReplacementError: substrate.SubagentTransportReplacementError,
+    ...require(path.join(ROOT, 'node_modules/jiti'))(__filename, { interopDefault: true, fsCache: false })(path.join(ROOT, 'src/live-status.ts')),
     isInfrastructureFailure: substrate.isInfrastructureFailure,
     SubagentInfrastructureError: substrate.SubagentInfrastructureError,
+    parseProviderError: require(path.join(ROOT, 'node_modules/jiti'))(__filename, { interopDefault: true, fsCache: false })(path.join(ROOT, 'src/judgment.ts')).parseProviderError,
+    WorkerTerminalState: substrate.WorkerTerminalState,
+    IncompleteWorkerReportError: substrate.IncompleteWorkerReportError,
+    ...require(path.join(ROOT, 'node_modules/jiti'))(__filename, { interopDefault: true, fsCache: false })(path.join(ROOT, 'src/process-generation.ts')),
     ProcessGenerationTracker: class { sample() {} rootClosed() {} current() { return undefined; } },
+    // Creation/activation are I/O seams only: all recorder, settlement and
+    // ownership-pin validation above still execute unchanged production code.
+    spawnOwnedWorker: async (command, args, options, recorder, before) => { before?.(); return dependencies.spawn(command, args, options); },
+    activateOwnedWorker() {},
     ...timingModule.exports, ...dependencies });
   vm.runInContext(js, context, { filename: relative });
   return context;
@@ -105,7 +121,8 @@ async function exercise(relative, name, fault) {
     buildWindowsEpermSpawnAttempts(command, args, options) { if (fault === "attempts") throw reason; return fault === "empty" ? [] : [{ command, args, options }]; },
     emptyToolCallSummary: () => ({ total: 0, mutating: 0, byName: {} }),
     ActionEvidenceCollector: class { constructor() { if (fault === "collector" || fault === "cleanup") throw reason; } observe() {} finalize() { return { entries: [] }; } },
-    spawn() { if (fault === "spawn") throw reason; observedNow += 1001; spawned++; readyResolve(); return child; },
+    spawn() { if (fault === "spawn") throw reason; observedNow += 1001; spawned++; return child; },
+    activateOwnedWorker() { readyResolve(); },
     buildWindowsEpermEvidence: () => ({}), writeWindowsEpermEvidence: async () => undefined,
     formatSpawnFailure: error => error.message,
     // Inert dependency handles for pre-existing production scheduling calls:

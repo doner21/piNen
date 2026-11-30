@@ -41,11 +41,10 @@ import {
   truncateWithNotice,
   type SubagentResult,
 } from "../substrate";
-import { RunStateStore, collectSurvivorResult } from "../run-state";
+import { RunStateStore, collectSurvivorResult, assertLegacyWriterResumeSafety } from "../run-state";
 import { resolveRouteOverride, formatRouteLabel } from "../routes";
 import {
   runDeterministicPhase,
-  checkpointPayload,
   formatDeterministicPhaseForReport,
   DeterministicPhaseError,
   type DeterministicPhaseOutput,
@@ -109,6 +108,17 @@ export const independentReplicationShape: OrchestrationShape = {
     "The overall verdict is aggregated IN CODE (PASS iff both lanes PASS and all freeze checks hold), and a " +
     "diversity caveat is COMPUTED from the resolved lane routes (fully-disjoint vs shared-model narrowed).",
   execution: GENERIC_EXECUTOR_SHAPE_EXECUTION,
+  healthRoutes: params => {
+    const inputs = parseInputs(params.task, params.cwd);
+    const executor = resolveRouteOverride(params.executorModel, params.executorProvider);
+    const verifier = resolveRouteOverride(params.verifierModel, params.verifierProvider);
+    return [
+      { role: "lane-A-executor", agentName: params.executorAgent, modelOverride: executor },
+      { role: "lane-A-verifier", agentName: params.verifierAgent, modelOverride: verifier },
+      { role: "lane-B-executor", agentName: params.executorAgent, modelOverride: resolveRouteOverride(inputs.laneBExecutorModel, inputs.laneBExecutorProvider) ?? executor },
+      { role: "lane-B-verifier", agentName: params.verifierAgent, modelOverride: resolveRouteOverride(inputs.laneBVerifierModel, inputs.laneBVerifierProvider) ?? verifier },
+    ];
+  },
   run: runIndependentReplication,
 };
 
@@ -133,7 +143,7 @@ async function runIndependentReplication(context: OrchestrationShapeContext): Pr
     };
   }
 
-  const spawnGuard = new SpawnGuard(Math.max(4, Math.min(params.maxSubagents, 4)));
+  const spawnGuard = new SpawnGuard(context.admission, Math.max(4, Math.min(params.maxSubagents, 4)));
   const indexOf = (name: string): number => STAGE_NAMES.indexOf(name);
 
   const phaseRecords: PhaseRecord[] = [];
@@ -174,6 +184,7 @@ async function runIndependentReplication(context: OrchestrationShapeContext): Pr
   // re-execute; only LLM phases restore/collect/respawn.
   const runId = context.runId;
   const resume = context.resumeState;
+  if (resume) assertLegacyWriterResumeSafety(resume);
   const store = resume
     ? RunStateStore.open(resume.state.runId)
     : runId
@@ -368,11 +379,12 @@ async function runIndependentReplication(context: OrchestrationShapeContext): Pr
     }
 
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     emit(`independent-replication: ${name} spawning ${agentName} (${spawned}/${spawnGuard.cap}).`);
-    const result = await spawnSubagent(agentName, prompt, {
+    const result = await spawnSubagent(agentName, prompt, { admission: spawnGuard.batch(name, name), admissionScope: spawnGuard, 
       agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress: emit,
       modelOverride: route,
+      phaseMutates: /^implement-[AB]$/.test(name),
       ...(store
         ? {
             abortSurvival: {
@@ -414,7 +426,7 @@ async function runDeterministicVerify(
 ): Promise<DeterministicPhaseOutput> {
   emit(`independent-replication: ${name} (DETERMINISTIC verify-hash, no LLM).`);
   const out = await runDeterministicPhase({ op: "verify-hash", cwd, inputs: { path: docAbs, reference } });
-  store?.checkpointPhase(indexOf(name), name, checkpointPayload(out));
+  store?.checkpointDeterministicPhase(indexOf(name), name, out);
   return out;
 }
 

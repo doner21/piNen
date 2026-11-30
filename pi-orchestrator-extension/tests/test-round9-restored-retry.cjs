@@ -1,15 +1,17 @@
 // Process-free causal retry state/probe checks. No credentials/provider payloads printed.
 'use strict';
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const ROOT=path.resolve(__dirname,'..'),ts=require(path.join(ROOT,'node_modules/typescript'));
+const ROOT=path.resolve(__dirname,'..'),ts=require('typescript');
+const jiti=require('jiti')(__filename,{fsCache:false,moduleCache:false});
+const dependency=name=>name.startsWith('.')?jiti(path.resolve(ROOT,'src',name)):require(name);
 const check=(ok,label)=>{if(!ok)throw Error(label);};
 (async()=>{
  const dir=path.join(process.env.ROUND9_OWNED_RUNTIME,'retry-unit');fs.mkdirSync(dir);process.env.PI_CODING_AGENT_DIR=dir;
  const auth=()=>fs.writeFileSync(path.join(dir,'auth.json'),JSON.stringify({'fixture':{type:'api_key',key:'not-a-real-key'}}));auth();
  let restored=false,probes=0;
  const runtime={getModel:(provider,id)=>({provider,id}),completeSimple:async(_model,ctx,opts)=>{probes++;check(Object.keys(opts.env).length===0&&opts.maxRetries===0,'no ambient auth or provider retry');if(!restored)throw Error('remote refused');return {stopReason:'stop',content:[{type:'thinking',thinking:'opaque fixture reasoning',thinkingSignature:'not-published'},{type:'text',text:ctx.messages[0].content.replace('Reply with exactly ','')}]};}};
- const context=vm.createContext({exports:{},require:name=>name==='@earendil-works/pi-coding-agent'?{ModelRuntime:{create:async()=>runtime}}:name==='./run-state'?{atomicWriteJsonSync:(file,v)=>fs.writeFileSync(file,JSON.stringify(v))}:require(name),process,structuredClone});
- vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(ROOT,'src/infrastructure-retry.ts'),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,context);
+ const context=vm.createContext({exports:{},require:name=>name==='@earendil-works/pi-coding-agent'?{ModelRuntime:{create:async()=>runtime}}:name==='./run-state'?{atomicWriteJsonSync:(file,v)=>fs.writeFileSync(file,JSON.stringify(v))}:dependency(name),process,structuredClone});
+ vm.runInContext(ts.transpileModule(fs.readFileSync(path.join(ROOT,'src/infrastructure-retry.ts'),'utf8').replaceAll('import.meta.url',JSON.stringify(require('node:url').pathToFileURL(path.join(ROOT,'src/infrastructure-retry.ts')).href)), {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText,context);
  const api=context.exports.withInfrastructureRetry,route=async()=>({provider:'fixture',model:'exact'});let launches=0,reserves=0;
  // Controller-only assessment seam; complete-launcher regressions use the real
  // recorder and generation gate, including refusal of legacy unpinned claims.

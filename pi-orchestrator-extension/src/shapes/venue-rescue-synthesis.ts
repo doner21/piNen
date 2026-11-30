@@ -92,13 +92,14 @@ export const venueRescueSynthesisShape: OrchestrationShape = {
   name: "venue-rescue-synthesis",
   description: "A reusable research-to-deliverable pipeline that turns a struggling venue or business unit into an investor-grade rescue plan: cheap text research and a vision-based brand/aesthetic audit feed a specialist financial-narrative phase, a strong synthesis-and-critique phase fuses everything into a strategy with wild and practical options, a design phase builds a stylish interactive HTML/JS deliverable, and an independent verifier checks it. Phases route to distinct models by agent name.",
   execution: GENERIC_EXECUTOR_SHAPE_EXECUTION,
+  healthRoutes: params => PHASES.map(phase => ({ role: phase.role, agentName: phase.agentName, modelOverride: phaseRouteOverride(phase.role, params) })),
   run: runVenueRescueSynthesis,
 };
 
 async function runVenueRescueSynthesis(context: OrchestrationShapeContext): Promise<OrchestrationShapeResult> {
   const { params, signal, onUpdate, inheritedModel, agents } = context;
   const emit = (text: string) => onUpdate?.({ content: [{ type: "text", text }] });
-  const spawnGuard = new SpawnGuard(Math.min(params.maxSubagents, 6));
+  const spawnGuard = new SpawnGuard(context.admission, Math.min(params.maxSubagents, 6));
 
   // Deterministic canary branch — no subagent spawn, no file mutation
   if (params.task.trim().startsWith("SHAPE_CANARY:venue-rescue-synthesis")) {
@@ -119,13 +120,13 @@ async function runVenueRescueSynthesis(context: OrchestrationShapeContext): Prom
 
   for (const [index, phase] of PHASES.entries()) {
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     emit(`venue-rescue-synthesis: phase ${index + 1}/${PHASES.length} ${phase.name} spawning ${phase.agentName} (${spawned}/${spawnGuard.cap}).`);
     const modelOverride = phaseRouteOverride(phase.role, params);
     const result = await spawnSubagent(
       phase.agentName,
       buildPhasePrompt(phase, params.task, outputs),
-      { agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress: emit, modelOverride },
+      { admission: spawnGuard.batch(`phase-${index}`, `phase-${index}`), admissionScope: spawnGuard,  agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress: emit, modelOverride },
     );
     outputs.push(result);
   }

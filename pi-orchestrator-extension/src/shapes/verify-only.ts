@@ -43,7 +43,7 @@ import { assessResultProcessTrees, type ProcessTreeInventory } from "../process-
 import { createRoleRecoveryRequest, runRoleWithRecovery, observeRoleReadOnlyLaunch, type RoleRecoveryEvidence } from "../role-recovery";
 import { HostPublicationObservation, withHostPublicationObservation } from "../host-publications";
 import {
-  captureContentSignatureSnapshot,
+  captureRunContentSnapshot as captureContentSignatureSnapshot,
   diffContentSignatureSnapshots,
   type ContentSignatureChange,
 } from "../write-set";
@@ -68,6 +68,7 @@ interface CheckVerdict {
 import { mergeCommandTimes, formatCommandTimes, summarizeCommandTimes, type CommandTimes } from "../command-times";
 
 interface VerifierRun {
+  transportReplacement?: SubagentResult["transportReplacement"];
   commandTimes?: CommandTimes;
   processTrees: ProcessTreeInventory[];
   verifierIndex: number;
@@ -123,7 +124,7 @@ async function runVerifyOnly(
   if (context.runId && existsSync(path.join(runDirFor(context.runId), "state.json"))) throw new Error("VERIFY_ONLY_EXISTING_STATE: refuse checkpoint overwrite.");
   const checkpointStore = context.runId ? RunStateStore.create(context.runId, "verify-only", params.task,
     JSON.parse(JSON.stringify(params)), [], undefined, { schemaVersion: 1, mode: "off", classification: "read-only" }) : undefined;
-  const spawnGuard = new SpawnGuard(params.maxSubagents);
+  const spawnGuard = new SpawnGuard(context.admission, params.maxSubagents);
   const verifierCount = inferVerifierCount(params.task);
   emit(
     `Verify-only: spawning ${verifierCount} verifier(s); no planner or executor subagents will be spawned.`,
@@ -159,18 +160,16 @@ async function runVerifyOnly(
           launch: (prompt, stage, step) => {
             const spawned = spawnGuard.spawned;
             emit(`Spawning subagent ${params.verifierAgent} (${spawned}/${spawnGuard.cap}) in ${params.cwd}`);
-            return observeRoleReadOnlyLaunch(params.cwd, params.externalEvidenceRoots ?? [], () => spawnSubagent(params.verifierAgent, prompt, {
+            return observeRoleReadOnlyLaunch(params.cwd, params.externalEvidenceRoots ?? [], () => spawnSubagent(params.verifierAgent, prompt, { admission: { ...spawnGuard.batch("verifier-phase"), role: "verifier", operation: `verifier-${index}`,
+              ...(step > 0 ? { entitlement: { kind: "continuation" as const, key: `verifier:${index}`, limit: 7 } } : {}) }, admissionScope: spawnGuard, 
               agents: verifierAgents, cwd: params.cwd, allowLocalModel: params.allowLocalModel,
               ...(context.runId ? {
                 phaseLogFile: phaseLogPathFor(context.runId, index - 1, `verify-only-${index}-${stage}-${step}`),
                 phaseResultFile: phaseResultPathFor(context.runId, index - 1, `verify-only-${index}-${stage}-${step}`),
               } : {}),
-              reserveSpawn: () => { spawnGuard.reserve(); },
-              infrastructureRetry: { identity: JSON.stringify(["verify-only", index, stage, step, prompt]), reserve: () => {
-                if (!spawnGuard.wouldFit(1)) throw new Error("Verify-only spawn ceiling exhausted before infrastructure retry.");
-              } },
+              infrastructureRetry: { identity: JSON.stringify(["verify-only", index, stage, step, prompt]) },
               signal: workerSignal, inheritedModel, onProgress: emit, modelOverride: override,
-              verifier: true, recoverableRole: "verifier", workerExecutionConstraints: params.workerExecutionConstraints,
+              verifier: true, externalEvidenceRoots: params.externalEvidenceRoots, recoverableRole: "verifier", workerExecutionConstraints: params.workerExecutionConstraints,
               commandTimingContext: { role: "verifier", stage },
             }), true);
           },
@@ -198,6 +197,7 @@ async function runVerifyOnly(
         );
         const run: VerifierRun = {
           verifierIndex: index,
+          ...(result.transportReplacement ? { transportReplacement: result.transportReplacement } : {}),
           processTrees,
           agentName: result.agentName,
           overall: parsed.overall,

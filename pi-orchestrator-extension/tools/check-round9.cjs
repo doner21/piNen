@@ -9,8 +9,8 @@ if(require.main!==module){
  const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),cp=require('node:child_process');
  const {WithheldOutputStream}=require('../src/streaming-redactor.cjs');
  const ROOT=fs.realpathSync(path.resolve(__dirname,'..'));
- const WRAPPER='C:/Users/you/pi-headless-runs/round9-final-task-bfe0e1c9-be36-4ac1-870e-bb14bd87234a/repair-after-review/coordinator/test-command.mjs';
- const PARENT=path.join(path.dirname(WRAPPER),'tests');
+ const WRAPPER=require('./qualification-roots.cjs').wrapper;
+ const PARENT=require('./qualification-roots.cjs').parent;
  const within=(a,b)=>{const r=path.relative(a,b);return !r||r!=='..'&&!r.startsWith('..'+path.sep)&&!path.isAbsolute(r);};
  function physical(p){assert.ok(p&&path.isAbsolute(p));for(let q=p;;q=path.dirname(q)){const s=fs.lstatSync(q,{bigint:true});assert.ok(!s.isSymbolicLink());if(s.isFile())assert.equal(s.nlink,1n);if(q===path.dirname(q))break;}assert.equal(fs.realpathSync.native(p),path.resolve(p));return path.resolve(p);}
  const {expectedCommand,assertExpectedCommands,findCommandProof,bindSync}=require('../tests/fixtures/round9-command-proof.cjs');
@@ -33,6 +33,15 @@ if(require.main!==module){
   const seam=(name,file,...args)=>({name,args:['--require',__filename,path.join(ROOT,file),...args]});
   const sdk=(name,file,...args)=>({name,args:[path.isAbsolute(file)?file:path.join(ROOT,file),...args]});
   const commands=[
+   seam('round10-streaming-snapshots','tests/test-round10-content-snapshots.cjs'),
+   seam('round10-public-snapshots','tests/test-round10-public-snapshots.cjs'),
+   seam('preflight-bounds-routes','tests/test-preflight-bounds-routes.cjs'),
+   {name:'host-context',args:['--experimental-vm-modules','--require',__filename,path.join(ROOT,'../agent/skills/headless-orchestration/tests/test-host-context.cjs'),frozen]},
+   {name:'host-dispatch',args:['--experimental-vm-modules','--require',__filename,path.join(ROOT,'../agent/skills/headless-orchestration/tests/test-host-dispatch.mjs'),frozen]},
+   sdk('round10-test-settings','tests/test-round10-test-settings.cjs'),
+   seam('round10-writer-terminal','tests/test-round10-writer-terminal.cjs'),
+   seam('round10-preflight-outcomes','tests/test-round10-preflight-outcomes.cjs'),
+   sdk('round10-owned-launch','tests/test-round10-owned-launch.cjs',runs),
    seam('prompt','tests/test-round9-prompt-recovery.cjs'),
    seam('role','tests/test-2026-10-06-round7-role-recovery.cjs'),
    seam('forecast','tests/test-round9-protected-forecast.cjs'),
@@ -79,10 +88,11 @@ if(require.main!==module){
   ];
   // Reconcile generations only AFTER this aggregate/its wrapper return. The
   // caller must run the existing cleanup checker with --outside, even on FAIL.
-  fs.writeFileSync(path.join(logRoot,'expected-commands.json'),JSON.stringify({runRoot:runs,aggregateEnvironment:process.env.ROUND9_OWNED_RUNTIME,commands:commands.map(c=>({name:c.name,expectedCommand:expectedCommand(process.execPath,commandArgs(c)),requiresProof:['missed-generation','output-boundaries','sdk-forecast','sdk-generations','sdk-acceptance','sdk-retry','sdk-cli-provider','sdk-bounded-repair','sdk-verifier-retry','sdk-continue-mixed-policy','sdk-verify-only-mixed-policy','sdk-verify-only-retry','sdk-cap','sdk-tree-cap'].includes(c.name)}))},null,2));
+  fs.writeFileSync(path.join(logRoot,'expected-commands.json'),JSON.stringify({runRoot:runs,aggregateEnvironment:process.env.ROUND9_OWNED_RUNTIME,commands:commands.map(c=>({name:c.name,expectedCommand:expectedCommand(process.execPath,commandArgs(c)),requiresProof:['round10-owned-launch','missed-generation','output-boundaries','sdk-forecast','sdk-generations','sdk-acceptance','sdk-retry','sdk-cli-provider','sdk-bounded-repair','sdk-verifier-retry','sdk-continue-mixed-policy','sdk-verify-only-mixed-policy','sdk-verify-only-retry','sdk-cap','sdk-tree-cap'].includes(c.name)}))},null,2));
   const coverage=[],knownGenerations=new Map(),independentAbsence=new Map();
+  const environments=new Set([require('./qualification-roots.cjs').ownedRuntime(process.env.ROUND9_OWNED_RUNTIME)]);
   const retainAbsence=rows=>{for(const g of knownGenerations.values())if(!rows.some(r=>r.pid===g.pid))independentAbsence.set(g.pid+':'+g.born,{...g,at:new Date().toISOString()});};
-  const proofFiles=()=>{const found=[];function walk(dir){for(const e of fs.readdirSync(dir,{withFileTypes:true})){const file=path.join(dir,e.name);if(e.isDirectory())walk(file);else if(['process-proof.json','cleanup-observed.json','sdk-forecast-process-proof.json'].includes(e.name))found.push(file);}}walk(runs);const extra=path.join(process.env.ROUND9_OWNED_RUNTIME,'command-proofs');if(fs.existsSync(extra))walk(extra);for(const name of fs.readdirSync(PARENT).filter(n=>n.startsWith('environment-'))){const dir=path.join(PARENT,name),start=path.join(dir,'started.public.json');if(fs.existsSync(start)&&within(scratch,JSON.parse(fs.readFileSync(start)).cwd)){const proofs=path.join(dir,'command-proofs');if(fs.existsSync(proofs))walk(proofs);}}return found;};
+  const proofFiles=()=>{const found=[];function walk(dir){for(const e of fs.readdirSync(dir,{withFileTypes:true})){const file=path.join(dir,e.name);if(e.isDirectory())walk(file);else if(['process-proof.json','cleanup-observed.json','sdk-forecast-process-proof.json'].includes(e.name))found.push(file);}}walk(runs);const extra=path.join(process.env.ROUND9_OWNED_RUNTIME,'command-proofs');if(fs.existsSync(extra))walk(extra);for(const dir of environments){const proofs=path.join(dir,'command-proofs');if(fs.existsSync(proofs))walk(proofs);}return found;};
   const initial=inventory(),testIdentity=initial.find(p=>p.pid===process.pid),wrapperIdentity=initial.find(p=>p.pid===testIdentity.parentPid),records=[],results=[];
   async function run(command){
    const prior=new Set(proofFiles());
@@ -91,7 +101,7 @@ if(require.main!==module){
    const stdoutRedactor=new WithheldOutputStream(),stderrRedactor=new WithheldOutputStream();
    const record={pid:child.pid,expectedCommand:expectedCommand(process.execPath,['--require',preload,physical(WRAPPER),'--cwd',ROOT,'--',physical(process.execPath),...commandArgs(command)])};records.push(record);let environmentMarker='',environment;
    child.stdout.on('data',chunk=>{output.write(stdoutRedactor.push(chunk));// Retain only a bounded marker candidate, never the full raw stream.
-    for(const character of chunk.toString('utf8')){if(character==='\n'||character==='\r'){const match=/^TEST_ENVIRONMENT ([^\r\n]{1,2048})$/.exec(environmentMarker);environmentMarker='';if(match&&!environment){environment=physical(match[1]);const rows=inventory();record.identity=rows.find(p=>p.pid===child.pid);record.descendants=descendants(rows,child.pid);}}else{environmentMarker=(environmentMarker+character).slice(-2070);}}});child.stderr.on('data',chunk=>output.write(stderrRedactor.push(chunk)));
+    for(const character of chunk.toString('utf8')){if(character==='\n'||character==='\r'){const match=/^TEST_ENVIRONMENT ([^\r\n]{1,2048})$/.exec(environmentMarker);environmentMarker='';if(match&&!environment){environment=require('./qualification-roots.cjs').ownedRuntime(match[1]);environments.add(environment);const rows=inventory();record.identity=rows.find(p=>p.pid===child.pid);record.descendants=descendants(rows,child.pid);}}else{environmentMarker=(environmentMarker+character).slice(-2070);}}});child.stderr.on('data',chunk=>output.write(stderrRedactor.push(chunk)));
    let ended,spawnFailed=false;
    try{ended=await new Promise(resolve=>{child.once('error',()=>{spawnFailed=true;});child.once('close',(code,signal)=>resolve({code,signal}));});Object.assign(record,ended,{completedAt:new Date().toISOString()});}
    finally{output.write(stdoutRedactor.finish());output.write(stderrRedactor.finish());await new Promise(resolve=>output.end(resolve));}
@@ -138,7 +148,7 @@ if(require.main!==module){
    for(const g of [...generations,...observers.flatMap(r=>[r.identity,...(r.descendants??[])]).filter(Boolean)])knownGenerations.set(g.pid+':'+g.born,g);retainAbsence(rows);
    fs.writeFileSync(path.join(runs,'process-proof.json'),JSON.stringify({testIdentity,wrapperIdentity,hostProof:[{children:records,syncCommands:[],observers}],hosts:[],fixtures:[],observers,independentlyAbsentGenerations:[...independentAbsence.values()]},null,2));
    try{assertExpectedCommands([...records,...observers]);}catch(error){failure??=error;cleanupIssues.push('command_proof_unknown');}
-   fs.writeFileSync(path.join(logRoot,'results.json'),JSON.stringify({results,sourceEquality:sourceEqual,cleanupIssues,cleanup:'pending_required_post_return_outside_check',scope:'Retained round9 deterministic current-source checks; original item3 takeover deferred to ROUND10 under owner tg-<owner-message>, with refusal/no-replay coverage retained. Required --outside cleanup must ALSO pass after aggregate return. Approved manual renewal/KL-01/KL-02 and deferred real-model/owner-use proof remain explicit'},null,2));
+   fs.writeFileSync(path.join(logRoot,'results.json'),JSON.stringify({results,sourceEquality:sourceEqual,cleanupIssues,cleanup:'pending_required_post_return_outside_check',scope:'Retained round9 deterministic current-source checks; original item3 takeover deferred to ROUND10 under owner tg-718527067, with refusal/no-replay coverage retained. Required --outside cleanup must ALSO pass after aggregate return. Approved manual renewal/KL-01/KL-02 and deferred real-model/owner-use proof remain explicit'},null,2));
   }
   if(failure)throw failure;if(results.some(r=>r.code!==0))process.exitCode=1;
  }

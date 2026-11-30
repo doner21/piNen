@@ -1,3 +1,4 @@
+import { settleLaunchBatch } from "../worker-launch";
 /**
  * Shape: m66-explicit-routing-proof
  * =================================
@@ -61,6 +62,7 @@ export const m66ExplicitRoutingProofShape: OrchestrationShape = {
   name: "m66-explicit-routing-proof",
   description: "A bounded proof shape that preserves explicit planner, executor, and verifier routes through genuine registered-tool dispatch and records isolated runtime role evidence.",
   execution: GENERIC_EXECUTOR_SHAPE_EXECUTION,
+  healthRoutes: params => PHASES.map(phase => ({ role: phase.role, agentName: phase.agentName, modelOverride: resolveShapePhaseRoute(phase.role, phase.agentName, params) })),
   run: runM66ExplicitRoutingProof,
 };
 
@@ -72,7 +74,7 @@ async function runM66ExplicitRoutingProof(context: OrchestrationShapeContext): P
     (total, phase) => total + (phase.role === "verifier" ? requestedVerifierCount : 1),
     0,
   );
-  const spawnGuard = new SpawnGuard(Math.min(params.maxSubagents, Math.max(8, requiredSpawns)));
+  const spawnGuard = new SpawnGuard(context.admission, Math.min(params.maxSubagents, Math.max(8, requiredSpawns)));
 
   // Deterministic canary branch — no subagent spawn, no file mutation
   if (params.task.trim().startsWith("SHAPE_CANARY:m66-explicit-routing-proof")) {
@@ -97,17 +99,17 @@ async function runM66ExplicitRoutingProof(context: OrchestrationShapeContext): P
     const instanceCount = phase.role === "verifier" ? requestedVerifierCount : 1;
     const route = resolveShapePhaseRoute(phase.role, phase.agentName, params);
     const priorOutputs = [...outputs];
-    const launches = Array.from({ length: instanceCount }, (_, instanceIndex) => {
-      const spawned = spawnGuard.reserve();
+    const phaseOutputs = await settleLaunchBatch(context.admission, Array.from({ length: instanceCount }, (_, i) => i), (_, instanceIndex) => {
+      const spawned = spawnGuard.spawned;
       emit(`m66-explicit-routing-proof: phase ${index + 1}/${PHASES.length} ${phase.name} spawning ${phase.agentName} instance ${instanceIndex + 1}/${instanceCount} on ${formatRouteLabel(route)} (${spawned}/${spawnGuard.cap}).`);
       return spawnSubagent(
         phase.agentName,
         buildPhasePrompt(phase, params.task, priorOutputs),
-        { agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress: emit, modelOverride: route },
+        { admission: spawnGuard.batch(`phase-${index}`, `phase-${index}:${instanceIndex}`), admissionScope: spawnGuard,  agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress: emit, modelOverride: route },
       );
     });
     // Explicit verifierCount is a parallel independent-verifier contract.
-    const phaseOutputs = await Promise.all(launches);
+
     outputs.push(...phaseOutputs);
     phaseOutputs.forEach((output, instance) => outputRecords.push({ phase: phase.name, role: phase.role, instance: instance + 1, output }));
   }
