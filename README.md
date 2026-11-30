@@ -25,24 +25,20 @@ See [CAPABILITIES.md](CAPABILITIES.md) for the complete inventory.
 Open PowerShell:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$u='https://raw.githubusercontent.com/doner21/piNen/main/install.ps1'; $f=Join-Path $env:TEMP 'pinen-install.ps1'; Invoke-WebRequest -UseBasicParsing $u -OutFile $f; powershell -NoProfile -ExecutionPolicy Bypass -File $f"
+$f = Join-Path $env:TEMP 'pinen-install.ps1'
+Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/doner21/piNen/main/install.ps1 -OutFile $f
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f
 ```
 
 Or clone manually:
 
 ```powershell
-git clone https://github.com/doner21/piNen.git "$HOME\.pi"
-Set-Location "$HOME\.pi"
-.\agent\setup.ps1
+git clone https://github.com/doner21/piNen.git "$HOME\piNen-source"
+Set-Location "$HOME\piNen-source"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -SourceDir "$PWD" -InstallDir "$HOME\.pi"
 ```
 
-Optional flags:
-
-```powershell
-.\agent\setup.ps1 -PersistEnv       # persist ENGRAM_BIN
-.\agent\setup.ps1 -ApplyCorePatch  # enable agent-operated reload/new-session bridge
-.\agent\setup.ps1 -DryRun
-```
+The Windows installer pins Pi 0.87.1, applies and verifies the [runtime overlay](agent/pi-overlay/README.md), and prints the local Pi launcher. Pass `-DryRun` to preview, `-PersistEnv` for Engram, or `-ApplyCorePatch` to add the legacy core checks. See the [Windows guide](docs/INSTALL_WINDOWS.md) for prerequisites and isolated branch testing.
 
 ## Quick install — Linux/macOS
 

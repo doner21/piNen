@@ -12,11 +12,11 @@ In the current release the error message also appends ` Evidence: <path>` or ` E
 
 ## Quick Diagnostic
 
-Run the standalone trace script to probe the local spawn environment:
+Run the standalone trace script from `agent/scripts/` to probe the local spawn environment. It is not an agent tool:
 
 ```powershell
 cd ~/.pi
-node agent/diagnostics/windows-spawn-eperm-trace.mjs --minutes 5
+node agent/scripts/windows-spawn-eperm-trace.mjs --minutes 5
 ```
 
 This writes `agent/diagnostics/spawn-eperm/windows-spawn-trace-<ts>.json` and prints JSON to stdout. It does NOT require Pi to be running.
@@ -24,13 +24,13 @@ This writes `agent/diagnostics/spawn-eperm/windows-spawn-trace-<ts>.json` and pr
 Dry-run (no file output, no event logs):
 
 ```powershell
-node agent/diagnostics/windows-spawn-eperm-trace.mjs --dry-run --no-event-logs
+node agent/scripts/windows-spawn-eperm-trace.mjs --dry-run --no-event-logs
 ```
 
 Correlate against a previously captured evidence file:
 
 ```powershell
-node agent/diagnostics/windows-spawn-eperm-trace.mjs --artifact agent/diagnostics/spawn-eperm/spawn-eperm-<pid>-<ts>.json
+node agent/scripts/windows-spawn-eperm-trace.mjs --artifact agent/diagnostics/spawn-eperm/spawn-eperm-<pid>-<ts>.json
 ```
 
 Optional flags:

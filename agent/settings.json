@@ -6,8 +6,7 @@
   "lastChangelogVersion": "0.87.1",
   "packages": [
     "../pi-orchestrator-extension",
-    "npm:pi-mcp-adapter",
-    "npm:gentle-engram@0.1.8"
+    "npm:pi-mcp-adapter"
   ],
   "theme": "dark"
 }

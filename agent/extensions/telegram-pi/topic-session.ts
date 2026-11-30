@@ -14,12 +14,16 @@ delete requireCore.cache[requireCore.resolve('./queued-message.cjs')];
 delete requireCore.cache[corePath];
 export const core = requireCore(corePath);
 const localMessages = requireCore('./queued-message.cjs');
+const ROUTER_NOT_READY = 'Telegram Router is not ready. No registration change was sent. Start the Router, then use /telegram logon.';
+const REGISTRATION_UNKNOWN = 'Telegram registration outcome is unknown. Do not retry in this session.';
+const STARTUP_UNKNOWN = 'Telegram startup outcome is unknown. Do not retry in this session.';
 
 type SendGeneration = {
  valid: boolean; identity: any; id: string; file: any; sessionLease: string; manager: any; cwd: string;
  ctx: ExtensionContext; binding: any; lease?: CooperativeParticipantLease;
  inFlight: number; revision: number; unknown: boolean; sends: number; operations: Set<SendScope>;
  lifecycle: Set<LifecycleScope>; transition?: LifecycleScope; startup: 'pending' | 'completed' | 'failed' | 'unknown';
+ offlineStartup?: 'ordinary' | 'launch';
 };
 type LifecycleKind = 'handover' | 'startup' | 'inherit' | 'logon' | 'logoff' | 'reconnect' | 'heartbeat' | 'status' | 'coverage' | 'config' | 'listener' | 'watchdog-observe' | 'watchdog-submit';
 type LifecycleAction = 'inherit' | 'logon' | 'logoff' | 'reconnect' | 'heartbeat' | 'status' | 'local_message_control_v1' | 'watchdog_observation_v1' | 'local_message_send_v1';
@@ -27,7 +31,7 @@ type LifecycleScope = {
  generation: SendGeneration; ctx: ExtensionContext; manager: any; id: string; file: any; cwd: string;
  binding: any; lease?: CooperativeParticipantLease; identity: any; sessionLease: string; client: any; socket: any;
  target: any; registration: any; topic: any; chat: any; epoch: number;
- kind: LifecycleKind; exclusive: boolean; attempted: boolean; outcome: 'pending' | 'confirmed' | 'failed' | 'unknown';
+ kind: LifecycleKind; exclusive: boolean; attempted: boolean; routerOffline?: boolean; outcome: 'pending' | 'confirmed' | 'failed' | 'unknown';
  release?: () => void; done: Promise<void>; resolve: () => void; finished: boolean; rootDone: boolean;
  waitingAcceptance: boolean; pending: number; rootSucceeded: boolean;
 };
@@ -231,7 +235,7 @@ export class TopicSession {
   if (s.target.windowPolicy.enabled !== true || this.local.coverage === 'covered' ||
    g.unknown || this.acceptedWork() || g.operations.size || [...g.lifecycle].some(owner => owner !== s) ||
    (g.transition && g.transition !== s) || this.launchWaiting || this.launchPrompt !== undefined || this.launchActive ||
-   (s.kind !== 'startup' && g.startup !== 'completed') || this.transportUnconfirmed) return;
+   (s.kind !== 'startup' && g.startup !== 'completed' && !(s.kind === 'logon' && g.offlineStartup === 'ordinary')) || this.transportUnconfirmed) return;
   // Block new ingress/lifecycle work across the asynchronous coverage exchange.
   const transition = g.transition;
   if (!transition) g.transition = s;
@@ -307,6 +311,7 @@ export class TopicSession {
    } catch (e) { release?.(); throw e; }
   } catch (e) { generation.valid = false; if (typeof generation.lease?.dispose === 'function') generation.lease.dispose(); throw e; }
   this.starting = startup; generation.transition = startup; generation.lifecycle.add(startup); generation.inFlight++; generation.revision++;
+  const windowLaunch = !!process.env.PI_WINDOW_REQUEST;
   try {
   await this.closeGeneration();
   if (!generation.valid || ctx.sessionManager !== sm || sm.getSessionId() !== id || sm.getSessionFile() !== file || ctx.cwd !== cwd || ctx.cooperativeParticipation !== participationBinding) throw Error('Startup binding expired');
@@ -429,9 +434,12 @@ export class TopicSession {
     }
    } catch (e) {
     startup.waitingAcceptance = false;
-    if (this.lifecycleCurrent(startup)) {
+    if (this.lifecycleCurrent(startup, 'disconnected')) {
      this.launchPrompt = undefined; this.launchActive = false; this.launchWaiting = false; this.launchRequest = undefined; this.launchOwner = undefined;
-     if (request) { try { await this.publishLaunch(startup, request, true); } catch {} }
+     if (request) {
+      const failure = generation.unknown ? STARTUP_UNKNOWN : startup.routerOffline ? ROUTER_NOT_READY : true;
+      try { await this.publishLaunch(startup, request, failure); } catch {}
+     }
      this.notify('Window Telegram startup was not confirmed.', true);
     }
     throw e;
@@ -447,13 +455,17 @@ export class TopicSession {
   this.checkLifecycle(startup);
   await this.reconcileCoverage(startup);
   this.checkLifecycle(startup);
-  this.timer = setInterval(() => { void this.heartbeat(); }, 20000); this.timer.unref?.();
+  this.startHeartbeat();
   startup.rootSucceeded = true;
   }
-  } catch (e: any) {
+  } catch {
    startup.waitingAcceptance = false; // A failed root cannot await a future acceptance event.
    generation.startup = generation.unknown ? 'unknown' : 'failed'; startup.outcome = generation.unknown ? 'unknown' : 'failed';
-   if (this.lifecycleCurrent(startup)) { this.lastError = this.safe(e.message); this.notify(this.lastError, true); }
+   if (this.lifecycleCurrent(startup, 'disconnected')) {
+    if (startup.routerOffline && !generation.unknown && !this.registered) generation.offlineStartup = windowLaunch ? 'launch' : 'ordinary';
+    this.lastError = generation.unknown ? STARTUP_UNKNOWN : startup.routerOffline ? ROUTER_NOT_READY : 'Telegram startup was not confirmed.';
+    this.notify(this.lastError, true);
+   }
   } finally {
    if (this.generation !== generation) { generation.valid = false; generation.lease?.dispose(); }
    startup.rootDone = true; this.finishLifecycle(startup);
@@ -468,6 +480,9 @@ export class TopicSession {
    return capability.run(() => run(true));
   }
   await run(false);
+ }
+ private startHeartbeat() {
+  if (!this.timer) { this.timer = setInterval(() => { void this.heartbeat(); }, 20000); this.timer.unref?.(); }
  }
  private async heartbeat() {
   if (this.stopped || this.transferred || this.handoverRequest || !this.registered) return;
@@ -561,7 +576,7 @@ export class TopicSession {
    epoch: this.deliveryEpoch, kind, exclusive, attempted: false, outcome: 'pending', done, resolve,
    finished: false, rootDone: false, waitingAcceptance: false, pending: 0, rootSucceeded: false };
  }
- private lifecycleCurrent(s: LifecycleScope, phase: 'held' | 'connecting' | 'released' = 'held') {
+ private lifecycleCurrent(s: LifecycleScope, phase: 'held' | 'connecting' | 'disconnected' | 'released' = 'held') {
   try {
    const g = s.generation;
    return (phase === 'released' ? s.finished && s.outcome === 'confirmed' : !s.finished) &&
@@ -571,6 +586,7 @@ export class TopicSession {
     s.ctx.cooperativeParticipation === s.binding && g.binding === s.binding && g.lease === s.lease && this.participation === s.lease &&
     this.identity === s.identity && s.identity?.id === s.id && s.identity?.sessionFile === s.file && s.identity?.lease === s.sessionLease &&
     this.client === s.client && (s.client?.socket === s.socket ||
+     (phase === 'disconnected' && (!s.client?.socket || s.client.socket.destroyed) && (!s.socket || s.socket.destroyed)) ||
      (phase === 'connecting' && s.kind === 'reconnect' && (!s.socket || s.socket.destroyed) && !!s.client?.connecting)) &&
     this.deliveryEpoch === s.epoch && this.binding === s.target &&
     this.binding?.messageRegistration === s.registration && this.binding?.topic === s.topic && this.binding?.chatId === s.chat &&
@@ -649,11 +665,15 @@ export class TopicSession {
   this.checkLifecycle(s);
  }
  private async lifecycleRequest(s: LifecycleScope, action: LifecycleAction, params: any = {}) {
-  const mutation = ['inherit', 'logon', 'logoff', 'local_message_control_v1', 'watchdog_observation_v1', 'local_message_send_v1'].includes(action);
+  const registration = action === 'inherit' || action === 'logon';
+  const mutation = registration || ['logoff', 'local_message_control_v1', 'watchdog_observation_v1', 'local_message_send_v1'].includes(action);
   this.checkLifecycle(s);
-  const request = s.client.requestExpectedSocket(s.socket, action, params);
-  s.attempted = true;
+  // For registration, once we enter the request even a synchronous throw is
+  // treated conservatively; only the read-only probe can report not attempted.
+  let entered = registration;
   try {
+   const request = s.client.requestExpectedSocket(s.socket, action, params);
+   s.attempted = entered = true;
    const result = await request;
    this.checkLifecycle(s);
    let valid = true;
@@ -668,19 +688,45 @@ export class TopicSession {
     ['pending', 'admitted', 'closed'].includes(result.targetAdmission) && ['pending', 'sent', 'failed'].includes(result.notice);
    if (!valid) throw Error('Router outcome not confirmed');
    return result;
-  } catch (e) { if (mutation) this.lifecycleUnknown(s); throw e; }
+  } catch (e) {
+   if (mutation && entered) this.lifecycleUnknown(s);
+   if (registration) throw Error(REGISTRATION_UNKNOWN);
+   throw e;
+  }
  }
  private validRegistration(value: any) {
   return Number.isSafeInteger(value?.topic) && value.topic > 0 && Number.isSafeInteger(value.chatId) && value.chatId !== 0 &&
    typeof value.label === 'string' && !!value.label && typeof value.messageRegistration === 'string' && !!value.messageRegistration;
+ }
+ private registrationNotReady(s: LifecycleScope): never {
+  if (!this.lifecycleCurrent(s, 'disconnected')) throw Error('Session lifecycle binding expired');
+  // This only authorizes reporting a pre-write failure on this generation.
+  // Never adopt another socket or loosen mutation admission.
+  s.routerOffline = true;
+  throw Error(ROUTER_NOT_READY);
+ }
+ private checkRegistrationTransport(s: LifecycleScope) {
+  if (!this.lifecycleCurrent(s) || !s.socket || s.socket.destroyed || s.socket.writable === false || s.socket.writableEnded) this.registrationNotReady(s);
+  if (s.generation.unknown) throw Error(REGISTRATION_UNKNOWN);
+ }
+ private async probeRegistration(s: LifecycleScope) {
+  try {
+   await this.connectLifecycle(s);
+   const status = await this.lifecycleRequest(s, 'status');
+   if (status.mode !== 'topics') throw Error('Invalid Router readiness response');
+  } catch { this.registrationNotReady(s); }
  }
  private async registrationChange(s: LifecycleScope, action: 'inherit' | 'logon' | 'logoff', label?: string) {
   this.checkLifecycle(s);
   if (!s.exclusive || s.generation.transition !== s || s.generation.unknown) throw Error('Registration transition unavailable');
   if (action !== 'logoff' && this.acceptedWork()) throw Error('Accepted work pins the current registration');
   if (action === 'logoff' && (this.local.active || this.local.reserved)) throw Error('Local dispatch is still owned');
+  if (action === 'logoff') await this.connectLifecycle(s);
+  else {
+   await this.probeRegistration(s);
+   this.checkRegistrationTransport(s); // The validated reply must belong to this exact owner and live socket.
+  }
   if (label?.trim()) { this.identity.label = label.trim(); this.identity.explicitLabel = true; }
-  await this.connectLifecycle(s);
   this.checkLifecycle(s);
   const result = await this.lifecycleRequest(s, action, action === 'logon' ? this.identity : {});
   if (result === null) return null;
@@ -717,12 +763,16 @@ export class TopicSession {
   const s = this.beginLifecycle('coverage', coverage === 'covered', ctx);
   return this.runLifecycle(s, () => this.coverageWithOwner(s, coverage, coverage === 'covered'));
  }
- private async publishLaunch(s: LifecycleScope, request: any, error = false) {
-  this.checkLifecycle(s);
+ private async publishLaunch(s: LifecycleScope, request: any, error: boolean | string = false) {
+  // File-only failure publication may outlive the original socket, but not
+  // the launch owner. A successful receipt still requires the held transport.
+  const phase = error && s.kind === 'startup' ? 'disconnected' : 'held';
+  const check = () => { if (!this.lifecycleCurrent(s, phase)) throw Error('Session lifecycle binding expired'); };
+  check();
   s.attempted = true;
   try {
-   await requireCore('../../window/window.cjs').publishReady(request, error ? { error: 'Window Telegram logon or first instruction failed.' } : { topic: s.topic, label: s.target.label });
-   this.checkLifecycle(s);
+   await requireCore('../../window/window.cjs').publishReady(request, error ? { error: typeof error === 'string' ? error : 'Window Telegram logon or first instruction failed.' } : { topic: s.topic, label: s.target.label });
+   check();
   } catch (e) { this.lifecycleUnknown(s); throw e; }
  }
  settled() {
@@ -841,7 +891,16 @@ export class TopicSession {
  async logon(label?: string, ctx?: ExtensionContext) {
   const s = this.beginLifecycle('logon', true, ctx);
   return this.runLifecycle(s, async () => {
+   // Explicit recovery is one fresh probe + at most one mutation. Never
+   // repeat startup inheritance or replay an abandoned launch instruction.
    const result = await this.registrationChange(s, 'logon', label);
+   const g = s.generation;
+   if (g.offlineStartup) {
+    if (g.unknown) g.startup = 'unknown';
+    else if (g.offlineStartup === 'ordinary') g.startup = 'completed';
+    g.offlineStartup = undefined;
+    this.startHeartbeat();
+   }
    return { ok: true, message: `Logged on as ${result.label}, topic ${result.topic}.`, ...result };
   });
  }
