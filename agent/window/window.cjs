@@ -181,6 +181,10 @@ async function loadConfig(env = process.env) {
  const home = local.home || os.homedir(), childAgentDir = local.agentDir || agentDir;
  let piCli = local.piCli;
  if (!piCli) {
+  const installed = path.join(childAgentDir, 'runtime', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'cli.js');
+  try { if ((await fs.stat(installed)).isFile()) piCli = path.resolve(installed); } catch {}
+ }
+ if (!piCli) {
   const candidates = [process.argv[1], env.APPDATA && path.join(env.APPDATA, 'npm', 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'cli.js')];
   for (const candidate of candidates) {
    if (!candidate || path.basename(candidate) !== 'cli.js') continue;

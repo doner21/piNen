@@ -1,0 +1,194 @@
+import * as fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const pkg = '@earendil-works/pi-coding-agent', ver = '0.87.1';
+const aiPrefix = 'node_modules/@earendil-works/pi-ai/';
+const tuiPrefix = 'node_modules/@earendil-works/pi-tui/';
+const storage = '.pinen-overlay-0.87.1';
+const sha = value => createHash('sha256').update(value).digest('hex');
+const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const samePath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+const fail = message => { throw new Error(message); };
+const read = flat => { try { return fs.lstatSync(flat); } catch (e) { if (e.code !== 'ENOENT') throw e; } };
+export const isTarget = file => typeof file === 'string' && /^(?:node_modules\/@earendil-works\/pi-(?:ai|tui)\/)?dist\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.-]+\.(?:js|mjs|cjs|ts)$/.test(file) && !file.split('/').some(x => x === '.' || x === '..');
+
+// Reparse points and hard links are not valid install inputs. Resolve each
+// subpath before use instead of allowing an arbitrary manifest destination.
+function locate(root, rel, kind = 'file') {
+  const parts = rel.split('/');
+  let target = root;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part || part === '.' || part === '..' || /[\\:]/.test(part)) fail('Unsafe relative path');
+    target = path.join(target, part);
+    const st = read(target);
+    if (!st) continue;
+    const directory = i < parts.length - 1 || kind === 'directory';
+    if (st.isSymbolicLink() || !samePath(fs.realpathSync.native(target), target) || (directory ? !st.isDirectory() : !st.isFile() || st.nlink !== 1)) fail(`Unexpected file or directory: ${rel}`);
+  }
+  return target;
+}
+function bytes(root, rel) {
+  const filename = locate(root, rel);
+  return read(filename) ? fs.readFileSync(filename) : null;
+}
+function physicalPackageRoot(packageRoot) {
+  const supplied = path.resolve(packageRoot);
+  const st = fs.lstatSync(supplied);
+  if (!st.isDirectory() || st.isSymbolicLink()) fail('Use a physical package directory');
+  const root = fs.realpathSync.native(supplied);
+  if (samePath(root, supplied)) return root;
+  if (process.platform !== 'win32') fail('Use a physical package directory');
+
+  // Accept Windows short names, but not a path redirected by a junction or
+  // symlink. Compare spelling component by component before using the native
+  // long path for all manifest reads and writes.
+  const drive = path.parse(supplied).root;
+  const physicalDrive = path.parse(root).root;
+  const shortParts = supplied.slice(drive.length).split(path.sep);
+  const longParts = root.slice(physicalDrive.length).split(path.sep);
+  if (!samePath(drive, physicalDrive) || shortParts.length !== longParts.length) fail('Use a physical package directory');
+  let prefix = drive;
+  for (const [i, part] of shortParts.entries()) {
+    if (!samePath(part, longParts[i]) && !/^[^ .\\/]{1,6}~[0-9]+(?:\.[^ .\\/]{1,3})?$/.test(part)) fail('Use a physical package directory');
+    prefix = path.join(prefix, part);
+    const entry = fs.lstatSync(prefix);
+    if (!entry.isDirectory() || entry.isSymbolicLink()) fail('Use a physical package directory');
+  }
+  return root;
+}
+export function assertStockVersion(packageRoot) {
+  const root = physicalPackageRoot(packageRoot);
+  for (const [rel, name] of [['package.json', pkg], [`${aiPrefix}package.json`, '@earendil-works/pi-ai'], [`${tuiPrefix}package.json`, '@earendil-works/pi-tui']]) {
+    const meta = JSON.parse(bytes(root, rel) ?? 'null');
+    if (meta?.name !== name || meta?.version !== ver) fail(`Expected ${name}@${ver}`);
+  }
+  return root;
+}
+
+function loadManifest() {
+  const raw = fs.readFileSync(new URL('./manifest.json', import.meta.url));
+  const data = JSON.parse(raw);
+  const tuiRaw = fs.readFileSync(new URL('./manifest-tui.json', import.meta.url));
+  const tui = JSON.parse(tuiRaw);
+  const valid = (manifest, count) => manifest.schema === 1 && manifest.package === pkg && manifest.version === ver && Array.isArray(manifest.files) && manifest.files.length === count;
+  if (!valid(data, 73) || !valid(tui, 16) || tui.files.some(x => !x.file.startsWith(tuiPrefix)) || data.files.some(x => x.file.startsWith(tuiPrefix))) fail('Invalid overlay manifest');
+  const seen = new Set();
+  for (const entry of [...data.files, ...tui.files]) {
+    const { file, before, after, spans, added } = entry;
+    if (!isTarget(file) || seen.has(file.toLowerCase()) || !hex(after) || !(before === null ? typeof added === 'string' && spans === undefined : hex(before) && before !== after && added === undefined && Array.isArray(spans) && spans.length > 0)) fail('Invalid overlay entry');
+    if (before === null && sha(added) !== after) fail(`Added source does not match manifest: ${file}`);
+    seen.add(file.toLowerCase());
+  }
+  if (data.files.filter(x => x.before === null).length !== 19 || data.files.filter(x => x.file.startsWith(aiPrefix)).length !== 5 || tui.files.filter(x => x.before === null).length !== 4) fail('Unexpected manifest inventory');
+  // The PC2 inventory omitted a second import location of these helpers.
+  // Derive the byte-identical pi-ai copies from the reviewed source.
+  const mirrors = ['client.mjs', 'presentation.cjs', 'private-state.mjs', 'protocol.mjs', 'selector.cjs'].map(name => {
+    const source = data.files.find(entry => entry.file === `dist/shared-login/${name}`);
+    if (source?.before !== null) fail('Missing shared-login mirror source');
+    return { ...source, file: aiPrefix + source.file };
+  });
+  return { digest: sha(Buffer.concat([raw, Buffer.from('\0'), tuiRaw, Buffer.from('\0' + mirrors.map(x => x.file).join('\0'))])), files: [...data.files, ...tui.files, ...mirrors] };
+}
+function postimage(entry, base) {
+  const { file, before, after, spans, added } = entry;
+  if ((base === null ? null : sha(base)) !== before) fail(`Stock hash mismatch: ${file}`);
+  if (before === null) return Buffer.from(added);
+  const lines = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(base).match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  let cursor = 0, out = '';
+  for (const { at, remove, lines: replacement } of spans) {
+    if (!Number.isSafeInteger(at) || !Number.isSafeInteger(remove) || at < cursor || remove < 0 || at + remove > lines.length || typeof replacement !== 'string') fail(`Bad source span: ${file}`);
+    out += lines.slice(cursor, at).join('') + replacement;
+    cursor = at + remove;
+  }
+  const result = Buffer.from(out + lines.slice(cursor).join(''));
+  if (sha(result) !== after) fail(`Patched hash mismatch: ${file}`);
+  return result;
+}
+function snapshot(root, files) {
+  return files.map(entry => {
+    const value = bytes(root, entry.file);
+    const digest = value === null ? null : sha(value);
+    const state = digest === entry.before ? 'stock' : digest === entry.after ? 'patched' : fail(`Refusing unknown bytes: ${entry.file}`);
+    return { entry, value, state };
+  });
+}
+function saveNew(filename, value) {
+  const fd = fs.openSync(filename, 'wx');
+  try { fs.writeFileSync(fd, value); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+function change(root, rel, value, expected) {
+  const file = locate(root, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  function verifyExpected() {
+    const observed = bytes(root, rel);
+    if ((observed === null ? null : sha(observed)) !== expected) fail(`Target changed during transaction: ${rel}`);
+  }
+  verifyExpected();
+  if (value === null) { fs.unlinkSync(file); return; }
+  const temp = `${file}.pinen-${randomUUID()}.tmp`;
+  try { saveNew(temp, value); verifyExpected(); fs.renameSync(temp, file); }
+  finally { try { fs.unlinkSync(temp); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+}
+function backupPrefix(n) { return `${storage}/backup/${n}.original`; }
+function restoreRows(root, plan, digest) {
+  if (bytes(root, `${storage}/backup/manifest.sha256`)?.toString() !== digest) fail('Missing or mismatched original-code receipt');
+  return plan.map(({ entry }, n) => {
+    if (entry.before === null) return null;
+    const pre = bytes(root, backupPrefix(n));
+    if (!pre || sha(pre) !== entry.before) fail(`Original backup hash mismatch: ${entry.file}`);
+    return pre;
+  });
+}
+export function run(action, packageRoot) {
+  const root = assertStockVersion(packageRoot);
+  const { files, digest } = loadManifest();
+  const plan = snapshot(root, files);
+  const have = state => plan.every(row => row.state === state);
+  const original = have('stock'), applied = have('patched');
+  if (action === 'verify') { if (!applied) fail('Overlay is not fully applied'); return 'Verified 94 overlay files (including pi-ai mirrors and pi-tui)'; }
+  if (action === 'check') {
+    if (!original && !applied) fail('Mixed state: inspect or undo before applying');
+    if (original) for (const { entry, value } of plan) postimage(entry, value);
+    return original ? 'Stock Pi 0.87.1 verified; all 94 postimages build' : 'All 94 overlay files already applied';
+  }
+  if (action !== 'apply' && action !== 'undo') fail('Expected check, apply, verify or undo');
+  if (action === 'apply' && applied) return 'All 94 overlay files already applied';
+  if (action === 'undo' && original) return 'All 94 targets are stock';
+  if (action === 'apply' && !original) fail('Mixed state: inspect or undo before applying');
+  const to = action === 'apply' ? plan.map(({ entry, value }) => postimage(entry, value)) : restoreRows(root, plan, digest);
+  const stateDir = locate(root, storage, 'directory');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const lock = locate(root, `${storage}/lock`, 'directory');
+  fs.mkdirSync(lock);
+  try {
+    if (snapshot(root, files).some((row, n) => row.state !== plan[n].state)) fail('Target changed before writing');
+    if (action === 'apply') {
+      const keep = locate(root, `${storage}/backup`, 'directory');
+      if (!read(keep)) {
+        const temp = locate(root, `${storage}/staging-${randomUUID()}`, 'directory');
+        fs.mkdirSync(temp);
+        for (let n = 0; n < plan.length; n++) if (plan[n].value !== null) saveNew(path.join(temp, `${n}.original`), plan[n].value);
+        saveNew(path.join(temp, 'manifest.sha256'), digest);
+        fs.renameSync(temp, keep);
+      }
+      restoreRows(root, plan, digest);
+    }
+    for (let n = 0; n < plan.length; n++) {
+      const { entry, state } = plan[n];
+      if (action === 'undo' && state === 'stock') continue;
+      change(root, entry.file, to[n], action === 'apply' ? entry.before : entry.after);
+    }
+    if (!snapshot(root, files).every(row => row.state === (action === 'apply' ? 'patched' : 'stock'))) fail('Readback mismatch');
+    return action === 'apply' ? 'Applied and verified 94 overlay files; originals retained' : 'Restored and verified all stock hashes; originals retained';
+  } finally { fs.rmdirSync(lock); }
+}
+if (process.argv[1] && samePath(path.resolve(process.argv[1]), fileURLToPath(import.meta.url))) {
+  try {
+    const [, , action, root, ...extra] = process.argv;
+    if (!action || !root || extra.length) fail('Usage: node install.mjs check|apply|verify|undo <Pi package root>');
+    console.log(run(action, root));
+  } catch (error) { console.error(`Pi overlay: ${error.message}`); process.exitCode = 1; }
+}
