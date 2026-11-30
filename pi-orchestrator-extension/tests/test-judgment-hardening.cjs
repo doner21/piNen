@@ -22,29 +22,22 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const offline = require('./fixtures/legacy-offline.cjs')();
+const boundary = require('./fixtures/round10-integration-boundary.cjs').createIntegrationBoundary();
 const Module = require("node:module");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_NODE_MODULES = path.join(
-  os.homedir(),
-  "AppData",
-  "Roaming",
-  "npm",
-  "node_modules",
-  "@earendil-works",
-  "pi-coding-agent",
-  "node_modules",
-);
+const PI_NODE_MODULES = offline.modules;
 
 process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
 Module._initPaths();
 
-const createJiti = require(path.join(PI_NODE_MODULES, "jiti", "lib", "jiti.cjs"));
+const createJiti = require(offline.jitiPath);
 
 function loadOrchestrateTool() {
+  boundary.addRoutes([['badprov', 'bad-model']]);
   const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-  const mod = jiti(path.join(PROJECT_ROOT, "src", "index.ts"));
+  const mod = boundary.load(path.join(PROJECT_ROOT, "src", "index.ts"));
   const extension = mod.default ?? mod;
   let tool;
   extension({
@@ -67,8 +60,7 @@ const SCENARIO_ENV_KEYS = [
 
 function makeTempGitRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-orchestrate-judgment-"));
-  const init = spawnSync("git", ["init"], { cwd: dir, encoding: "utf8", windowsHide: true });
-  assert.equal(init.status, 0, `git init should succeed: ${init.stderr}`);
+  boundary.git.run(dir, 'init');
   return dir;
 }
 
@@ -201,7 +193,12 @@ async function testRetryTargetsOnlyFailedTask() {
   const markdown = result.content?.[0]?.text || "";
   const details = result.details;
 
-  assert.match(markdown, /# Orchestration Result: PASS/, "attempt 2 should pass");
+  const generation = boundary.load(path.join(PROJECT_ROOT, 'src/process-generation.ts'));
+  const runDir = boundary.load(path.join(PROJECT_ROOT, 'src/run-state.ts')).runDirFor(details.runId);
+  const settlement = generation.readRunProcessTrees(runDir);
+  console.log('JUDGMENT_RETRY_SETTLEMENT ' + JSON.stringify({ status: settlement.status, reasons: settlement.reasons, phases: settlement.phases }));
+  console.log('JUDGMENT_RETRY_DISPATCH ' + JSON.stringify({ coderCalls: calls.filter(call => call.agentName === 'coder').length, ledger: details.taskLedger.map(entry => ({ taskId: entry.taskId, verdict: entry.verdict, attempt: entry.attempt })), progress: details.deterministicState.progressLog.filter(line => /reus|Retry targeting/.test(line)) }));
+  assert.match(markdown, /# Orchestration Result: PASS/, JSON.stringify({ failureReasons: details.deterministicState.failureReasons, settlement: { status: settlement.status, reasons: settlement.reasons } }));
   assert.equal(details.deterministicState.attempt, 2, "should take exactly two attempts");
 
   const coderCalls = calls.filter((call) => call.agentName === "coder");
@@ -217,10 +214,79 @@ async function testRetryTargetsOnlyFailedTask() {
 
   const reviewerCalls = calls.filter((call) => call.agentName === "reviewer");
   assert.equal(reviewerCalls.length, 2, "one verifier per attempt");
+  assert.equal(settlement.status, 'clean');
+  const manifest = JSON.parse(fs.readFileSync(path.join(runDir, 'state.json')));
+  for (const [task, expected] of [['task-1', 1], ['task-2', 2], ['task-3', 1]]) {
+    const physical = manifest.phases.filter(phase => phase.name.endsWith('-executor-' + task) && phase.status === 'done');
+    assert.equal(physical.length, expected, task + ' exact physical coder count');
+  }
+  for (const task of ['task-1', 'task-3']) {
+    const reused = manifest.phases.find(phase => phase.name === 'attempt-2-executor-' + task);
+    const original = manifest.phases.find(phase => phase.name === 'attempt-1-executor-' + task);
+    assert.equal(reused.status, 'reused');
+    assert.deepEqual(reused.reusedFrom, { index: original.index, name: original.name });
+    const checkpoint = phase => JSON.parse(fs.readFileSync(path.join(runDir, `phase-${phase.index}-${phase.name}.json`)));
+    const prior = checkpoint(original), reference = checkpoint(reused);
+    assert.deepEqual(reference.settledPhase, { index: original.index, name: original.name });
+    assert.deepEqual(reference.processTree, prior.processTree);
+    assert.deepEqual(reference.processTrees, prior.processTrees, 'inventories remain references to original work, never rebound');
+    assert.equal(fs.existsSync(path.join(runDir, `phase-${reused.index}-${reused.name}.result.json`)), false, 'reuse publishes no fictitious physical phase');
+  }
+  const originalFile = settlement.phases.find(phase => /attempt-1-executor-task-1/.test(phase.file)).file;
+  const copied = path.join(runDir, 'phase-999-copied.result.json');
+  fs.copyFileSync(path.join(runDir, originalFile), copied);
+  assert.equal(generation.readRunProcessTrees(runDir).status, 'unknown', 'copied inventory cannot satisfy exact phase binding');
+  fs.unlinkSync(copied);
+  assert.equal(generation.readRunProcessTrees(runDir).status, 'clean');
+  await retryRefusalControls();
+}
+
+async function retryRefusalControls() {
+  const { withInfrastructureRetry } = boundary.load(path.join(PROJECT_ROOT, 'src/infrastructure-retry.ts'));
+  const { RunStateStore } = boundary.load(path.join(PROJECT_ROOT, 'src/run-state.ts'));
+  const crypto = require('node:crypto');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'semantic-claim-controls-'));
+  try {
+    let launches = 0;
+    const identity = 'stable-run/task-2/semantic-attempt-1';
+    const legacyIdentity = 'historical prompt identity';
+    const file = path.join(root, 'infrastructure-semantic.retry.json');
+    const legacyFile = path.join(root, 'infrastructure-legacy.retry.json');
+    const invoke = options => withInfrastructureRetry({ options: { file, identity, reserve() {}, ...options }, identity,
+      route: async () => ({ provider: 'fixture', model: 'offline' }), launch: async () => { launches++; return 'settled'; },
+      eligible: () => false, refused: () => Error('NO_PROBE_PERMITTED'), assess() {}, blocked: () => false });
+    await invoke();
+    assert.equal(launches, 1);
+    for (const status of ['settled', 'consumed', 'running', 'failed']) {
+      const state = JSON.parse(fs.readFileSync(file)); state.status = status;
+      fs.writeFileSync(file, JSON.stringify(state));
+      await assert.rejects(() => invoke(), /CONSUMED_OR_UNCERTAIN/);
+    }
+    fs.unlinkSync(file);
+    const old = { version: 1, binding: crypto.createHash('sha256').update(legacyIdentity).digest('hex'), status: 'consumed', restoration: 'unconfirmed',
+      originalEvidence: { phaseResultFile: path.join(root, 'phase-2-attempt-1-executor-task-2.result.json') } };
+    for (const status of ['consumed', 'running', 'settled']) {
+      fs.writeFileSync(legacyFile, JSON.stringify({ ...old, status }));
+      await assert.rejects(() => invoke({ legacyClaim: { file: legacyFile, identity: legacyIdentity, phaseName: 'attempt-1-executor-task-2' } }), /CONSUMED_OR_UNCERTAIN/);
+    }
+    const ambiguous = { ...old }; delete ambiguous.originalEvidence;
+    fs.writeFileSync(legacyFile, JSON.stringify(ambiguous));
+    await assert.rejects(() => invoke({ legacyClaim: { file: legacyFile, identity: legacyIdentity, phaseName: 'attempt-2-executor-task-2' } }), /SEMANTIC_IDENTITY_UNKNOWN/);
+    fs.writeFileSync(legacyFile, JSON.stringify(old));
+    await assert.rejects(() => invoke({ legacyClaim: { file: path.join(root, 'changed-prompt.retry.json'), identity: 'changed prompt', phaseName: 'attempt-1-executor-task-2' } }), /SEMANTIC_IDENTITY_UNKNOWN/);
+    assert.equal(launches, 1, 'same-attempt consumed/uncertain and ambiguous legacy identity never mint a new dispatch');
+    const noLaunch = RunStateStore.create('semantic-no-dispatch-control', 'plan-execute-verify', 'no dispatch', {}, []);
+    noLaunch.checkpointNotDispatched(0, 'attempt-1-executor-task-2', { exitCode: 1, text: 'claim refused' });
+    const saved = JSON.parse(fs.readFileSync(path.join(noLaunch.runDir, 'state.json')));
+    assert.equal(saved.phases[0].status, 'not-dispatched', 'failed no-dispatch checkpoint is not a physical done phase');
+    assert.equal(fs.readdirSync(noLaunch.runDir).some(name => /\.result\.json$/.test(name)), false);
+    fs.rmSync(noLaunch.runDir, { recursive: true, force: true });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
 // ── 4. Pre-flight (F5): structured error before any work spawn ─────────────
 async function testPreflightStructuredFailure() {
+  const priorSessions = new Set(boundary.sessions.keys());
   const { result, calls } = await runScenario(
     "Build something simple.",
     {
@@ -231,17 +297,57 @@ async function testPreflightStructuredFailure() {
   const markdown = result.content?.[0]?.text || "";
   const details = result.details;
 
-  assert.equal(details.aborted, true, "pre-flight failure must produce an aborted partial report, not a throw");
-  assert.ok(details.providerError, "a structured machine-readable provider error must be attached");
-  assert.equal(details.providerError.type, "rate_limit", "429 payload must be classified as rate_limit");
-  assert.equal(details.providerError.provider, "badprov");
-  assert.ok(details.providerError.resetsAt, "resets_at must be extracted from the rate-limit payload");
-  assert.match(markdown, /Orchestration aborted \(partial report\)/,
-    "a partial report must ALWAYS be emitted on abort");
-
+  // Observe dispatch refusal and the partial report even while classification
+  // is RED. These are independent requirements, not substitutes for rate_limit.
   const workCalls = calls.filter((call) => ["planner", "coder", "reviewer"].includes(call.agentName));
   assert.equal(workCalls.length, 0,
     `pre-flight failure must occur before ANY work subagent spawn, saw: ${workCalls.map((c) => c.agentName).join(", ")}`);
+  assert.equal(details.aborted, true, "pre-flight failure must produce an aborted partial report, not a throw");
+  assert.match(markdown, /Orchestration aborted \(partial report\)/,
+    "a partial report must ALWAYS be emitted on abort");
+
+  // Follow this invocation's actual fake-Pi sessions, not an injected preflight
+  // result. The unchanged fixture must emit a real 429 on stderr and close 1,
+  // with no success events. Parse those bytes using the production classifier
+  // independently, so a transport/classification loss cannot look like a bad
+  // route or a fixture that never ran. Never persist the raw diagnostic body.
+  const failedCalls = calls.filter(call => call.preflightFixture === 'fail');
+  assert.ok(failedCalls.length > 0, 'configured badprov route must reach the failing fixture');
+  for (const call of failedCalls) {
+    assert.equal(call.agentName, 'preflight');
+    assert.equal(call.provider, 'badprov');
+    assert.equal(call.model, 'bad-model');
+  }
+  const sessions = [...boundary.sessions].filter(([id, session]) => !priorSessions.has(id)
+    && session.process.argv[session.process.argv.indexOf('--provider') + 1] === 'badprov');
+  assert.equal(sessions.length, failedCalls.length, 'every recorded badprov ping must have its actual transport session');
+  const expectedError = { type: 'rate_limit', message: 'MODEL RATE LIMIT', provider: 'badprov',
+    model: 'bad-model', resetsAt: '2026-06-12T12:00:00Z' };
+  const { parseProviderError } = boundary.load(path.join(PROJECT_ROOT, 'src/judgment.ts'));
+  for (const [id, session] of sessions) {
+    const diagnostic = session.errors.join('');
+    // Startup attestations share stderr with the JSON body. Strip only these
+    // exact protocol markers for JSON inspection; classify the full bytes below.
+    const payload = JSON.parse(diagnostic.replaceAll('NO_FORCE_KILL_GUARD_READY:v1\n', '')
+      .replaceAll('NO_OUTPUT_MONITOR_READY:v1\n', '').trim());
+    assert.equal(payload.error.status, 429);
+    assert.equal(payload.error.type, 'rate_limit_error');
+    assert.equal(payload.error.resets_at, expectedError.resetsAt);
+    assert.deepEqual(parseProviderError(diagnostic, 'badprov', 'bad-model'), expectedError,
+      'production classifier recognizes the actual fixture bytes before transport handling');
+    assert.deepEqual(session.output, [], 'a failed fixture emits no successful model event');
+    assert.equal(session.process.exitCode, 1);
+    assert.equal(boundary.model.members.get(id).child.exitCode, 1, 'transport receives the fixture failure exit');
+  }
+  boundary.model.assertSettled(); // MODELED settlement only, never actual cleanup proof.
+  console.log('JUDGMENT_PREFLIGHT ' + JSON.stringify({ fixtureError: expectedError, fixtureAttempts: sessions.length,
+    workDispatches: workCalls.length, aborted: details.aborted, providerError: details.providerError,
+    failureReasons: details.deterministicState?.failureReasons }));
+  assert.ok(details.providerError, "a structured machine-readable provider error must be attached");
+  assert.equal(details.providerError.type, "rate_limit", '429 payload must be classified as rate_limit: ' + JSON.stringify(details.providerError));
+  assert.equal(details.providerError.provider, "badprov");
+  assert.equal(details.providerError.model, "bad-model");
+  assert.equal(details.providerError.resetsAt, expectedError.resetsAt, "resets_at must survive into the partial report");
 }
 
 // ── 5. Normalizer provenance (F6) ───────────────────────────────────────────
@@ -324,7 +430,5 @@ async function run() {
   console.log("PASS 6:  hardGates=strict fails fast pre-verifier on zero-effect implementation work");
 }
 
-run().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+module.exports = { run };
+if (require.main === module) { process.exitCode = 1; run().then(() => { process.exitCode = 0; }).catch(console.error); }

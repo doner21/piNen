@@ -5,7 +5,8 @@ export const BASH_TIMEOUT_BLOCK_REASON =
   "NO_FORCE_KILL_CONSTRAINT: bash arguments must omit the timeout key or set it to null; the call was blocked before dispatch.";
 
 /** Host-observable proof that the explicitly requested worker extension loaded. */
-export const NO_FORCE_KILL_GUARD_READY_MARKER = "NO_FORCE_KILL_GUARD_READY:v1";
+import { NO_FORCE_KILL_GUARD_READY_MARKER } from "./worker-readiness";
+export { NO_FORCE_KILL_GUARD_READY_MARKER } from "./worker-readiness";
 
 /**
  * Pure ownership check: does `input` recursively own a "timeout" property at

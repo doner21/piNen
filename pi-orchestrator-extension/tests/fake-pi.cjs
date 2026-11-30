@@ -4,6 +4,8 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const args = process.argv.slice(2);
+// Hazardous scenarios are only available in the lexical fixture sandbox.
+const boundary = globalThis[Symbol.for('round10.fixture.boundary')];
 if (args.includes("--extension")) {
   // Deterministic stand-in for the explicitly loaded worker guard. Real-child
   // loading/interception is covered by test-2026-09-17-no-force-kill-real-child.
@@ -287,7 +289,7 @@ function respond(prompt) {
       const target = path.resolve(process.cwd(), process.env.FAKE_PI_NEXT_TARGET || "product.txt");
       fs.writeFileSync(target, process.env.FAKE_PI_NEXT_CONTENT || "built\n", "utf8");
       if (process.env.FAKE_PI_NEXT_TAMPER_VALIDATOR === "1") {
-        fs.writeFileSync(path.resolve(process.cwd(), "validate.cjs"), "process.exit(0);\n", "utf8");
+        fs.writeFileSync(path.resolve(process.cwd(), "validate.cjs"), "process.exitCode = 0;\n", "utf8");
       }
       return {
         toolEvents: [
@@ -634,14 +636,8 @@ function respond(prompt) {
       // content baseline. Git Bash creates a literal root NUL artifact.
       const createsNulArtifact = style === "impl-1-ws-nul-diagnostic";
       if (createsNulArtifact) {
-        const diagnostic = spawnSync("bash", ["-lc", "missing-visible-main-diagnostic-command 2>NUL || true"], {
-          cwd: process.cwd(),
-          encoding: "utf8",
-          windowsHide: true,
-        });
-        if (diagnostic.error || !fs.readdirSync(process.cwd()).includes("NUL")) {
-          throw diagnostic.error || new Error("NUL recurrence fixture did not create the literal artifact");
-        }
+        if (!boundary?.reservedDiagnostic) throw Error('FIXTURE_VIRTUAL_RESERVED_DIAGNOSTIC_REQUIRED');
+        boundary.reservedDiagnostic(process.cwd(), 'NUL');
       }
       return {
         toolEvents: createsNulArtifact ? [
@@ -1503,7 +1499,7 @@ function main() {
   const fixtureProvider = argValue("--provider");
   // Provider preflight fixtures log before hanging/failing so tests can prove
   // exact primary/fallback attempt order without exposing credentials.
-  if (fixtureProvider === "hangprov" || fixtureProvider === "badprov") {
+  if (fixtureProvider === "hangprov") {
     if (process.env.FAKE_PI_LOG) {
       fs.appendFileSync(process.env.FAKE_PI_LOG, `${JSON.stringify({
         agentName: agentNameFromSystemPrompt(),
@@ -1513,23 +1509,10 @@ function main() {
       })}\n`, "utf8");
     }
     if (fixtureProvider === "hangprov") {
-      setInterval(() => {}, 60_000);
+      if (!boundary?.pendingProvider) throw Error('FIXTURE_LOGICAL_PROVIDER_BOUNDARY_REQUIRED');
+      boundary.pendingProvider(fixtureProvider);
       return;
     }
-  }
-
-  // Pre-flight failure fixture: structured 429 payload, non-zero exit.
-  if (fixtureProvider === "badprov") {
-    process.stderr.write(JSON.stringify({
-      error: {
-        type: "rate_limit_error",
-        status: 429,
-        message: "Usage limit reached for provider badprov",
-        resets_at: "2026-06-12T12:00:00Z",
-      },
-    }));
-    process.exit(1);
-    return;
   }
 
   const prompt = promptText();
@@ -1590,6 +1573,7 @@ function main() {
   }
 
   const record = {
+    ...(fixtureProvider === 'badprov' ? { preflightFixture: 'fail' } : {}),
     agentName: agentNameFromSystemPrompt(),
     composablePhase,
     adaptivePhase,
@@ -1623,15 +1607,32 @@ function main() {
     fs.appendFileSync(process.env.FAKE_PI_LOG, `${JSON.stringify(record)}\n`, "utf8");
   }
 
-  const { toolEvents, text } = respond(prompt);
+  // Failed fixture launches retain the same safe route/role call record too.
+  if (fixtureProvider === 'badprov') {
+    process.stderr.write(JSON.stringify({ error: { type: 'rate_limit_error', status: 429,
+      message: 'Usage limit reached for provider badprov', resets_at: '2026-06-12T12:00:00Z' } }));
+    process.exitCode = 1; return;
+  }
+  let { toolEvents, text } = respond(prompt);
+  // Ordinary plans explicitly forecast no protected work under the current
+  // admission contract. Specialized round8 refusal plans keep their bytes.
+  if (prompt.includes('Plan the following task') && !String(process.env.FAKE_PI_PLAN_STYLE || '').startsWith('round8-')) {
+    try {
+      const plan = JSON.parse(text);
+      if (Array.isArray(plan.tasks) && !Object.hasOwn(plan, 'protected_areas_needed')) {
+        plan.protected_areas_needed = []; text = JSON.stringify(plan);
+      }
+    } catch { /* Malformed/refusal response remains malformed/refused. */ }
+  }
   const emit = () => {
+    console.log(JSON.stringify({ type: 'agent_start' }));
     console.log(JSON.stringify({ type: "message_start" }));
     for (const event of toolEvents) {
       console.log(JSON.stringify(event));
     }
     console.log(JSON.stringify({
       type: "message_end",
-      message: { role: "assistant", content: [{ type: "text", text }] }
+      message: { role: "assistant", content: [{ type: "text", text }], stopReason: 'stop' }
     }));
     console.log(JSON.stringify({ type: "agent_end" }));
   };
@@ -1644,6 +1645,8 @@ function main() {
     ? Number.parseInt(process.env.FAKE_PI_VISIBLE_VERIFY_DELAY_MS || "0", 10)
     : 0;
   const responseDelayMs = Math.max(nextDelayMs, visibleVerifierDelayMs);
-  if (Number.isInteger(responseDelayMs) && responseDelayMs > 0) setTimeout(emit, responseDelayMs);
-  else emit();
+  if (Number.isInteger(responseDelayMs) && responseDelayMs > 0) {
+    if (!boundary?.defer) throw Error('FIXTURE_LOGICAL_RESPONSE_BOUNDARY_REQUIRED');
+    boundary.defer(emit, responseDelayMs);
+  } else emit();
 }

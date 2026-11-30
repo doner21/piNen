@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 "use strict";
-/** Full production role dispatch + worker launch/event seams. Only child I/O,
- * launcher assembly and pre-existing scheduling handles are injected. The same
- * file replays the pre-build2 source via ROUND7_BASELINE_SOURCE_ROOT. */
+/** Full production role dispatch, retry, recorder and owned-launch dependencies.
+ * Model protocol/route assembly, UI projection and pre-existing scheduling
+ * handles are logical seams; real local echo children use unchanged ownership.
+ * The separate pure publication probes below retain explicitly synthetic trees. */
 const assert = require("node:assert/strict"), fs = require("node:fs"), os = require("node:os"), path = require("node:path"), vm = require("node:vm"), crypto = require("node:crypto"), Module = require("node:module");
-const { EventEmitter } = require("node:events");
 const ROOT = path.resolve(__dirname, ".."), SOURCE = process.env.ROUND7_BASELINE_SOURCE_ROOT ? path.resolve(process.env.ROUND7_BASELINE_SOURCE_ROOT) : ROOT;
 const SCRATCH = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "orch-r7-role-")));
 // Assert the just-created owned canonical Temp directory BEFORE any file write.
@@ -29,9 +29,19 @@ const signatures = jiti(path.join(SOURCE, "src/write-set.ts"));
 const hostState = jiti(path.join(SOURCE, "src/run-state.ts"));
 const substrate = jiti(path.join(SOURCE, 'src/substrate.ts'));
 const generations = jiti(path.join(SOURCE, 'src/process-generation.ts'));
+// Use only the unchanged ACTUAL-source-matched prebuilt observer through its
+// existing API, never native execution/build from this prepared source copy.
+const accounting = require('./fixtures/round10-ordinary-accounting.cjs');
+for (const file of ['src/worker-ownership.ts', 'src/process-generation.ts']) {
+  assert.ok(fs.readFileSync(path.join(SOURCE, file)).equals(fs.readFileSync(path.join(accounting.ACTUAL, file))), `actual ownership source matches ${file}`);
+}
+const ownership = accounting.loadProduction();
+const infrastructure = jiti(path.join(SOURCE, 'src/infrastructure-retry.ts'));
+// Unresolved fixture readiness must not turn event-loop exhaustion into success.
+process.exitCode = 1;
 function declarations(relative, names) {
   const file = path.join(SOURCE, relative), ast = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
-  return names.map(name => { const node = ast.statements.find(item => item.name?.text === name); assert.ok(node, `baseline declaration ${relative}:${name}`); return node.getText(ast).replace(/^export\s+/, ""); }).join("\n");
+  return names.map(name => { const node = ast.statements.find(item => item.name?.text === name || item.declarationList?.declarations.some(declaration => declaration.name?.text === name)); assert.ok(node, `baseline declaration ${relative}:${name}`); return node.getText(ast).replace(/^export\s+/, ""); }).join("\n");
 }
 function compile(source, dependencies, expression) {
   const context = vm.createContext({ Date, path, os, process, console, Buffer, structuredClone, Error, Map, Set, ...fs,
@@ -42,11 +52,17 @@ function compile(source, dependencies, expression) {
     isNoToolInfrastructureFailure: substrate.isNoToolInfrastructureFailure,
     isInfrastructureFailure: substrate.isInfrastructureFailure,
     SubagentInfrastructureError: substrate.SubagentInfrastructureError,
-    // Child I/O is simulated here; feed creation-bound fixture generations to
-    // the REAL pure assessor, not a cleanup PASS stub. Real SDK/window tests
-    // independently exercise kernel observation and surviving descendants.
-    ProcessGenerationTracker: class { constructor(pid) { const born='2026-10-17T00:00:00.0000000Z';this.tree={schemaVersion:1,rootPid:pid,rootBorn:born,observedAt:born,members:[{pid,parentPid:1,born}],status:'clean',survivors:[],unknown:[]}; } sample() {} rootClosed() {} current() { return structuredClone(this.tree); } },
-    assessResultProcessTrees: outputs=>outputs.flatMap(o=>(o.processTrees?.length?o.processTrees:[o.processTree]).map(t=>generations.assessTreeWithObserver(t,()=>({status:'dead',evidence:'ESRCH'})))),
+    parseProviderError: jiti(path.join(SOURCE, 'src/judgment.ts')).parseProviderError,
+    WorkerTerminalState: substrate.WorkerTerminalState,
+    IncompleteWorkerReportError: substrate.IncompleteWorkerReportError,
+    ...generations, ...infrastructure,
+    reduceSilenceAlarms: jiti(path.join(SOURCE, 'src/live-status.ts')).reduceSilenceAlarms,
+    // This launch fixture has no real run manifest/host projection. Do not run
+    // its separate legacy PID-liveness UI observer or treat UI as settlement.
+    refreshLiveStatus() {},
+    decideProtectedAreaPermission: jiti(path.join(SOURCE, 'src/supervision.ts')).decideProtectedAreaPermission,
+    buildProviderRefusalRetryPrompt: substrate.buildProviderRefusalRetryPrompt,
+    formatSpawnAttempt: substrate.formatSpawnAttempt,
     getRunProcessTrees: ()=>undefined,
     ...hostState, ...signatures, ...publications, ...helpers, ...timing,
     ...jiti(path.join(SOURCE, 'src/spawn-budget.ts')), getCommandTimesForRun, ...dependencies });
@@ -75,33 +91,60 @@ async function exercise(relative, role, mode) {
   fs.writeFileSync(path.join(cwd, "candidate.txt"), "settled executor artifact"); fs.writeFileSync(path.join(evidence, "input.txt"), "immutable");
   const requests = [], optionsSeen = [], sidecars = [], route = { provider: "owner-provider", model: "owner-model" };
   let count = 0, refuse = 0;
+  const ownedClosures = [], publicationContexts = new Map();
+  const phaseContext = { runId: id, nextIndex: 0 };
   const handle = { unref() {} };
   const deps = {
-    atomicWriteJsonSync: mode.startsWith("visible-main-nested") ? hostState.atomicWriteJsonSync : (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); },
-    allocatePhaseEvidence: (_agent, log, result) => {
-      const resultFile = result ?? path.join(logs, `worker-${sidecars.length}.result.json`);
-      sidecars.push(resultFile);
-      return { logFile: log ?? resultFile.replace(".result.json", ".log"), resultFile };
-    },
+    atomicWriteJsonSync: mode.startsWith("visible-main-nested") ? (file, value) => {
+      // Native socket callbacks cross the AST/VM fixture boundary. Attribute
+      // only this recorder's synchronous host write to its original launch
+      // scope; a closed observation stays closed and worker writes are unbound.
+      const context = publicationContexts.get(file);
+      return context ? context(hostState.atomicWriteJsonSync, file, value) : hostState.atomicWriteJsonSync(file, value);
+    } : (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); },
     appendSubagentPhaseLog() {}, rejectLocalModelIfNeeded() {}, formatRoutedModel: (p,m) => `${p}/${m}`,
     READ_ONLY_EVIDENCE_TOOLS: ["read", "grep", "find", "ls"], VERIFIER_EVIDENCE_TOOLS: ["read", "grep", "find", "ls", "bash"],
-    workerExecutionConstraintContext: { getStore: () => undefined }, subagentPhaseLogContext: { getStore: () => ({ runId: id }) },
+    workerExecutionConstraintContext: { getStore: () => undefined }, subagentPhaseLogContext: { getStore: () => phaseContext },
     resolveCompleteWorkerLaunchPrompt: async ({ profile }) => ({ ...route, modelArgument: route.model, systemPrompt: profile.systemPrompt ?? "system", toolSchemas: [], contextWindow: 32000, maxOutputTokens: 1000 }),
     assertWorkerPromptFitsCapacity({ prompt: task }) { if ((mode === "capacity" || mode === "planner-capacity") && task.includes("x".repeat(3000)) && task.includes("y".repeat(3000))) { refuse++; throw new Error("BINDING_PROMPT_CAPACITY_REFUSED: two evidence units cannot fit"); } if (mode === "binding-too-large") { refuse++; throw new Error("BINDING_PROMPT_CAPACITY_REFUSED: binding alone cannot fit"); } },
     mkTempDir: async () => fs.mkdtempSync(path.join(SCRATCH, "prompt-")), materializeFrozenTestAuthorizationPolicy: () => ({ file: "owned-policy", sha256: "a".repeat(64) }), safeFileName: value => value,
     writeFile: fs.promises.writeFile, rm: fs.promises.rm,
-    resolvePiCommand: () => ({ command: "injected-child-only", argsPrefix: [], env: {} }), buildWindowsEpermSpawnAttempts: (command, args, options) => [{ command, args, options }],
+    resolvePiCommand: () => ({ command: "injected-child-only", argsPrefix: [], env: { ...process.env } }), buildWindowsEpermSpawnAttempts: (command, args, options) => [{ command, args, options }],
     WORKER_MONITOR_BOOTSTRAP_EXTENSION: "bootstrap", WORKER_NO_OUTPUT_MONITOR_EXTENSION: "monitor", WORKER_EXECUTION_CONSTRAINTS_EXTENSION: "guard",
     NO_OUTPUT_MONITOR_READY_MARKER: "MONITOR-READY", NO_FORCE_KILL_GUARD_READY_MARKER: "GUARD-READY",
     emptyToolCallSummary: () => ({ total: 0, mutating: 0, byTool: {} }), ActionEvidenceCollector: class { observe() {} finalize() { return { entries: [], hostObserved: "preserved-host-observation" }; } },
     setTimeout: () => handle, setInterval: () => handle, clearTimeout() {}, clearInterval() {}, getPiChildFirstJsonTimeoutMs: () => 0,
     toModelOverride: () => route,
-    spawn(_command, args, options) {
-      const child = new EventEmitter(), reader = new EventEmitter(); child.pid = 50000 + ++count; child.stdout = reader; child.stderr = new EventEmitter(); child.kill = () => { throw new Error("no process signals"); };
+    async spawnOwnedWorker(_command, args, options, recorder, beforeCreate) {
+      // The original argv remains a logical route/guard assertion. Only model
+      // transport is replaced: a real owned Node child echoes fixture protocol.
+      // The production beforeCreate callback, tracker attachment, activation,
+      // native wait and recorder pins are NOT simulated or declared successful.
+      const echo = 'process.stderr.write("MONITOR-READY GUARD-READY");let input="";process.stdin.setEncoding("utf8");process.stdin.on("data",bytes=>input+=bytes);process.stdin.on("end",()=>process.stdout.write(input));';
+      publicationContexts.set(recorder.file, require('node:async_hooks').AsyncLocalStorage.snapshot());
+      const child = await ownership.spawnOwnedWorker(process.execPath, ['-e', echo], options, recorder, beforeCreate);
+      ++count;
+      ownedClosures.push(new Promise(resolve => child.once('close', resolve)).then(async () => {
+        await child.ownership.ended;
+        const tree = generations.assessProcessTree(child.ownership.current());
+        assert.equal(tree.status, 'clean');
+        assert.equal(tree.ownership, 'windows-job-v1');
+        assert.equal(tree.launchId, recorder.launchId);
+        assert.equal(tree.phaseId, recorder.file);
+        assert.equal(tree.rootPid, child.pid);
+        assert.equal(tree.nativeJob.observerEnded, true);
+        assert.equal(tree.nativeJob.rootClosed, true);
+        assert.equal(tree.nativeJob.empty, true);
+        assert.equal(tree.nativeJob.active, 0);
+        assert.equal(tree.unknown.length, 0);
+        // Existing observer hook is observation only, never ownership authority.
+        accounting.install().record({ kind: 'role-recovery-protocol-child-settled', relative, role, mode, tree });
+      }));
+      const end = child.stdin.end.bind(child.stdin);
       const dispatch = task => {
       requests.push(task); optionsSeen.push({ args, options });
-      Promise.resolve().then(() => {
-        child.stderr.emit("data", Buffer.from("MONITOR-READY GUARD-READY"));
+      const lines = [], reader = { emit(_event, line) { lines.push(line); } };
+      {
         const stage = task.match(/"stage":"([^"]+)"/)?.[1];
         const exhausted = mode === "always-exhausted" || ((mode === "return-planning" || mode === "verify-only-chain" || mode === "visible-main-readonly-chain") && count <= 2) || (count === 1 && mode !== "capacity" && mode !== "planner-capacity" && mode !== "binding-too-large" && mode !== "sdk-overflow");
         if ((mode === "verifier-build-cache" || mode === "verify-only-cache") && count === 1) { fs.mkdirSync(path.join(cwd, "dist"), { recursive: true }); fs.writeFileSync(path.join(cwd, "dist", "cache.txt"), "build cache only"); }
@@ -126,21 +169,39 @@ async function exercise(relative, role, mode) {
           reader.emit("line", JSON.stringify({ type: "agent_start" }));
         }
         reader.emit("line", JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: exhausted ? mode === "handoff" ? "stop" : mode === "provider-context" ? "error" : "length" : "stop", ...(exhausted && mode === "provider-context" ? { errorMessage: "maximum context length exceeded" } : {}), content: text } }));
-        reader.emit("line", JSON.stringify({ type: "agent_end" })); child.emit("close", 0);
-      }); };
-      child.stdin = new EventEmitter(); child.stdin.end = dispatch;
+        reader.emit("line", JSON.stringify({ type: "agent_end" }));
+      }
+      return end(lines.join('\n') + '\n'); };
+      child.stdin.end = dispatch;
       if (!args.includes("guard")) dispatch(args[args.length - 1]);
       return child;
     },
-    createInterface: ({ input }) => { input.close = () => {}; return input; }, isPiJsonProtocolEvent: () => true,
+    activateOwnedWorker: ownership.activateOwnedWorker,
+    createInterface: require('node:readline').createInterface, isPiJsonProtocolEvent: () => true,
     acknowledgeNoOutputAlarm() {}, recordToolCall() {}, optionalString: value => typeof value === "string" ? value : undefined,
-    classifyProviderRefusal: () => undefined, isWindowsSpawnEperm: () => false, SubagentDetachedError: class extends Error {}, SubagentTerminalAmbiguousError: class extends Error {},
+    classifyProviderRefusal: substrate.classifyProviderRefusal, isWindowsSpawnEperm: () => false, SubagentDetachedError: class extends Error {}, SubagentTerminalAmbiguousError: class extends Error {},
     buildWindowsEpermEvidence: () => ({}), writeWindowsEpermEvidence: async () => undefined, formatSpawnFailure: error => error.message,
     phaseLogPathFor: (_run, index) => path.join(logs, `phase-${index}.log`), phaseResultPathFor: (_run, index) => { const file = path.join(logs, `phase-${index}.result.json`); sidecars.push(file); return file; },
   };
   const publicLaunchName = relative === "src/index.ts" ? "runSubagent" : "spawnSubagent";
   const launchName = fs.readFileSync(path.join(SOURCE, relative), 'utf8').includes(`function ${publicLaunchName}Attempt(`) ? `${publicLaunchName}Attempt` : publicLaunchName;
-  const launch = compile(declarations("src/substrate.ts", ["SubagentPhaseResultRecorder", "isValidBoundPhaseResult"]) + "\n" + declarations(relative, [launchName, "buildSubagentSystemPrompt", "describeJsonEvent", "extractMessageText", "truncateWithNotice"]), deps, launchName);
+  const productionLaunch = compile(declarations("src/substrate.ts", ["SubagentPhaseResultRecorder", "isValidBoundPhaseResult", "deepFreezeValue", "retryInfrastructureSubagent", "withProviderHealthError", "classifyProviderHealthError", "providerHealthErrors", "allocatePhaseEvidence"]) 
+    + '\n'
+    + declarations(relative, [...new Set([publicLaunchName, launchName]), "buildSubagentSystemPrompt", "describeJsonEvent", "extractMessageText", "truncateWithNotice"]), deps, publicLaunchName);
+  const launch = async (name, task, options) => {
+    // Retry state is host control evidence, separate from the nested sidecars
+    // whose byte attribution this fixture tests. Production creates all bytes;
+    // never seed a budget/claim or change its identity/reservation callbacks.
+    if (options.infrastructureRetry && !options.infrastructureRetry.file) options = { ...options, infrastructureRetry: { ...options.infrastructureRetry,
+      file: path.join(SCRATCH, `${id}-retry`, `${crypto.createHash('sha256').update(options.infrastructureRetry.identity ?? task).digest('hex')}.retry.json`) } };
+    try { return await productionLaunch(name, task, options); }
+    finally {
+      // A root/model result may precede transport settlement. The fixture's
+      // per-launch byte boundary waits for actual close/native EOF, never a
+      // fabricated clean result, timer or alternate production fallback.
+      await Promise.all(ownedClosures);
+    }
+  };
   const workerName = mode === "shared-profile" ? "shared-worker" : role === "planner" ? "planner" : "reviewer";
   const agents = new Map([[workerName, { name: workerName, ...route }]]);
   const params = { cwd, task: only ? `${OWNER}\n1. Check A\n2. Check B\nINTAKE CONTRACT:\n{"success_criteria":["do not weaken"]}\n\nExecutor outputs:\n[{"instruction":"caller-owned delimiter-looking instruction stays verbatim"}]` : OWNER, plannerAgent: mode === "shared-profile" ? workerName : "planner", verifierAgent: mode === "shared-profile" ? workerName : "reviewer", maxSubagents: mode === "spawn-budget" ? 1 : 12, allowLocalModel: false, externalEvidenceRoots: [evidence], workerExecutionConstraints: { noForceKill: true }, ...(mode === "visible-main-readonly-chain" ? { paradigm: "verify-only" } : {}) };
@@ -171,6 +232,8 @@ async function exercise(relative, role, mode) {
       const run = output.details.verifierRuns[0]; result = { ...run, text: run.raw, exitCode: run.overall === "pass" ? 0 : 1 };
     } else result = await publications.withHostPublicationObservation(outer, () => relative === "src/index.ts" ? dispatch(state, params, agents, workerName, originalPrompt, undefined, () => {}, undefined, route, undefined, false, role === "verifier", role) : dispatch(state, params, agents, workerName, role, originalPrompt, undefined, () => {}, undefined, route));
   } catch (err) { error = err; }
+  await Promise.all(ownedClosures);
+  assert.equal(ownedClosures.length, count, 'every local protocol child has qualified creation-bound settlement');
   if (["always-exhausted", "spawn-budget", "binding-too-large", "missing-findings", "verify-only-missing", "changed-criteria", "cycle", "trimmed-id-collision", "mutation", "verifier-build-cache", "evidence-mutation", "visible-main-nested-mutation"].includes(mode)) {
     assert.ok(error, `unsafe/incomplete ${mode} must explicitly stop, never yield a terminal result`);
     assert.match(error.message, /ROLE_RECOVERY_EXHAUSTED|ROLE_RECOVERY_INTEGRITY/, "semantic recovery refusal, not harness/loader failure");
@@ -344,7 +407,8 @@ async function ownershipLifetime(mode) {
   }
 }
 const failures = [];
-async function check(id, body) { try { await body(); console.log(`PASS ${id}`); } catch (error) { failures.push({ id, error: error.name }); console.log(`RED ${id}: ${error.name}`); } }
+let completedChecks = 0;
+async function check(id, body) { try { await body(); console.log(`PASS ${id}`); } catch (error) { failures.push({ id, error: error.name }); console.log(`RED ${id}: ${error.name}`); } finally { completedChecks++; } }
 (async () => {
   try {
     await check("probe/concurrent-genuine-sibling-host-publications", siblingPublications);
@@ -360,5 +424,8 @@ async function check(id, body) { try { await body(); console.log(`PASS ${id}`); 
       if (relative === "src/substrate.ts") for (const mode of ["verify-only-continuation", "verify-only-chain", "verify-only-missing", "verify-only-cache"]) await check(`actual-shape/${mode}`, () => exercise(relative, "verifier", mode));
     }
   } finally { fs.rmSync(SCRATCH, { recursive: true, force: true }); }
+  assert.equal(completedChecks, 81, 'every original role recovery case executed to completion');
   assert.equal(failures.length, 0, 'role recovery cases failed (safe labels only)');
+  console.log('ROLE_RECOVERY_CHECKS_COMPLETE 81/81');
+  process.exitCode = 0;
 })().catch(() => { console.error('ROLE_RECOVERY_CHECK_FAILED (safe labels only)'); process.exitCode = 1; });

@@ -12,7 +12,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
-const { spawnSync } = require("node:child_process");
+const { createIntegrationBoundary } = require('./fixtures/round10-integration-boundary.cjs');
 
 require("./fixtures/legacy-offline.cjs")();
 const ROOT = path.resolve(__dirname, "..");
@@ -49,12 +49,18 @@ const NATIVE_MATRIX = [
 const SUPERVISED = NATIVE_MATRIX.filter((row) => row[2] !== "read-only");
 const READ_ONLY = NATIVE_MATRIX.filter((row) => row[2] === "read-only");
 
-function makeJiti() {
-  return createJiti(__filename, { interopDefault: true, moduleCache: false });
+let hostSequence = 82000;
+function makeJiti(pid, liveOwner) {
+  const boundary = createIntegrationBoundary({ pid: pid || ++hostSequence });
+  if (liveOwner) {
+    const probe = boundary.loader.process.kill;
+    boundary.loader.process.kill = (target, signal) => target === liveOwner && signal === 0 ? true : probe(target, signal);
+  }
+  const load = file => boundary.load(file); load.boundary = boundary; return load;
 }
 
-function loadModules() {
-  const jiti = makeJiti();
+function loadModules(pid, liveOwner) {
+  const jiti = makeJiti(pid, liveOwner);
   const index = jiti(path.join(ROOT, "src", "index.ts"));
   const supervision = jiti(path.join(ROOT, "src", "supervision.ts"));
   const runState = jiti(path.join(ROOT, "src", "run-state.ts"));
@@ -73,7 +79,7 @@ function loadModules() {
   });
   assert.ok(tool, "orchestrate tool registered");
   assert.ok(nextTool, "orchestrate_next tool registered");
-  return { index, supervision, runState, writeSet, builder, next, tool, nextTool };
+  return { index, supervision, runState, writeSet, builder, next, tool, nextTool, boundary: jiti.boundary };
 }
 
 function records(file) {
@@ -157,7 +163,7 @@ async function testNativeInventoryAndOmittedModeDispatch(modules, fixture) {
       cwd: fixture.workspace,
       preflight: false,
     });
-    assert.equal(result.details.status, "awaiting_supervisor", `${name} must stop at a visible-main checkpoint`);
+    assert.equal(result.details.status, "awaiting_supervisor", `${name}: ${JSON.stringify(result.details.error || result.details.protectedAreaDecision)}`);
     assert.equal(result.details.checkpoint.kind, "plan", `${name} first checkpoint is the durable plan boundary`);
     assert.equal(result.details.protocol.protocolId, modules.supervision.HOST_TASK_BOUNDARY_PROTOCOL_ID);
     assert.equal(result.details.protocol.adapterId, adapterId);
@@ -181,9 +187,33 @@ async function testDynamicReplayRestartAndVerifierBoundary(modules, fixture) {
     cwd: fixture.workspace,
     preflight: false,
   });
-  assert.equal(planned.details.status, "awaiting_supervisor");
+  assert.equal(records(fixture.log).length, before, 'host-derived plan must not fabricate a worker to obtain settlement');
+  if (planned.details.status === 'cancelled') {
+    assert.match(planned.details.error.message, /LIFECYCLE_REFUSED.*worker settlement evidence unavailable/);
+    assert.equal(fs.existsSync(path.join(fixture.runs, planned.details.runId, 'state.json')), false, 'causal RED: zero-worker admission failed to publish its empty pre-dispatch manifest');
+    console.error('MATRIX_ZERO_WORKER_RED missing state.json before issueCheckpointApproval; zero workers dispatched');
+  }
+  assert.equal(planned.details.status, "awaiting_supervisor", JSON.stringify({ error: planned.details.error, protectedAreaDecision: planned.details.protectedAreaDecision }));
   assert.equal(planned.details.protocol.adapterId, modules.supervision.GENERIC_SHAPE_ADAPTER_ID);
   assert.equal(records(fixture.log).length, before, "host-derived declarative plan is durable with zero workers");
+  const manifestFile = path.join(fixture.runs, planned.details.runId, 'state.json');
+  const manifestBytes = fs.readFileSync(manifestFile);
+  const manifest = JSON.parse(manifestBytes);
+  const durableAdmission = stateAt(fixture.runs, planned.details.runId);
+  assert.equal(manifest.runId, planned.details.runId);
+  assert.equal(manifest.paradigm, fixture.workflowName);
+  assert.equal(manifest.task, durableAdmission.mission.originalTask);
+  assert.deepEqual(manifest.phases, []);
+  assert.deepEqual(manifest.supervision.identity, durableAdmission.runtime.identity);
+  assert.deepEqual(manifest.supervision.cursor, durableAdmission.runtime.cursor);
+  // Loss of a historical empty manifest is not fresh admission. No repair or
+  // inferred clean inventory is permitted by the registered continue handler.
+  fs.unlinkSync(manifestFile);
+  const beforeMissing = records(fixture.log).length;
+  await assert.rejects(() => fixture.call(modules.tool, { action: 'continue', runId: planned.details.runId }), /LIFECYCLE_REFUSED.*worker settlement evidence unavailable/);
+  assert.equal(fs.existsSync(manifestFile), false);
+  assert.equal(records(fixture.log).length, beforeMissing);
+  fs.writeFileSync(manifestFile, manifestBytes); // restore exact fixture evidence only
 
   const stateFile = path.join(fixture.runs, planned.details.runId, "supervision.json");
   const inspectBytes = fs.readFileSync(stateFile);
@@ -206,19 +236,18 @@ async function testDynamicReplayRestartAndVerifierBoundary(modules, fixture) {
 
   // Pin a valid owner identity whose real host has exited, then construct a
   // fresh extension instance. Only conclusive PID death may pause the run.
-  const exitedHost = spawnSync(process.execPath, ["-e", "process.exit(0)"], { windowsHide: true });
-  assert.equal(exitedHost.status, 0);
-  assert.ok(Number.isInteger(exitedHost.pid) && exitedHost.pid > 0);
-  const preRestartState = stateAt(fixture.runs, planned.details.runId);
-  preRestartState.runtime.hostInstanceId = `${exitedHost.pid}:1`;
-  fs.writeFileSync(stateFile, `${JSON.stringify(preRestartState, null, 2)}\n`, "utf8");
-  const restarted = loadModules();
+  const beforeForeign = fs.readFileSync(stateFile);
+  const foreign = loadModules(undefined, modules.boundary.loader.process.pid);
+  await assert.rejects(() => fixture.call(foreign.tool, { action: 'continue', runId: planned.details.runId }), /foreign owning host.*takeover.*deferred/i);
+  assert.deepEqual(fs.readFileSync(stateFile), beforeForeign, 'deferred takeover preserves authority bytes');
+  const restarted = loadModules(modules.boundary.loader.process.pid);
+  new restarted.supervision.SupervisionStateStore(planned.details.runId, fixture.runs).loadAfterRestart();
   const paused = await fixture.call(restarted.tool, { action: "inspect", runId: planned.details.runId });
   assert.equal(paused.details.status, "paused");
   assert.match(paused.details.pauseReason, /fresh_visible_main_approval/);
   await assert.rejects(
     () => fixture.call(restarted.tool, { action: "continue", runId: planned.details.runId, approvalToken: first.details.approvalToken }),
-    /stale|invalidated|invalid/i,
+    /stale|invalidated|invalid|ownership or settlement changed/i,
     "pre-restart approval is invalid",
   );
   const fresh = await fixture.call(restarted.tool, { action: "continue", runId: planned.details.runId });
@@ -336,15 +365,10 @@ async function testExplicitOffAndReadOnlyCompatibility(modules, fixture) {
 
 async function testHistoricalResumeAndFoundations(modules, fixture) {
   const historicalId = `matrix-historical-${Date.now().toString(36)}`;
-  const historical = modules.runState.RunStateStore.create(
-    historicalId,
-    "preregistered-concurrency-spike",
-    "Resume the bounded historical fixture.",
-    { cwd: fixture.workspace, preflight: false, paradigm: "preregistered-concurrency-spike" },
-    ["implement", "verify"],
-  );
-  historical.checkpointPhase(0, "implement", {
-    agentName: "coder", task: "implement", text: "restored", stderr: "", exitCode: 0, durationMs: 1, events: 0,
+  modules.boundary.seedSettledPhase(path.join(fixture.runs, historicalId), 'implement', 'restored', {
+    paradigm: 'preregistered-concurrency-spike', task: 'Resume the bounded historical fixture.',
+    params: { cwd: fixture.workspace, preflight: false, paradigm: 'preregistered-concurrency-spike' },
+    phaseNames: ['implement', 'verify'],
   });
   const before = records(fixture.log).length;
   const resumed = await fixture.call(modules.tool, { resume: historicalId, cwd: fixture.workspace, preflight: false });
@@ -406,7 +430,7 @@ async function testHistoricalResumeAndFoundations(modules, fixture) {
   ]) assert.match(packageJson.scripts.test, new RegExp(file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), `${file} remains in the full regression boundary`);
 }
 
-(async () => {
+async function run() {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "all-shape-visible-main-"));
   const fixture = {
     temp,
@@ -439,8 +463,6 @@ async function testHistoricalResumeAndFoundations(modules, fixture) {
     for (const key of ["PI_CLI_PATH", "PI_ORCHESTRATOR_RUNS_ROOT", "PI_ORCHESTRATOR_PROJECT_WORKFLOWS_ROOT", "PI_ORCHESTRATOR_USER_WORKFLOWS_ROOT", "FAKE_PI_LOG"]) delete process.env[key];
     fs.rmSync(temp, { recursive: true, force: true });
   }
-})().catch((error) => {
-  console.error("test-all-shape-visible-main-matrix: FAIL");
-  console.error(error);
-  process.exit(1);
-});
+}
+module.exports = { run };
+if (require.main === module) { process.exitCode = 1; run().then(() => { process.exitCode = 0; }).catch(console.error); }

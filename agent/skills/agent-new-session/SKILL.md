@@ -18,13 +18,19 @@ available to extension command handlers. The bridge is:
 3. It dispatches the registered `/agent-new-session` extension command with:
 
    ```ts
-   pi.sendUserMessage("/agent-new-session", {
+   pi.sendUserMessage('/agent-new-session {"requestId":"<captured ID>","kickoff":"..."}', {
      expandPromptTemplates: true,
    });
    ```
 
 4. The command calls `ctx.newSession()`.
-5. `session_shutdown { reason: "new" }` is the authoritative success signal.
+5. Request-owned `session_shutdown { reason: "new" }` confirms shutdown, not
+   successor kickoff. An explicit SDK cancellation terminates that request,
+   preserves the current session and incoming work, and is never auto-retried.
+
+Internal deferred commands carry their captured request ID; stale/mismatched
+commands are ignored. Manual `/agent-new-session`, plain-text kickoff and JSON
+`{"kickoff":"..."}` forms remain supported and locally coalesced.
 
 The idle poll is essential. With `expandPromptTemplates: true`, Pi dispatches
 extension commands before its streaming/follow-up queue logic, so calling this
@@ -49,30 +55,15 @@ and unrelated historical patches.
 
 ### 1. Prepare the continuation
 
-Create a concise message beginning exactly:
+Use this compact template; keep only state needed to continue:
 
 ```text
 RESUME AFTER NEW SESSION:
-```
-
-Include:
-
-- cwd
-- prior task
-- concrete next steps
-- relevant paths/run IDs
-- critical decisions or state
-- the diagnostics read as the first action
-
-Example:
-
-```text
-RESUME AFTER NEW SESSION:
-cwd: C:/Users/you/project
-Prior task: Finished the parser fix and tests.
-First action: Read C:/Users/you/.pi/agent/agent-new-session-diagnostics.json and verify phase/newSessionConfirmed/newSessionSilentlyFailed/executeCommandRejected/confirmedBy.
-Next steps: Continue the integration test and report the result.
-Relevant files: src/parser.ts, tests/parser.test.ts
+cwd: <working directory>
+State: <finished work, essential decisions, remaining constraints>
+Next task: <one concrete next action>
+Essential paths/run IDs: <source, evidence, handoff>
+First action: Read <PI_HOME>/agent/agent-new-session-diagnostics.json (default ~/.pi/agent/agent-new-session-diagnostics.json); recover the exact returned requestId from the originating tool result and correlate it before interpreting phase/confirmation. Other IDs are UNKNOWN; cancellation gets no automatic replay.
 ```
 
 ### 2. Schedule the continuation first
@@ -84,10 +75,13 @@ The continuation travels in two ways:
   moment of the switch, however late that is.
 - **Fallback: one scheduled wake.** Call `agent_scheduler` in a separate tool
   call with `delayMinutes: 30` and confirm it succeeds. Its message says: read
-  the diagnostics first; if `phase` is `polling`, the switch is still waiting
-  for this session to go idle, so end the turn at once; if `phase` is `done`
-  and work already resumed from the kickoff, do nothing more; only if `phase`
-  is `failed`, tell the user once to type `/agent-new-session`.
+  the diagnostics first and recover the exact returned request ID from the
+  originating tool result (the fallback is scheduled before that ID exists).
+  Interpret only matching diagnostics: `polling` means end the turn for idle;
+  `done` confirms shutdown, and if kickoff work already resumed, do nothing
+  more; `cancelled` means report once with no automatic replay or override;
+  `failed` means report the unconfirmed outcome once, not forced recovery.
+  A missing ID or another request's diagnostics is UNKNOWN for this request.
 
 Never batch scheduling and `agent_new_session` in parallel.
 
@@ -108,7 +102,9 @@ After scheduling succeeds, call:
 with `agent_new_session`.
 
 A successful tool response says the new session was deferred and gives a
-request ID. The switch occurs after the current turn ends and Pi becomes idle.
+request ID. Correlate that exact ID, including when the response is coalesced;
+do not infer identity from cwd or PI_HOME. The switch occurs after the current
+turn ends and Pi becomes idle. A deferred response is not completed replacement.
 
 ### 4. Stop immediately
 
@@ -137,34 +133,61 @@ C:/Users/you/.pi/agent/agent-new-session-diagnostics.json
 
 Interpretation:
 
-- **Success:** `phase: "done"`, `newSessionConfirmed: true`, and
-  `confirmedBy: "session_shutdown:new"`.
+- **Correlation first:** compare `requestId` with the exact ID returned by the
+  tool. Another request's global diagnostics are **UNKNOWN** for this request,
+  even with the same cwd/PI_HOME; they do not establish why an SDK veto occurred.
+- **Shutdown confirmed:** matching `phase: "done"`, `newSessionConfirmed: true`,
+  and `confirmedBy: "session_shutdown:new"`. Shutdown alone does not prove
+  successor creation, kickoff delivery or resumed work.
 - **Waiting:** `phase: "polling"`. The switch is waiting for the session to go
   idle. End the turn; do not ask the user anything.
-- **Failure:** `phase: "failed"` with no authoritative confirmation. Tell the
-  user once to type `/agent-new-session`.
+- **Cancelled:** matching `phase: "cancelled"`, `newSessionCancelled: true`.
+  The SDK admission veto kept the current session and incoming work intact.
+  Report once; do not automatically replay, override or reopen the window.
+- **Failure:** matching `phase: "failed"` with no authoritative confirmation.
+  Report the unconfirmed outcome once; do not claim replacement never happened.
 - **Historical fields:** `executeCommandAvailable`,
   `executeCommandRejected`, and `executeCommandDurationMs` remain in the
   diagnostics schema for compatibility. In bridge v4 they no longer imply a
   dependency on the private core patch.
 - Confirmation wins over late timeout/rejection metadata.
 
+Compact refresh records live at
+`<PI_HOME>/agent/agent-new-session-refreshes/<requestId>.jsonl`
+(default `~/.pi/agent/agent-new-session-refreshes/<requestId>.jsonl`). Each
+exclusive file contains one JSON line: request ID, confirmation time, cwd and
+confirmed outcome (plus schema/version and confirmation source), never the
+continuation. Only confirmed bridge commands create records; duplicate or late
+updates do not rewrite them. Failed/unconfirmed requests stay in diagnostics.
+Recording is best-effort, not a transaction/fsync guarantee: a crash or write
+failure can leave a missing/partial record; an existing file is not repaired.
+Read latest diagnostics first and correlate the exact ID. A valid exact-ID
+confirmation record may confirm that request's shutdown even when global
+latest diagnostics name another request. Absence or a partial record is
+inconclusive. Neither diagnostics nor a shutdown record alone proves successor
+kickoff; check request-owned resumed-work evidence before resuming fallback work.
+
 ## Recovery
 
 If the loaded `agent_new_session` tool still says `pi.executeCommand is not
-available`, that is the pre-v4 extension still resident in memory. Type
-`/reload` once (or restart Pi) to load the updated extension. Do not reapply the
-legacy core patch; it cannot patch the bundled CLI.
+available`, that identifies the pre-v4 extension still resident in memory, not
+authority to reload or restart it. Leave installed-runtime changes to explicit
+human authorization. Do not reapply the legacy core patch; it cannot patch the
+bundled CLI.
 
-If the public-dispatch bridge fails after the updated extension is loaded, use
-`/agent-new-session` manually and inspect the canonical diagnostics.
+A legitimate SDK cancellation is not an instruction to retry manually, bypass
+admission or recover a window automatically. Preserve any genuine refusal
+notice; the responsible admission handler must be established separately.
+For other unconfirmed outcomes, report once and leave any recovery to explicit
+human authorization.
 
 ## Safety invariants
 
 - Schedule the fallback first; carry the continuation in `kickoff`.
 - Dispatch only after stable idle.
 - Always set `expandPromptTemplates: true`.
-- Treat `session_shutdown:new` as authoritative.
+- Treat exact-request `session_shutdown:new` as authoritative for shutdown only.
+- Never automatically retry an explicit SDK veto or infer status from another ID.
 - Use only the replacement context inside `withSession`.
 - Do not await a replacement-session LLM turn from the old command handler.
 - Stop immediately after the tool call.

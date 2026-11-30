@@ -23,8 +23,8 @@ const createJiti = require(path.join(PI_NODE_MODULES, "jiti", "lib", "jiti.cjs")
 const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
 const next = jiti(path.join(PROJECT_ROOT, "src", "next", "index.ts"));
 
-function loadOrchestrateNextTool() {
-  const mod = jiti(path.join(PROJECT_ROOT, "src", "index.ts"));
+function loadOrchestrateNextTool(boundary) {
+  const mod = boundary ? boundary.load(path.join(PROJECT_ROOT, 'src/index.ts')) : jiti(path.join(PROJECT_ROOT, "src", "index.ts"));
   const extension = mod.default ?? mod;
   let tool;
   extension({
@@ -40,15 +40,6 @@ function loadOrchestrateNextTool() {
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
-}
-
-async function waitFor(predicate, timeoutMs = 5_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`condition not met within ${timeoutMs}ms`);
 }
 
 function result(output, exitCode = 0) {
@@ -799,6 +790,8 @@ async function testSemanticGateIsIndependentOfExit(tempRoot) {
 }
 
 async function testCommandAdapterSafety(tempRoot) {
+  const boundary = require('./fixtures/round10-next-command-boundary.cjs').createNextCommandBoundary();
+  const next = boundary.next;
   const workspace = path.join(tempRoot, "command-workspace");
   const outside = path.join(tempRoot, "command-outside");
   fs.mkdirSync(workspace);
@@ -811,7 +804,7 @@ async function testCommandAdapterSafety(tempRoot) {
   const fixedInputAdapter = new next.CommandWorkerAdapter({
     executables: { node: process.execPath },
     fixedArgs: { node: ["-", "expected"] },
-    fixedStdin: { node: "if (process.argv[2] !== 'expected') process.exit(7);\n" },
+    fixedStdin: { node: "if (process.argv[2] !== 'expected') process.exitCode = 7;\n" },
   });
   const fixedInputWorkspace = path.join(tempRoot, "fixed-stdin-workspace");
   fs.mkdirSync(fixedInputWorkspace);
@@ -854,8 +847,8 @@ async function testCommandAdapterSafety(tempRoot) {
   assert.equal(unobservableLink.phaseOutcomes.check.process.started, false);
   fs.rmSync(linked, { recursive: true, force: true });
 
-  fs.writeFileSync(path.join(workspace, "hang.cjs"), "setInterval(() => {}, 1000);\n", "utf8");
-  const started = Date.now();
+  fs.writeFileSync(path.join(workspace, "hang.cjs"), boundary.PENDING, "utf8");
+  const started = boundary.clock.now;
   const timed = await new next.RunKernel().run(next.compileWorkflow(singleCommandSpec({
     name: "bounded-command-timeout",
     args: ["hang.cjs"],
@@ -870,7 +863,8 @@ async function testCommandAdapterSafety(tempRoot) {
   });
   assert.equal(timed.status, "fail");
   assert.equal(timed.phaseOutcomes.check.category, "deterministic-check-failure");
-  assert.ok(Date.now() - started < 3_000, "timeout must terminate even a long-running child");
+  assert.equal(boundary.clock.now - started, 350, 'unchanged timeout/termination handlers run only on the logical clock');
+  boundary.model.assertSettled();
 
   fs.writeFileSync(path.join(workspace, "mutate.cjs"), "require('node:fs').writeFileSync('command-created.txt', 'bad\\n');\n", "utf8");
   const mutating = await new next.RunKernel().run(next.compileWorkflow(singleCommandSpec({
@@ -887,16 +881,20 @@ async function testCommandAdapterSafety(tempRoot) {
   assert.equal(mutating.status, "fail");
   assert.equal(mutating.phaseOutcomes.check.category, "authorization-violation");
   assert.deepEqual(mutating.phaseOutcomes.check.effects.mutations, [{ path: "command-created.txt", kind: "created" }]);
+  boundary.model.assertSettled();
+  assert.equal(boundary.clock.pending, 0);
 }
 
 async function testSingleWriterPevFixture(tempRoot) {
+  const boundary = require('./fixtures/round10-next-command-boundary.cjs').createNextCommandBoundary();
+  const next = boundary.next;
   const workspace = path.join(tempRoot, "pev-workspace");
   const eventRoot = path.join(tempRoot, "pev-events-outside-product");
   fs.mkdirSync(workspace);
   fs.writeFileSync(path.join(workspace, "validate.cjs"), [
     "const fs = require('node:fs');",
     "const actual = fs.readFileSync('product.txt', 'utf8');",
-    "if (actual !== 'built\\n') { console.error(JSON.stringify({ actual })); process.exit(2); }",
+    "if (actual !== 'built\\n') { console.error(JSON.stringify({ actual })); process.exitCode = 2; }",
     "console.log(JSON.stringify({ ok: true }));",
     "",
   ].join("\n"), "utf8");
@@ -932,13 +930,17 @@ async function testSingleWriterPevFixture(tempRoot) {
 }
 
 async function testRealPiAdapterAndPublicTool(tempRoot) {
+  const boundary = require('./fixtures/round10-integration-boundary.cjs').createIntegrationBoundary();
+  boundary.addRoutes([['badprov', 'bad-model'], ['goodprov', 'good-model']]);
+  const next = boundary.load(path.join(PROJECT_ROOT, 'src/next/index.ts'));
+  const waitFor = (predicate) => boundary.until(predicate, 'Next durable publication');
   const workspace = path.join(tempRoot, "real-pi-workspace");
   const runsRoot = path.join(tempRoot, "real-pi-runs");
   const logPath = path.join(tempRoot, "real-pi-log.jsonl");
   fs.mkdirSync(workspace);
   fs.writeFileSync(path.join(workspace, "validate.cjs"), [
     "const fs = require('node:fs');",
-    "if (fs.readFileSync('product.txt', 'utf8') !== 'built\\n') process.exit(2);",
+    "if (fs.readFileSync('product.txt', 'utf8') !== 'built\\n') process.exitCode = 2;",
     "console.log('fixture valid');",
     "",
   ].join("\n"), "utf8");
@@ -999,7 +1001,7 @@ async function testRealPiAdapterAndPublicTool(tempRoot) {
     const tamperWorkspace = path.join(tempRoot, "validator-tamper-workspace");
     const tamperLog = path.join(tempRoot, "validator-tamper-log.jsonl");
     fs.mkdirSync(tamperWorkspace);
-    fs.writeFileSync(path.join(tamperWorkspace, "validate.cjs"), "console.error('original validator rejects'); process.exit(9);\n", "utf8");
+    fs.writeFileSync(path.join(tamperWorkspace, "validate.cjs"), "console.error('original validator rejects'); process.exitCode = 9;\n", "utf8");
     process.env.FAKE_PI_LOG = tamperLog;
     process.env.FAKE_PI_NEXT_TAMPER_VALIDATOR = "1";
     const tamperedValidatorRun = await next.runOrchestratorNext({
@@ -1013,9 +1015,10 @@ async function testRealPiAdapterAndPublicTool(tempRoot) {
       testArgs: ["validate.cjs"],
     }, { agents });
     assert.equal(tamperedValidatorRun.details.status, "fail", "executor-mutated workspace validator must not replace pinned host validator bytes");
+    assert.ok(tamperedValidatorRun.details.phaseOutcomes.test, JSON.stringify(tamperedValidatorRun.details));
     assert.equal(tamperedValidatorRun.details.phaseOutcomes.test.category, "deterministic-check-failure");
     assert.equal(tamperedValidatorRun.details.phaseOutcomes.test.process.exitCode, 9);
-    assert.equal(fs.readFileSync(path.join(tamperWorkspace, "validate.cjs"), "utf8"), "process.exit(0);\n", "fixture must prove product validator was actually tampered");
+    assert.equal(fs.readFileSync(path.join(tamperWorkspace, "validate.cjs"), "utf8"), "process.exitCode = 0;\n", "fixture must prove product validator was actually tampered");
     delete process.env.FAKE_PI_NEXT_TAMPER_VALIDATOR;
     process.env.FAKE_PI_LOG = logPath;
 
@@ -1043,7 +1046,13 @@ async function testRealPiAdapterAndPublicTool(tempRoot) {
       verifierFallbackProvider: "goodprov",
       verifierFallbackModel: "good-model",
     }, { agents });
-    assert.equal(fallback.details.status, "pass");
+    // Current production refuses fallback when failed stderr-only telemetry
+    // cannot prove a zero-tool attempt. Do not promote that refusal to success.
+    assert.equal(fallback.details.status, 'fail');
+    for (const outcome of Object.values(fallback.details.phaseOutcomes)) {
+      assert.equal(outcome.category, 'protocol-failure');
+      assert.match(outcome.error, /WORKER_INFRASTRUCTURE/);
+    }
 
     const pev = await next.runOrchestratorNext({
       task: "Create product.txt containing built followed by a newline.",
@@ -1060,7 +1069,7 @@ async function testRealPiAdapterAndPublicTool(tempRoot) {
     assert.equal(pev.details.phaseOutcomes.verify.semantic.status, "pass");
     assert.equal(fs.readFileSync(path.join(workspace, "product.txt"), "utf8"), "built\n");
 
-    const tool = loadOrchestrateNextTool();
+    const tool = loadOrchestrateNextTool(boundary);
     const toolResult = await tool.execute(
       "next-public-tool",
       {
@@ -1149,11 +1158,13 @@ async function testRealPiAdapterAndPublicTool(tempRoot) {
       runId: "real-survivor-run",
       concurrency: 2,
     }, { agents, signal: controller.signal });
-    setTimeout(() => controller.abort(new Error("fixture parent interruption")), 200);
+    await boundary.until(() => fs.existsSync(survivorLog) && fs.readFileSync(survivorLog, 'utf8').trim().split('\n').length === 2, 'two delayed Next workers');
+    controller.abort(new Error('fixture parent interruption'));
     const survivorPending = await survivorPromise;
     assert.equal(survivorPending.details.status, "pending");
     assert.equal(survivorPending.details.projection.status, "paused");
     const survivorRunDirectory = survivorPending.details.runDirectory;
+    await boundary.advance(700);
     await waitFor(() => {
       const workersRoot = path.join(survivorRunDirectory, "workers");
       if (!fs.existsSync(workersRoot)) return false;
@@ -1176,7 +1187,7 @@ async function testRealPiAdapterAndPublicTool(tempRoot) {
     process.env.FAKE_PI_NEXT_DELAY_PHASE = "implement";
     fs.writeFileSync(path.join(workspace, "validate.cjs"), [
       "const fs = require('node:fs');",
-      "if (fs.readFileSync('survivor-product.txt', 'utf8') !== 'survivor-built\\n') process.exit(2);",
+      "if (fs.readFileSync('survivor-product.txt', 'utf8') !== 'survivor-built\\n') process.exitCode = 2;",
       "console.log('survivor fixture valid');",
       "",
     ].join("\n"), "utf8");
@@ -1200,6 +1211,7 @@ async function testRealPiAdapterAndPublicTool(tempRoot) {
     assert.equal(writerPending.details.status, "pending");
     assert.equal(writerPending.details.phaseOutcomes.implement.category, "result-file-pending");
     assert.equal(fs.existsSync(path.join(workspace, "survivor-product.txt")), false, "detached isolated writer must not mutate product before integration");
+    await boundary.advance(900);
     await waitFor(() => {
       const workersRoot = path.join(writerPending.details.runDirectory, "workers");
       if (!fs.existsSync(workersRoot)) return false;
@@ -1218,10 +1230,13 @@ async function testRealPiAdapterAndPublicTool(tempRoot) {
     process.env.FAKE_PI_NEXT_CONTENT = "built\n";
 
     const records = fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
-    assert.equal(records.length, 15, "read-only, fallback attempts, direct/public PEV, public tool, and one resumed worker should launch");
-    assert.equal(records.filter((record) => record.provider === "badprov").length, 2);
-    assert.equal(records.filter((record) => record.provider === "goodprov").length, 2);
-    assert.ok(records.filter((record) => record.noTools).length >= 11, "all planner/reviewer/read-only workers should be capability-enforced no-tools");
+    assert.equal(records.length, 15, 'read-only, retained failed attempts, direct/public PEV, public tool, and one resumed worker should launch');
+    assert.equal(records.filter((record) => record.provider === 'badprov').length, 4, 'both kernel attempts for each failed phase remain recorded exactly once');
+    assert.equal(records.filter((record) => record.provider === 'goodprov').length, 0, 'unknown telemetry cannot authorize route fallback');
+    const readOnlyRecords = records.filter(record => record.promptSnippet.includes('Access: read-only'));
+    assert.ok(readOnlyRecords.length >= 11);
+    assert.ok(readOnlyRecords.every(record => record.noTools && record.noExtensions), 'Next read-only profiles retain zero tools and no mutation-capable extensions: ' + JSON.stringify(readOnlyRecords.filter(record => !record.noTools || !record.noExtensions).map(record => ({ agentName: record.agentName, tools: record.tools, noTools: record.noTools, noExtensions: record.noExtensions }))));
+    boundary.model.assertSettled();
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
@@ -1252,8 +1267,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
+module.exports = { run: main, testCommandAdapterSafety, testSingleWriterPevFixture, testRealPiAdapterAndPublicTool };
+if (require.main === module) main().catch((error) => {
   console.error("test-orchestrator-next: FAIL");
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

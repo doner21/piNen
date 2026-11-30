@@ -69,7 +69,9 @@ if(process.argv[2]==='--checkpoint-host')checkpointHost().catch(error=>{if(proce
 else (async()=>{
  const parent=fs.realpathSync(process.argv[2]||process.env.ROUND9_OWNED_RUNTIME),run=path.join(parent,'o-'+crypto.randomBytes(4).toString('hex'));
  for(let p=parent;;p=path.dirname(p)){check(!fs.lstatSync(p).isSymbolicLink(),'physical owned ancestors','output-assertion-13');if(path.dirname(p)===p)break;}
- check(parent.includes(path.join('repair-after-review','coordinator','tests')),'owned child scratch','output-assertion-14');fs.mkdirSync(run);
+ const configuredParent=require('../tools/qualification-roots.cjs').parent;
+ const relative=path.relative(configuredParent,parent);
+ check(relative&&relative!=='..'&&!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative),'owned child scratch','output-assertion-14');fs.mkdirSync(run);
  const cwd=path.join(run,'product');fs.mkdirSync(cwd);const runtime=path.join(run,'isolated');
  for(const d of ['sessions','runtime/agent','runtime/runs','runtime/next-runs','runtime/tmp','runtime/cache','runtime/user-workflows','runtime/project-workflows'])fs.mkdirSync(path.join(runtime,d),{recursive:true});
  const launcher=await import(pathToFileURL(path.join(ROOT,'../agent/skills/headless-orchestration/scripts/launch.mjs')).href);

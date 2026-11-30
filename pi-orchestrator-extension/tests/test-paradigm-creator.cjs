@@ -5,22 +5,14 @@ const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
 
+const offline = require('./fixtures/legacy-offline.cjs')();
 const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_NODE_MODULES = path.join(
-  os.homedir(),
-  "AppData",
-  "Roaming",
-  "npm",
-  "node_modules",
-  "@earendil-works",
-  "pi-coding-agent",
-  "node_modules",
-);
+const PI_NODE_MODULES = offline.modules;
 
 process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
 Module._initPaths();
 
-const createJiti = require(path.join(PI_NODE_MODULES, "jiti", "lib", "jiti.cjs"));
+const createJiti = require(offline.jitiPath);
 
 function makeJiti() {
   return createJiti(__filename, { interopDefault: true, moduleCache: false });
@@ -226,5 +218,5 @@ async function run() {
 
 run().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

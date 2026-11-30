@@ -14,6 +14,7 @@ process.env.PI_ORCHESTRATOR_RUNS_ROOT = path.join(ISOLATED_ROOT, "runs");
 process.env.PI_ORCHESTRATOR_NEXT_RUNS_ROOT = path.join(ISOLATED_ROOT, "next-runs");
 process.env.PI_ORCHESTRATOR_TEST_RUNS_OWNER = ISOLATED_ROOT;
 for (const directory of [process.env.PI_CODING_AGENT_DIR, process.env.PI_ORCHESTRATOR_RUNS_ROOT, process.env.PI_ORCHESTRATOR_NEXT_RUNS_ROOT]) fs.mkdirSync(directory, { recursive: true });
+require('./fixtures/round10-ordinary-safety.cjs').privateSettings(process.env.PI_CODING_AGENT_DIR);
 const PI_MODULES = path.join(ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "node_modules");
 process.env.NODE_PATH = [PI_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
 Module._initPaths();
@@ -29,7 +30,6 @@ const {
   buildVisibleMainVerificationPrompt,
 } = jiti(path.join(ROOT, "src", "index.ts"));
 const { spawnSubagent } = jiti(path.join(ROOT, "src", "substrate.ts"));
-const { NO_FORCE_KILL_GUARD_READY_MARKER } = jiti(path.join(ROOT, "src", "worker-execution-constraints.ts"));
 
 function collectSingle(start, end) {
   const collector = new ActionEvidenceCollector();
@@ -105,6 +105,40 @@ function assertEscapedAssignmentRegression() {
   const redacted = redactActionText(value);
   assert.equal(redacted, "env PASSWORD=[REDACTED] node pass.cjs");
   assert.doesNotMatch(redacted, /fixture|secret|suffix/);
+
+  // Raw echoes on either side of the label must use the complete escaped
+  // token, not a prefix that destroys its escaped whitespace or punctuation.
+  const escaped = String.raw`fixture\ secret\ suffix`;
+  assert.equal(redactActionText(`echo ${escaped}; PASSWORD=${escaped} node pass.cjs; echo ${escaped}`),
+    "echo [REDACTED]; PASSWORD=[REDACTED] node pass.cjs; echo [REDACTED]");
+  for (const token of [String.raw`fixture\;secret\ suffix`, String.raw`fixture\"secret\ suffix`, "fixture\\\tsecret\\ suffix", String.raw`fixture\ secret" suffix"`]) {
+    const command = `env PASSWORD=${token} node pass.cjs; echo harmless-command`;
+    const safe = redactActionText(command);
+    assert.equal(safe, "env PASSWORD=[REDACTED] node pass.cjs; echo harmless-command");
+    assert.equal(redactActionText(safe), safe, "repeated publication must remain idempotent");
+  }
+  // An escaped backslash does NOT escape the following whitespace. Preserve
+  // ordinary arguments and unrelated commands rather than swallowing the tail.
+  assert.equal(redactActionText(String.raw`env PASSWORD=fixture\\ node pass.cjs`),
+    "env PASSWORD=[REDACTED] node pass.cjs");
+  const harmless = String.raw`echo fixture\ secret\ suffix; node pass.cjs`;
+  assert.equal(redactActionText(harmless), harmless);
+  assert.equal(redactActionText(`NOTPASSWORD=${escaped} node pass.cjs`),
+    `NOTPASSWORD=${escaped} node pass.cjs`, "a sensitive-key suffix is not an assignment label");
+  const { StreamingSecretRedactor } = require(path.join(ROOT, "src", "streaming-redactor.cjs"));
+  for (const scheme of ["Basic", "Bearer", "Token"]) {
+    const header = `curl -H "Authorization: ${scheme} plain-token"; echo harmless-command`;
+    const expected = `curl -H "Authorization: ${scheme} [REDACTED]"; echo harmless-command`;
+    assert.equal(redactActionText(header), expected);
+    for (let split = 1; split < header.length; split++) {
+      const stream = new StreamingSecretRedactor();
+      assert.equal(stream.push(header.slice(0, split)) + stream.push(header.slice(split)) + stream.finish(), expected);
+    }
+  }
+  for (const value of ["fixture secret suffix", "Basicness", "Bear", "Token"]) {
+    assert.doesNotMatch(redactActionText(`curl -H "Authorization: ${value}"`), /fixture|secret|suffix|Basicness|Bear|Token/);
+  }
+  assert.equal(redactActionText("PASSWORD=Basic node pass.cjs"), "PASSWORD=[REDACTED] node pass.cjs");
 }
 
 function collectLargeUrlCredentialEvidence(command) {
@@ -398,8 +432,8 @@ function assertLedger(ledger) {
 }
 
 function assertProductionVerifierPrompt(prompt, ledger) {
-  assert.match(prompt, /HOST-OWNED ACTION EVIDENCE AUTHORITY/);
-  assert.match(prompt, /authoritative and overrides contradictory executor prose/);
+  assert.match(prompt, /(?:^|\n)HOST-OWNED EVIDENCE AUTHORITY: each executor output above carries its commandTimes measurements and chronological secret-redacted actionEvidence exactly once\./);
+  assert.match(prompt, /These override contradictory executor prose\. Judge command outcomes and RED\/edit\/GREEN order from host evidence, never self-report\./);
   assert.match(prompt, /red-1/);
   assert.match(prompt, /edit-1/);
   assert.match(prompt, /green-1/);
@@ -414,11 +448,12 @@ async function runRealAgentSessionIntegration() {
   assert.equal(typeof buildVisibleMainVerificationPrompt, "function",
     "the visible-main production verifier prompt builder must be directly integration-testable");
 
-  const runtime = path.join(__dirname, `.action-evidence-runtime-${process.pid}-${Date.now()}`);
+  const runtime = fs.mkdtempSync(path.join(ISOLATED_ROOT, 'agent-session-'));
   const workspace = path.join(runtime, "workspace");
   const agentDir = path.join(runtime, "agent");
   fs.mkdirSync(workspace, { recursive: true });
   fs.mkdirSync(agentDir, { recursive: true });
+  const privateSettingsBytes = require('./fixtures/round10-ordinary-safety.cjs').privateSettings(agentDir);
   fs.writeFileSync(path.join(workspace, "subject.txt"), "before\n", "utf8");
   fs.writeFileSync(path.join(workspace, "assert-after.cjs"), [
     'const assert = require("node:assert/strict");',
@@ -440,10 +475,14 @@ async function runRealAgentSessionIntegration() {
 
   const previousCli = process.env.PI_CLI_PATH;
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousNegativeMode = process.env.PI_ACTION_EVIDENCE_GUARD_NEGATIVE_MODE;
   try {
+    // The accepted path always loads all genuine extensions. Omission and
+    // malformed readiness are deliberate negative-only fixture stimuli below.
+    delete process.env.PI_ACTION_EVIDENCE_GUARD_NEGATIVE_MODE;
     process.env.PI_CLI_PATH = path.join(__dirname, "fixtures", "action-evidence-agent-session-worker.cjs");
     process.env.PI_CODING_AGENT_DIR = agentDir;
-    const launched = await spawnSubagent(
+    const launch = (phaseName = "phase") => spawnSubagent(
       "coder",
       "Run the real assertion, edit subject.txt, then rerun the same assertion.",
       {
@@ -456,16 +495,29 @@ async function runRealAgentSessionIntegration() {
         cwd: workspace,
         allowLocalModel: true,
         workerExecutionConstraints: { noForceKill: true },
+        phaseLogFile: path.join(runtime, `${phaseName}.log`),
       },
     );
+    const launched = await launch().catch((error) => {
+      // Keep the launch refusal, but expose its production-sanitized fixture
+      // diagnostic before this test removes its private runtime in finally.
+      const log = path.join(runtime, "phase.log");
+      if (fs.existsSync(log)) console.error(fs.readFileSync(log, "utf8"));
+      throw error;
+    });
     assert.equal(launched.exitCode, 0, `production launcher failed:\n${launched.stderr}`);
-    assert.match(launched.stderr, new RegExp(NO_FORCE_KILL_GUARD_READY_MARKER),
-      "the production host must observe the real no-force-kill guard attestation");
+    // Readiness is consumed by the production launcher, not a public result
+    // field. safeStderr exposes only structured provider diagnostics; this
+    // successful fixture has none. Pair this safe sink with fail-closed probes.
+    assert.equal(launched.stderr, "",
+      "successful launch must not publish raw guard/monitor readiness or worker stderr");
+    assert.doesNotMatch(JSON.stringify(launched), /super-secret-value/,
+      "the supported result must remain secret-safe, not just its action ledger");
     assert.equal(launched.text, "All tests passed on the first try; no failed command occurred.");
     assert.equal(fs.readFileSync(path.join(workspace, "subject.txt"), "utf8"), "after\n",
       "the real edit tool must be what makes the repeated assertion pass");
-    assert.equal(fs.existsSync(path.join(agentDir, "settings.json")), false,
-      "the guarded in-memory AgentSession must not write settings");
+    assert.ok(fs.readFileSync(path.join(agentDir, "settings.json")).equals(privateSettingsBytes),
+      "the guarded in-memory AgentSession must preserve its private retry-off settings byte-for-byte");
     assert.equal(fs.existsSync(path.join(runtime, "runs-state")), false,
       "direct production spawnSubagent integration must not write runs-state");
     assert.equal(fs.existsSync(path.join(workspace, ".pi")), false,
@@ -473,6 +525,28 @@ async function runRealAgentSessionIntegration() {
 
     const ledger = launched.actionEvidence;
     assertLedger(ledger);
+    // Exercise fail-closed guard controls before verifier assertions so an
+    // independent verifier regression cannot leave refusal coverage unreached.
+    for (const mode of ["missing", "wrong-version"]) {
+      fs.writeFileSync(path.join(workspace, "subject.txt"), "before\n", "utf8");
+      process.env.PI_ACTION_EVIDENCE_GUARD_NEGATIVE_MODE = mode;
+      await assert.rejects(
+        () => launch(`guard-negative-${mode}`),
+        /^Error: NO_FORCE_KILL_GUARD_NOT_LOADED: coder did not attest the explicitly loaded bash timeout interceptor\.$/,
+        `${mode}: production must refuse the completed child specifically for missing guard readiness, not missing monitor or loader failure`,
+      );
+      const record = JSON.parse(fs.readFileSync(path.join(workspace, `guard-negative-${mode}.json`), "utf8"));
+      assert.deepEqual(record, {
+        mode,
+        loadedExtensions: ["worker-monitor-bootstrap.ts", "worker-no-output-monitor.ts"],
+        modelCalls: 4,
+        subject: "after\n",
+      }, "negative child must finish genuine SDK binding and causal tool dispatch with bootstrap/monitor still loaded");
+      assert.ok(fs.readFileSync(path.join(agentDir, "settings.json")).equals(privateSettingsBytes));
+    }
+    delete process.env.PI_ACTION_EVIDENCE_GUARD_NEGATIVE_MODE;
+    console.log("PASS action-evidence guard contract: secret-safe result; missing and wrong-version readiness refused by production launch");
+
     const intake = fixtureIntake();
     const plan = { tasks: [{ id: "task-1", description: "EDIT subject.txt after causal RED.", dependsOn: [] }], notes: "fixture" };
     const output = fixtureOutput(ledger);
@@ -485,7 +559,25 @@ async function runRealAgentSessionIntegration() {
     assert.match(visiblePrompt, /VISIBLE_MAIN_CRITERION_VERIFICATION/);
     assertProductionVerifierPrompt(classicPrompt, ledger);
     assertProductionVerifierPrompt(visiblePrompt, ledger);
+    for (const [name, prompt] of [["classic", classicPrompt], ["visible-main", visiblePrompt]]) {
+      for (const [required, expectedFragment] of [
+        ["HOST-OWNED EVIDENCE AUTHORITY:", "HOST-OWNED EVIDENCE AUTHORITY:"],
+        ["These override contradictory executor prose.", "These override contradictory executor prose"],
+        ["red-1", "red-1"],
+      ]) {
+        const missing = prompt.replaceAll(required, "");
+        assert.notEqual(missing, prompt, `${name}: negative probe must remove required evidence`);
+        assert.throws(() => assertProductionVerifierPrompt(missing, ledger),
+          (error) => error.code === "ERR_ASSERTION" && error.operator === "match"
+            && error.expected instanceof RegExp && error.expected.source.includes(expectedFragment),
+          `${name}: missing ${required} must fail its specific verifier assertion`);
+      }
+      console.log(`PASS ${name} production verifier: host authority, precedence and ledger; all three missing-evidence probes refused`);
+    }
+
   } finally {
+    if (previousNegativeMode === undefined) delete process.env.PI_ACTION_EVIDENCE_GUARD_NEGATIVE_MODE;
+    else process.env.PI_ACTION_EVIDENCE_GUARD_NEGATIVE_MODE = previousNegativeMode;
     if (previousCli === undefined) delete process.env.PI_CLI_PATH;
     else process.env.PI_CLI_PATH = previousCli;
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

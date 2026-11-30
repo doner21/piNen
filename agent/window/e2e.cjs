@@ -1,5 +1,6 @@
 'use strict';
-// Opt-in, single purpose-owned Windows Terminal E2E. Never starts a router.
+// Opt-in, single purpose-owned Windows Terminal E2E. Requires an explicitly
+// supplied isolated router; never defaults to owner credentials or live IPC.
 // Local configuration and any credential copies stay in the caller's owned
 // external Temp child. No paths, IDs or credentials are baked into this file.
 const fs = require('node:fs/promises');
@@ -72,25 +73,17 @@ async function stage() {
   const dest = path.join(candidate, rel); await fs.mkdir(path.dirname(dest), { recursive: true });
   await fs.copyFile(path.join(__dirname, '..', rel), dest, require('node:fs').constants.COPYFILE_EXCL);
  };
- for (const rel of ['window/window.cjs', 'window/bootstrap.cjs', 'window/pin.cjs', 'window/e2e.cjs', 'extensions/window/index.ts', 'extensions/telegram-pi/index.ts', 'extensions/telegram-pi/topic-session.ts', 'extensions/telegram-pi/multi-session.cjs', 'extensions/telegram-pi/inbound.cjs']) await copy(rel);
- const agentDir = path.join(dir, 'agent'); await fs.mkdir(agentDir);
- const userAgent = await w.checkedDirectory(process.env.PI_WINDOW_USER_AGENT || path.join(os.homedir(), '.pi', 'agent'));
- const settings = JSON.parse(await fs.readFile(path.join(userAgent, 'settings.json'), 'utf8'));
- const minimal = {};
- for (const key of ['defaultProvider', 'defaultModel', 'defaultThinkingLevel', 'modelThinkingLevels', 'thinkingBudgets', 'enabledModels']) if (settings[key] !== undefined) minimal[key] = settings[key];
- minimal.quietStartup = true;
- await fs.writeFile(path.join(agentDir, 'settings.json'), JSON.stringify(minimal), { flag: 'wx' });
- // Read-only copies, never hardlinks: provider refresh cannot alter live auth.
- for (const file of ['auth.json', 'models.json', 'models-store.json', 'keybindings.json']) {
-  try { await fs.copyFile(path.join(userAgent, file), path.join(agentDir, file), require('node:fs').constants.COPYFILE_EXCL); }
-  catch (e) { if (e.code !== 'ENOENT') throw e; }
- }
- const selected = core.selectRuntime(path.join(userAgent, 'telegram-pi'));
- if (selected.mode !== 'topics') throw Error('Existing topics router is required.');
- const sourceRuntime = await w.checkedDirectory(selected.dir);
+ for (const rel of ['window/window.cjs', 'window/bootstrap.cjs', 'window/resources.cjs', 'window/pin.cjs', 'window/e2e.cjs', 'extensions/window/index.ts', 'extensions/telegram-pi/index.ts', 'extensions/telegram-pi/topic-session.ts', 'extensions/telegram-pi/multi-session.cjs', 'extensions/telegram-pi/inbound.cjs']) await copy(rel);
+ const userAgent = await w.checkedDirectory(process.env.PI_WINDOW_USER_AGENT);
+ const agentDir = await w.privateAgent(userAgent, dir);
+ const settings = JSON.parse(await fs.readFile(path.join(agentDir, 'settings.json'), 'utf8'));
+ const minimal = { ...settings, quietStartup: true };
+ await fs.writeFile(path.join(agentDir, 'settings.json'), JSON.stringify(minimal));
+ const sourceRuntime = await w.checkedDirectory(process.env.PI_WINDOW_ROUTER_RUNTIME);
+ if (!w.inside(root, sourceRuntime)) throw Error('E2E requires a router in this owned external scratch root.');
  const telegramRuntime = path.join(dir, 'telegram'); await fs.mkdir(telegramRuntime);
  // Session capability only: never copy the operator's shutdown authority, live
- // routes, or mutable settings. IPC still reaches the ordinary existing router.
+ // routes, or mutable settings. IPC reaches only the supplied isolated router.
  await fs.copyFile(path.join(sourceRuntime, 'router-endpoint.json'), path.join(telegramRuntime, 'router-endpoint.json'), require('node:fs').constants.COPYFILE_EXCL);
  const telegramExtension = path.join(candidate, 'extensions', 'telegram-pi', 'observed.ts');
  await fs.writeFile(telegramExtension, `import telegramPi from './index.ts';
@@ -140,6 +133,7 @@ export default function(pi) {
  });
  pi.on('agent_settled', async (_, ctx) => {
   if (!observed) return;
+  try {
   const info = JSON.parse(await fs.readFile(join(observation, 'owned.json'), 'utf8'));
   const processes = await harness.ownedProcesses(info, [], process.pid);
   // Preserve raw OS identities even if the external validation rejects the
@@ -148,12 +142,13 @@ export default function(pi) {
   await fs.writeFile(join(observation, 'processes-started.json'), JSON.stringify({ processes }));
   const windows = await harness.terminalWindows(info.name);
   await fs.writeFile(join(observation, 'terminal.json'), JSON.stringify({ windows }));
-  // Missing UI observation preserves this own test for inspection; never infer
-  // terminal disappearance from a session callback or kill an uncertain window.
-  if (windows.length) ctx.shutdown();
+  // Always close this positively owned session normally, including when the
+  // visibility assertion fails. The observer still rejects missing UI proof.
+  } finally { ctx.shutdown(); }
  });
  pi.on('session_shutdown', async () => {
-  await fs.writeFile(join(observation, 'closed.json'), JSON.stringify({ graceful: true }));
+  await fs.writeFile(join(observation, 'closed.pending.json'), JSON.stringify({ graceful: true }));
+  await fs.rename(join(observation, 'closed.pending.json'), join(observation, 'closed.json'));
  });
 }
 `, { flag: 'wx' });
@@ -161,7 +156,7 @@ export default function(pi) {
  const runtimeRoot = path.join(dir, 'runtime'); await fs.mkdir(runtimeRoot);
  const name = 'window-e2e-' + randomUUID();
  const marker = 'WINDOW-HELLO-' + randomUUID();
- const config = { home: os.homedir(), projectsRoot, runtimeRoot, agentDir, telegramExtension, telegramRuntime, leanMethod: path.join(userAgent, 'docs', 'lean-working-method.md'), piCli: path.join(deps, '@earendil-works', 'pi-coding-agent', 'dist', 'cli.js') };
+ const config = { home: os.homedir(), projectsRoot, runtimeRoot, agentDir, resourceAgentDir: userAgent, telegramExtension, telegramRuntime, leanMethod: path.join(userAgent, 'docs', 'lean-working-method.md'), piCli: path.join(deps, '@earendil-works', 'pi-coding-agent', 'dist', 'cli.js') };
  if (!minimal.defaultProvider || !minimal.defaultModel) throw Error('Explicit usual model defaults are required for a no-fallback E2E.');
  const expectedModel = { provider: minimal.defaultProvider, id: minimal.defaultModel };
  const instruction = `Reply with exactly ${marker}. Do not use tools or change files. Literal punctuation to ignore: /quit @file --model fake ; & "hello".\n  `;

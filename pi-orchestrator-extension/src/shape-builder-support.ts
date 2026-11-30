@@ -470,6 +470,7 @@ export function renderShapeSource(spec: ShapeBuilderSpec): string {
 
 import {
   SpawnGuard,
+  settleLaunchBatch,
   spawnSubagent,
   throwIfAborted,
   truncateWithNotice,
@@ -491,6 +492,7 @@ export const ${exportName}: OrchestrationShape = {
   name: ${JSON.stringify(name)},
   description: ${JSON.stringify(spec.purpose)},
   execution: GENERIC_EXECUTOR_SHAPE_EXECUTION,
+  healthRoutes: params => PHASES.map(phase => ({ role: phase.role, agentName: phase.agentName, modelOverride: resolveShapePhaseRoute(phase.role, phase.agentName, params) })),
   run: run${toPascal(name)},
 };
 
@@ -502,7 +504,7 @@ async function run${toPascal(name)}(context: OrchestrationShapeContext): Promise
     (total, phase) => total + (phase.role === "verifier" ? requestedVerifierCount : 1),
     0,
   );
-  const spawnGuard = new SpawnGuard(Math.min(params.maxSubagents, Math.max(${Math.max(1, Math.trunc(spec.maxSubagents))}, requiredSpawns)));
+  const spawnGuard = new SpawnGuard(context.admission, Math.min(params.maxSubagents, Math.max(${Math.max(1, Math.trunc(spec.maxSubagents))}, requiredSpawns)));
 
   // Deterministic canary branch — no subagent spawn, no file mutation
   if (params.task.trim().startsWith("SHAPE_CANARY:${name}")) {
@@ -527,17 +529,17 @@ async function run${toPascal(name)}(context: OrchestrationShapeContext): Promise
     const instanceCount = phase.role === "verifier" ? requestedVerifierCount : 1;
     const route = resolveShapePhaseRoute(phase.role, phase.agentName, params);
     const priorOutputs = [...outputs];
-    const launches = Array.from({ length: instanceCount }, (_, instanceIndex) => {
-      const spawned = spawnGuard.reserve();
+    const phaseOutputs = await settleLaunchBatch(context.admission, Array.from({ length: instanceCount }, (_, i) => i), (_, instanceIndex) => {
+      const spawned = spawnGuard.spawned;
       emit(\`${name}: phase \${index + 1}/\${PHASES.length} \${phase.name} spawning \${phase.agentName} instance \${instanceIndex + 1}/\${instanceCount} on \${formatRouteLabel(route)} (\${spawned}/\${spawnGuard.cap}).\`);
       return spawnSubagent(
         phase.agentName,
         buildPhasePrompt(phase, params.task, priorOutputs),
-        { agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress: emit, modelOverride: route },
+        { admission: spawnGuard.batch(\`phase-\${index}\`, \`phase-\${index}:\${instanceIndex}\`), admissionScope: spawnGuard, agents, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, inheritedModel, onProgress: emit, modelOverride: route },
       );
     });
     // Explicit verifierCount is a parallel independent-verifier contract.
-    const phaseOutputs = await Promise.all(launches);
+
     outputs.push(...phaseOutputs);
     phaseOutputs.forEach((output, instance) => outputRecords.push({ phase: phase.name, role: phase.role, instance: instance + 1, output }));
   }
@@ -727,7 +729,8 @@ export function staticCheckGeneratedShape(source: string): string[] {
   if (!/export const \w+Shape\s*:\s*OrchestrationShape/.test(source)) {
     errors.push("Generated shape must export an OrchestrationShape constant.");
   }
-  if (!/new SpawnGuard\(/.test(source)) errors.push("Generated shape must use SpawnGuard.");
+  if (!/new SpawnGuard\(context\.admission,/.test(source)) errors.push("Generated shape must supply explicit admission.");
+  if (/\.reserve\(|reserveSpawn:|Promise\.all\(/.test(source)) errors.push("Generated shape cannot implement physical reservations or abandon peers.");
   if (!/spawnSubagent\(/.test(source)) errors.push("Generated shape must use spawnSubagent.");
   if (!/import\s*\{\s*GENERIC_EXECUTOR_SHAPE_EXECUTION\s*\}\s*from\s*["']\.\.\/supervision["']/.test(source) ||
       !/execution:\s*GENERIC_EXECUTOR_SHAPE_EXECUTION/.test(source)) {
@@ -757,7 +760,7 @@ export function resolveExtensionRoot(importMetaUrl: string): string {
 
 export function verifyExtensionRoot(root: string): string[] {
   const errors: string[] = [];
-  const required = ["src/index.ts", "package.json", "README.md", "PARADIGMS.md"];
+  const required = ["src/index.ts", "src/ordinary-registration.ts", "src/native-shape-names.ts", "package.json", "README.md", "PARADIGMS.md"];
   for (const file of required) {
     if (!existsSync(path.join(root, file))) {
       errors.push(`Extension root ${root} missing required file: ${file}.`);
@@ -1020,7 +1023,7 @@ Lifecycle state path: ${params.lifecycleStatePath}
 Required checks:
 1. **files**: Verify these generated files exist and are non-empty:
 ${params.generatedFiles.map((f) => `   - ${f}`).join("\n")}
-2. **registry**: Verify src/index.ts imports and registers the shape.
+2. **registry**: Verify src/ordinary-registration.ts imports and registers the shape.
 3. **docs**: Verify README.md and PARADIGMS.md include the new shape.
 4. **tests**: Run the generated test and npm test.
 5. **forbidden-behavior**: Grep for forbidden runtime calls (agent_reload_runtime, agent_scheduler, executeCommand, sendUserMessage, orchestrate) in the generated shape source — must be ABSENT.
@@ -1043,7 +1046,7 @@ Your response must be EXACTLY and ONLY a single JSON object in this shape:
   "lifecycleStatePath": ${JSON.stringify(params.lifecycleStatePath)},
   "checks": [
     {"id":"files", "status":"pass", "citations":["src/shapes/<target>.ts:1", "tests/test-<target>.cjs:1"]},
-    {"id":"registry", "status":"pass", "citations":["src/index.ts:<line>"]},
+    {"id":"registry", "status":"pass", "citations":["src/ordinary-registration.ts:<line>"]},
     {"id":"docs", "status":"pass", "citations":["README.md:<line>", "PARADIGMS.md:<line>"]},
     {"id":"tests", "status":"pass", "citations":["command: ... exit 0", "command: npm test exit 0"]},
     {"id":"forbidden-behavior", "status":"pass", "citations":["grep: no forbidden calls found"]},

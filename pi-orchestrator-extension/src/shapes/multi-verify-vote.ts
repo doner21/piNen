@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 /**
  * Shape: multi-verify-vote
  * ========================
@@ -114,7 +115,7 @@ async function runMultiVerifyVote(
   };
 
   // Substrate guarantee: all spawns are bounded by the SpawnGuard.
-  const spawnGuard = new SpawnGuard(params.maxSubagents);
+  const spawnGuard = new SpawnGuard(context.admission, params.maxSubagents);
 
   // Determine verifier count from the task text or use default.
   const verifierCount = inferVerifierCount(params.task);
@@ -191,6 +192,7 @@ async function planPhase(
   const plannerPrompt = buildPlannerPrompt(params, inferredModelRouting);
   const result = await spawnChecked(
     spawnGuard,
+    "planner",
     params,
     agents,
     params.plannerAgent,
@@ -263,6 +265,7 @@ async function executePhase(
 
     const result = await spawnChecked(
       spawnGuard,
+      `executor-wave-${waves.findIndex(wave => wave.includes(task))}`,
       params,
       agents,
       resolvedAgent,
@@ -332,6 +335,7 @@ async function verifyVotePhase(
       const startedAt = Date.now();
       const result = await spawnChecked(
         spawnGuard,
+        "verifiers",
         params,
         agents,
         verifier.agentName,
@@ -532,6 +536,7 @@ function inferVerifierCount(task: string): number {
 
 async function spawnChecked(
   spawnGuard: SpawnGuard,
+  batchKey: string,
   params: NormalizedParams,
   agents: Map<string, AgentProfile>,
   agentName: string,
@@ -541,11 +546,11 @@ async function spawnChecked(
   inheritedModel: { provider?: string; model?: string } | undefined,
   modelOverride: { model?: string; provider?: string } | undefined,
 ): Promise<SubagentResult> {
-  const spawned = spawnGuard.reserve();
+  const spawned = spawnGuard.spawned;
   onProgress?.(
     `Spawning subagent ${agentName} (${spawned}/${spawnGuard.cap}) in ${params.cwd}`,
   );
-  return spawnSubagent(agentName, task, {
+  return spawnSubagent(agentName, task, { admission: spawnGuard.batch(batchKey, `${batchKey}:${createHash("sha256").update(task).digest("hex")}`), admissionScope: spawnGuard, 
     agents,
     cwd: params.cwd,
     allowLocalModel: params.allowLocalModel,

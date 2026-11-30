@@ -1,3 +1,4 @@
+import { settleLaunchBatch } from "../worker-launch";
 /**
  * Shape: ssi-single-writer-exclusive-lane
  *
@@ -146,7 +147,7 @@ async function runSsiSingleWriterExclusiveLane(
     );
   }
 
-  const spawnGuard = new SpawnGuard(MAX_SPAWNS);
+  const spawnGuard = new SpawnGuard(context.admission, MAX_SPAWNS);
   const outputs: SubagentResult[] = [];
   const records: Array<Record<string, unknown>> = [];
   const failures: string[] = [];
@@ -167,13 +168,13 @@ async function runSsiSingleWriterExclusiveLane(
     instance = 1,
   ): Promise<SubagentResult> => {
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     emit(
       `ssi-single-writer-exclusive-lane: ${phase} instance ${instance} on ${formatRouteLabel(route)} ` +
         `(${spawned}/${spawnGuard.cap}).`,
     );
     const phaseAgents = cloneProfileWithTools(agents, agentName, tools, route);
-    const result = await deps.spawn(agentName, prompt, {
+    const result = await deps.spawn(agentName, prompt, { admission: spawnGuard.batch(phase, `${phase}:${instance}`), admissionScope: spawnGuard, 
       agents: phaseAgents,
       cwd: params.cwd,
       allowLocalModel: params.allowLocalModel,
@@ -216,10 +217,9 @@ async function runSsiSingleWriterExclusiveLane(
       ].join("\n"),
     ),
   );
-  const diagnoses = await Promise.all(
-    diagnosisPrompts.map((prompt, index) =>
+  const diagnoses = await settleLaunchBatch(context.admission,
+    diagnosisPrompts, (prompt, index) =>
       launch("parallel-read-only-diagnosis", params.plannerAgent, prompt, READ_ONLY_TOOLS, plannerRoute, false, index + 1),
-    ),
   );
   if (!allExitedZero(diagnoses)) {
     failures.push("At least one read-only diagnosis exited nonzero; synthesis and all mutating phases were stopped.");
@@ -289,10 +289,9 @@ async function runSsiSingleWriterExclusiveLane(
       ].join("\n"),
     ),
   );
-  const reviewResults = await Promise.all(
-    reviewPrompts.map((prompt, index) =>
+  const reviewResults = await settleLaunchBatch(context.admission,
+    reviewPrompts, (prompt, index) =>
       launch("parallel-read-only-source-review", params.verifierAgent, prompt, READ_ONLY_TOOLS, verifierRoute, false, index + 1),
-    ),
   );
 
   const parsedReviews: ReviewVerdict[] = [];

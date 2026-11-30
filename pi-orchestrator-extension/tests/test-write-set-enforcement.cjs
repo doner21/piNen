@@ -20,7 +20,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const boundary = require('./fixtures/round10-integration-boundary.cjs').createIntegrationBoundary();
 const Module = require("node:module");
 
 require("./fixtures/legacy-offline.cjs")();
@@ -43,7 +43,7 @@ const createJiti = require(path.join(PI_NODE_MODULES, "jiti", "lib", "jiti.cjs")
 
 function loadOrchestrateTool() {
   const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-  const mod = jiti(path.join(PROJECT_ROOT, "src", "index.ts"));
+  const mod = boundary.load(path.join(PROJECT_ROOT, "src", "index.ts"));
   const extension = mod.default ?? mod;
   let tool;
   extension({
@@ -58,7 +58,7 @@ function loadOrchestrateTool() {
 
 function loadWriteSetModule() {
   const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-  return jiti(path.join(PROJECT_ROOT, "src", "write-set.ts"));
+  return boundary.load(path.join(PROJECT_ROOT, "src", "write-set.ts"));
 }
 
 const SCENARIO_ENV_KEYS = [
@@ -70,8 +70,7 @@ const SCENARIO_ENV_KEYS = [
 
 function makeTempGitRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-orchestrate-write-set-"));
-  const init = spawnSync("git", ["init"], { cwd: dir, encoding: "utf8", windowsHide: true });
-  assert.equal(init.status, 0, `git init should succeed: ${init.stderr}`);
+  boundary.git.run(dir, 'init');
   return dir;
 }
 
@@ -321,7 +320,7 @@ function testWindowsReservedDeviceFiltering() {
     "reserved entries already frozen into a content baseline cannot produce byte effects");
 }
 
-(async function main() {
+async function main() {
   const suites = [
     ["matcher units", () => testMatcherUnits()],
     ["Windows reserved devices are filtered while ordinary paths still gate", () => testWindowsReservedDeviceFiltering()],
@@ -336,7 +335,6 @@ function testWindowsReservedDeviceFiltering() {
     console.log(`ok - ${name}`);
   }
   console.log("test-write-set-enforcement: all scenarios passed");
-})().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+}
+module.exports = { run: main };
+if (require.main === module) { process.exitCode = 1; main().then(() => { process.exitCode = 0; }).catch(console.error); }

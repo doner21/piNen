@@ -5,8 +5,11 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
-const { spawnSync } = require("node:child_process");
 
+
+async function run() {
+const boundary = require('./fixtures/round10-integration-boundary.cjs').createIntegrationBoundary();
+const { spawnSync } = boundary;
 const ROOT = path.resolve(__dirname, "..");
 const historical = JSON.parse(fs.readFileSync(path.join(
   __dirname,
@@ -46,7 +49,8 @@ fs.writeFileSync(directWorker, `
 const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
 emit({ type: "tool_execution_start", toolName: "write", args: { path: "direct.txt" } });
 emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "PASS: direct substrate result." }], stopReason: "stop" } });
-emit({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "fetch failed" }, stopReason: "error", errorMessage: "fetch failed" });
+// A transport diagnostic is not a second failed assistant terminal turn.
+process.stderr.write('fetch failed after the completed reply\\n');
 emit({ type: "agent_end" });
 `);
 
@@ -68,6 +72,7 @@ if (state.status === "plan_checkpoint") {
     tasks: [{ id: "task-1", description: "CREATE out.txt with the fixture content.", depends_on: [], expects_file_change: true }],
     notes: "J durable phase-result fixture",
     predicted_write_set: ["out.txt"],
+    protected_areas_needed: [],
   });
   emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } });
 } else if (state.status === "executing") {
@@ -76,12 +81,16 @@ if (state.status === "plan_checkpoint") {
   if (process.env.J_SCENARIO === "complete") {
     emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "PASS: created out.txt with J fixture content." }], stopReason: "stop" } });
   }
-  emit({
-    type: "message_end",
-    message: { role: "assistant", content: [], stopReason: "error", errorMessage: "WebSocket error" },
-    stopReason: "error",
-    errorMessage: "WebSocket error",
-  });
+  if (process.env.J_SCENARIO === 'complete') {
+    process.stderr.write('WebSocket error after the completed reply\\n');
+  } else {
+    emit({
+      type: "message_end",
+      message: { role: "assistant", content: [], stopReason: "error", errorMessage: "WebSocket error" },
+      stopReason: "error",
+      errorMessage: "WebSocket error",
+    });
+  }
   emit({ type: "agent_end" });
 } else if (state.status === "verifying") {
   text = JSON.stringify({
@@ -111,11 +120,13 @@ process.env.PI_ORCHESTRATOR_RUNS_ROOT = runsRoot;
 process.env.PI_CLI_PATH = worker;
 process.env.PI_NODE_PATH = process.execPath;
 process.env.PI_CODING_AGENT_DIR = agents;
+require('./fixtures/round10-ordinary-safety.cjs').privateSettings(agents, { defaultProvider: 'fixture', defaultModel: 'offline-worker' });
+boundary.addRoutes([['fixture', 'offline-worker']]);
 process.env.J_CALLS_FILE = callsFile;
 const piModules = path.join(ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "node_modules");
 process.env.NODE_PATH = [piModules, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
 Module._initPaths();
-const jiti = require(path.join(piModules, "jiti", "lib", "jiti.cjs"))(__filename, { interopDefault: true, moduleCache: false, fsCache: false });
+const jiti = boundary.load;
 const extension = jiti(path.join(ROOT, "src", "index.ts")).default;
 const substrate = jiti(path.join(ROOT, "src", "substrate.ts"));
 let tool;
@@ -138,7 +149,7 @@ async function plannedRun(cwd) {
   });
 }
 
-(async () => {
+return (async () => {
   try {
     process.env.J_SCENARIO = "complete";
     const completeCwd = workspace("complete");
@@ -157,6 +168,7 @@ async function plannedRun(cwd) {
     assert.ok(publication.heartbeatSequence >= 3, JSON.stringify(publication));
     assert.match(publication.result.text, /PASS: created out\.txt/);
     assert.equal(publication.result.exitCode, 0);
+    assert.deepEqual(publication.terminal, { stopCategory: 'stop', reportPresent: true, finalState: 'reported' }, 'transport diagnostics do not replace a complete assistant terminal turn');
     assert.ok(!fs.readdirSync(runDir).some((name) => name.startsWith("terminal-no-retry-")), "recovered result is a normal settlement");
     const verified = await call(completeCwd, { action: "continue", runId: planned.details.runId, approvalToken: executed.details.approvalToken });
     assert.equal(verified.details.status, "terminal", JSON.stringify(verified.details));
@@ -167,7 +179,8 @@ async function plannedRun(cwd) {
     const incompletePlan = await plannedRun(incompleteCwd);
     const incomplete = await call(incompleteCwd, { action: "continue", runId: incompletePlan.details.runId, approvalToken: incompletePlan.details.approvalToken });
     assert.equal(incomplete.details.status, "blocked_infrastructure", JSON.stringify(incomplete.details));
-    assert.match(incomplete.details.error.message, /RESULT_LOST_AFTER_MUTATION.*retryAllowed=false.*WebSocket error/);
+    assert.match(incomplete.details.error.message, /RESULT_LOST_AFTER_MUTATION.*retryAllowed=false/);
+    assert.equal(incomplete.details.liveStatus.lastError.includes('worker stop=error; final_report=absent'), true, 'failed assistant terminal facts remain incomplete, never recovered as transport-only');
     assert.equal(calls().filter((entry) => entry.runId === incompletePlan.details.runId && entry.status === "executing").length, 1, "incomplete mutating loss is never retried");
     assert.equal(calls().filter((entry) => entry.runId === incompletePlan.details.runId && entry.status === "verifying").length, 0);
     const incompleteDir = path.join(runsRoot, incompletePlan.details.runId);
@@ -197,6 +210,10 @@ async function plannedRun(cwd) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    try { boundary.model.assertSettled(); }
+    finally { fs.rmSync(home, { recursive: true, force: true }); }
   }
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+})();
+}
+module.exports = { run };
+if (require.main === module) { process.exitCode = 1; run().then(() => { process.exitCode = 0; }).catch(console.error); }

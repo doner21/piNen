@@ -3,15 +3,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const Module = require("node:module");
-
-const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_NODE_MODULES = path.join(PROJECT_ROOT, "node_modules");
-process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
-Module._initPaths();
-const createJiti = require(path.join(PI_NODE_MODULES, "@earendil-works", "pi-coding-agent", "node_modules", "jiti", "lib", "jiti.cjs"));
-const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-const mission = jiti(path.join(PROJECT_ROOT, "src", "mission", "index.ts"));
+// Logical validator/process/clock coverage; never actual-process cleanup.
+const boundaries = require('./fixtures/round10-mission-boundaries.cjs');
+const { mission } = boundaries;
 
 function contract(cwd, overrides = {}) {
   return mission.compileMissionContract({
@@ -35,9 +29,9 @@ function createValidator(workspace, expected = "fixed\n") {
   fs.writeFileSync(path.join(workspace, "validate.cjs"), [
     "const fs = require('node:fs');",
     `const expected = ${JSON.stringify(expected)};`,
-    "const actual = fs.existsSync('product.txt') ? fs.readFileSync('product.txt', 'utf8') : '';",
-    "if (actual !== expected) { console.error(JSON.stringify({expected, actual})); process.exit(2); }",
-    "console.log('PASS fixture');",
+    "let actual = ''; try { actual = fs.readFileSync('product.txt', 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }",
+    "require('node:assert/strict').equal(actual, expected, JSON.stringify({expected, actual}));",
+    "console.log('PASS fixture');", 
   ].join("\n"));
 }
 
@@ -669,10 +663,9 @@ async function testUnconfirmedCancellationKeepsMissionNonTerminal(root) {
   const worker = {
     identity,
     async *prompt(_message, signal) {
-      await new Promise((resolve) => {
-        if (signal.aborted) return resolve();
-        signal.addEventListener("abort", resolve, { once: true });
-      });
+      // Prompt acceptance, not elapsed wall time, is the cancellation boundary.
+      controller.abort();
+      assert.equal(signal.aborted, true, "supervisor cancellation reaches the accepted prompt");
       yield { type: "failed", message: "caller abort observed", retryable: false };
     },
     async inspect() { return { state: "running", identity }; },
@@ -689,7 +682,6 @@ async function testUnconfirmedCancellationKeepsMissionNonTerminal(root) {
     async terminate() { return false; },
   };
   const controller = new AbortController();
-  setTimeout(() => controller.abort(), 30);
   const result = await mission.runDurableMission({
     contract: contract(workspace), workerFactory: factory, runId: "cancel-unconfirmed", runsRoot,
     processInspector: factory, ownerPid: 85_001, ownerProcessStartedAt: ownerStart(85_001), signal: controller.signal,
@@ -741,7 +733,7 @@ async function testCancellationAndReadOnly(root) {
   assert.match(refused.projection.reason, /read-only mission observed/);
 }
 
-(async () => {
+async function run() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "durable-mission-runner-"));
   const started = performance.now();
   try {
@@ -761,11 +753,14 @@ async function testCancellationAndReadOnly(root) {
     await testUnknownWorkerAfterEffectsRetainsLease(root);
     await testUnconfirmedCancellationKeepsMissionNonTerminal(root);
     await testCancellationAndReadOnly(root);
-    console.log(`PASS durable-mission runner: same-agent repair, crash/resume, workspace-global fencing, invariant cleanup, cancellation/read-only (${(performance.now() - started).toFixed(1)}ms)`);
+    boundaries.assertSettled();
+    console.log(`PASS durable-mission runner (logical): same-agent repair, crash/resume, workspace-global fencing, invariant cleanup, cancellation/read-only (${(performance.now() - started).toFixed(1)}ms)`);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-})().catch((error) => {
+}
+module.exports = { run };
+if (require.main === module) run().catch((error) => {
   console.error(error?.stack || error);
   process.exitCode = 1;
 });

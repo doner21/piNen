@@ -39,11 +39,15 @@ function testSubstrateStaticRules() {
   assert.match(source, /export class SubagentDetachedError/, "substrate must export SubagentDetachedError");
   assert.match(source, /abortSurvival\?:/, "SpawnSubagentOptions must accept abortSurvival");
   assert.match(source, /detachPromise/, "spawn must race the close promise against detach");
-  // The survival branch must NOT kill the child; the kill must stay in the non-survival branch.
+  // Native workers are observation-only in BOTH branches. Abort may detach
+  // collectors or await natural settlement, never authorize process control.
   const abortHandlerBlock = source.slice(source.indexOf("const abortHandler = () => {"), source.indexOf("const stdoutReader"));
-  const survivalBranch = abortHandlerBlock.slice(0, abortHandlerBlock.indexOf("killedByAbort = true"));
-  assert.doesNotMatch(survivalBranch, /child\.kill/, "survival branch must not kill the child");
-  assert.match(abortHandlerBlock, /killedByAbort = true/, "non-survival kill semantics must be preserved");
+  assert.doesNotMatch(abortHandlerBlock, /child\.kill|process\.kill|killedByAbort\s*=\s*true/);
+  assert.match(abortHandlerBlock, /survival\?\.settleOnAbort/);
+  assert.match(abortHandlerBlock, /detachReject\?\.\(new SubagentDetachedError/);
+  assert.match(abortHandlerBlock, /child\.once\("close"/);
+  assert.match(abortHandlerBlock, /writeJsonPublicationAtomic\(survival\.resultFile, backgroundResult\)/);
+  assert.match(abortHandlerBlock, /native worker left untouched pending natural completion/);
 }
 
 function testShapeWiringStaticRules() {
@@ -184,5 +188,5 @@ async function main() {
 main().catch((error) => {
   console.error("test-abort-resume: FAIL");
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

@@ -5,7 +5,7 @@ require("../../tools/round9-runtime.cjs");
 const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),{syncBuiltinESMExports}=require('node:module');
 const {observeSync,expectedCommand,bindSync,descendants}=require('./round9-command-proof.cjs');
 const parent=process.env.ROUND9_OWNED_RUNTIME;
-if(!parent||!path.isAbsolute(parent)||!parent.includes(path.join('repair-after-review','coordinator','tests')))throw Error('OWNED_COMMAND_PROOF_ROOT_REQUIRED');
+require('../../tools/qualification-roots.cjs').ownedRuntime(parent);
 for(let p=parent;;p=path.dirname(p)){if(fs.lstatSync(p).isSymbolicLink())throw Error('LINKED_COMMAND_PROOF_ROOT');if(path.dirname(p)===p)break;}
 const original=cp.spawnSync,sync=bindSync(original),records=[],observers=[];
 const snapshot=()=>{const r=sync('C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',['-NoProfile','-NonInteractive','-Command',"$r=@(Get-CimInstance Win32_Process | Where-Object {$_.ProcessId -gt 0} | Select-Object @{n='pid';e={[int]$_.ProcessId}},@{n='parentPid';e={[int]$_.ParentProcessId}},@{n='born';e={$_.CreationDate.ToUniversalTime().ToString('o')}}); ConvertTo-Json -Compress -InputObject $r"],{encoding:'utf8',windowsHide:true});const rows=JSON.parse(r.stdout);observers.push({pid:r.pid,identity:rows.find(p=>p.pid===r.pid),descendants:descendants(rows,r.pid),expectedCommand:r.expectedCommand,code:r.status,signal:r.signal,completedAt:r.completedAt});return rows;};

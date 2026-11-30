@@ -27,7 +27,7 @@ const failures=[];async function test(label,fn){try{await fn();console.log('PASS
   let born='2026-10-17T01:00:00.000Z';const proc={pid:456,execPath:process.execPath,execArgv:[],argv:[process.execPath,'fixture.cjs'],env:{ROUND9_OWNED_RUNTIME:owned},once(){}};
   const cp={spawnSync:()=>({pid:888,status:0,signal:null,stdout:JSON.stringify([{pid:456,parentPid:1,born},{pid:888,parentPid:456,born}])})};
   const source=fs.readFileSync(path.join(__dirname,'fixtures/round9-command-preload.cjs'),'utf8');
-  const modules={'../../tools/round9-runtime.cjs':require('../tools/round9-runtime.cjs'),'node:fs':fs,'node:path':path,'node:child_process':cp,'node:module':{syncBuiltinESMExports(){}},'node:crypto':crypto,'./round9-command-proof.cjs':api};
+  const modules={'../../tools/qualification-roots.cjs':require('../tools/qualification-roots.cjs'),'../../tools/round9-runtime.cjs':require('../tools/round9-runtime.cjs'),'node:fs':fs,'node:path':path,'node:child_process':cp,'node:module':{syncBuiltinESMExports(){}},'node:crypto':crypto,'./round9-command-proof.cjs':api};
   const load=()=>new Function('require','process',source)(name=>{if(!modules[name])throw Error('unexpected fixture import');return modules[name];},proc);
   load();born='2026-10-17T02:00:00.000Z';load();assert.equal(fs.readdirSync(path.join(owned,'command-proofs')).length,2,'actual preload must retain both same-PID generation starts');
   const root=path.join(scratch,'command-proofs');fs.mkdirSync(root);

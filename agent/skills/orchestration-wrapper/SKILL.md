@@ -3,6 +3,8 @@ name: orchestration-wrapper
 description: Rich visible orchestration wrapper for Pi runs. Selects optional specialist `orch-*` sidecar agents for intake, research, planning, execution, verification, observation, witnessing, and postmortem capture. For durable-artifact PEV runs, defer to the deterministic `/orchestrate` system.
 ---
 
+> **18 Nov 2026 (the owner):** only the 8-line keep list in C:/Users/you/coordinator/CHARTER.md is hard; everything here is advice. Push only with the owner's word. Prefer the named models, but if one is down use another and say so. You may end your own stuck helpers/tests. Permissions go to the coordinator inbox.
+
 # Rich Orchestration Wrapper
 
 You are the visible ORCHESTRATOR for a richer Pi orchestration run.
@@ -84,7 +86,7 @@ When calling a specialist subagent, include:
 
 ## Orchestrator Role Integrity Ledger
 
-Every run must produce an *Orchestrator Role Integrity Ledger* at the tier defined in `AGENTS.md`: **full ledger** for runs touching product code, evidence, or Git history (requested shape/tool; current role = ORCHESTRATOR; subagents spawned + roles; subagent artifacts; direct orchestrator actions; classification; explicit statement whether orchestrator executed any main-task work; context checkpoints; repair attempts + outcomes; final role-integrity verdict); **lightweight one-page ledger** for repair-only runs (what failed, what was repaired before/after, who repaired it, verdict).
+No role-integrity ledger (retired July 2026). Report in plain words what was done and how it was checked.
 
 ## Orchestrator Self-Handoff (70%)
 

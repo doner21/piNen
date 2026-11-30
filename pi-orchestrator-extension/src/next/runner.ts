@@ -1,9 +1,10 @@
+import { RunAdmissionStore, policyForRun, inspectRunAccounting, type LaunchOutcome } from "../run-admission";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import type { AgentProfile } from "../substrate";
+import { projectLaunchHostFailure, type AgentProfile } from "../substrate";
 import { CommandWorkerAdapter } from "./command-worker";
 import { compileWorkflow, stableStringify } from "./compiler";
 import { FileEventStore, projectRun } from "./event-store";
@@ -63,6 +64,9 @@ export interface OrchestratorNextRunResult {
     workflow: OrchestratorNextWorkflow;
     runDirectory: string;
     eventLog: string;
+    launchOutcome: LaunchOutcome;
+    admission?: ReturnType<typeof inspectRunAccounting>;
+    durableCheckpointRetention?: "available" | "unavailable";
   };
 }
 
@@ -70,6 +74,8 @@ export interface OrchestratorNextInspectResult {
   markdown: string;
   details: {
     action: "inspect";
+    admission: ReturnType<typeof inspectRunAccounting>;
+    launchOutcome?: LaunchOutcome;
     runId: string;
     status: RunProjection["status"];
     workflow: OrchestratorNextWorkflow;
@@ -81,7 +87,13 @@ export interface OrchestratorNextInspectResult {
   };
 }
 
-export type OrchestratorNextResult = OrchestratorNextRunResult | OrchestratorNextInspectResult;
+export interface OrchestratorNextRefusalResult {
+  markdown: string;
+  details: { status: "fail"; runId: string; workflow: OrchestratorNextWorkflow; runDirectory: string; eventLog: string;
+    phaseOutcomesState: "unavailable"; admission: ReturnType<typeof inspectRunAccounting>; launchOutcome?: LaunchOutcome;
+    durableCheckpointRetention: "available" | "unavailable"; hostFailure: ReturnType<typeof projectLaunchHostFailure> };
+}
+export type OrchestratorNextResult = OrchestratorNextRunResult | OrchestratorNextInspectResult | OrchestratorNextRefusalResult;
 
 /** Runnable v2 entry point used by the Pi tool and direct integration tests. */
 export async function runOrchestratorNext(
@@ -124,6 +136,8 @@ export async function runOrchestratorNext(
     runtimePolicy = Object.keys(pinned.runtimePolicy).length
       ? runtimePolicyFor(compiled, dependencies.agents, effectiveAllowLocalModel, effectiveInheritedModel)
       : {};
+    if (["succeeded", "failed", "cancelled"].includes(projectRun(pinned.events).status)) throw new Error("NEXT_TERMINAL_REPLAY_REFUSED");
+    RunAdmissionStore.open(path.dirname(FileEventStore.read(runsRoot, runId).filePath), runId);
     store = FileEventStore.open(runsRoot, runId);
   } else {
     task = String(params.task ?? "").trim();
@@ -144,11 +158,15 @@ export async function runOrchestratorNext(
     }
     compiled = compileWorkflow(source);
     runtimePolicy = runtimePolicyFor(compiled, dependencies.agents, effectiveAllowLocalModel, effectiveInheritedModel);
-    store = FileEventStore.create(runsRoot, runId);
+    store = FileEventStore.create(runsRoot, runId, undefined, policyForRun({ task, maxSubagents: compiled.ir.limits.maxTotalAttempts,
+      maxRetries: Math.max(0, ...compiled.ir.phases.filter(p => p.kind === "agent").map(p => p.retry.maxAttempts - 1 + (p.agent?.fallbacks?.length ?? 0))), preflight: false }));
   }
 
+  const runDirectory = path.dirname(store.filePath);
+  let admission: RunAdmissionStore | undefined;
+  let response: OrchestratorNextRunResult | OrchestratorNextRefusalResult | undefined;
   try {
-    const runDirectory = path.dirname(store.filePath);
+    const owner = admission = RunAdmissionStore.open(runDirectory, runId);
     const pinnedValidator = workflow === "single-writer-pev"
       ? preparePinnedValidator(compiled, cwd, runDirectory, action === "resume")
       : undefined;
@@ -159,6 +177,11 @@ export async function runOrchestratorNext(
       inheritedModel: effectiveInheritedModel,
       onProgress: dependencies.onProgress,
       runDirectory,
+      admission: request => {
+        const wave = compiled.schedule.waves.findIndex(wave => wave.some(phase => phase.id === request.phase.id));
+        if (wave < 0) throw new Error("NEXT_ADMISSION_PHASE_UNKNOWN");
+        return owner.workBatch(`next-wave-${wave}`);
+      },
     });
     const commandAdapter = workflow === "single-writer-pev"
       ? commandAdapterForCompiled(compiled, pinnedValidator!)
@@ -175,20 +198,54 @@ export async function runOrchestratorNext(
       ...(commandAdapter ? { commandAdapter } : {}),
       workspaceManager,
       signal: dependencies.signal,
-      onEvent: (event) => {
-        dependencies.onEvent?.(event);
-        dependencies.onProgress?.(formatEventProgress(event));
+      onHostFailure: error => {
+        owner.fact("host", "NEXT_EVENT_STORE_FAILED", undefined, projectLaunchHostFailure(error));
+        owner.transact({ type: "stop", code: "NEXT_EVENT_STORE_FAILED" });
+      },
+      onEvent: event => {
+        try { dependencies.onEvent?.(event); }
+        catch (error) { owner.fact("host", "NEXT_EVENT_DELIVERY_FAILED", undefined, projectLaunchHostFailure(error)); owner.transact({ type: "stop", code: "NEXT_EVENT_DELIVERY_FAILED" }); }
+        try { dependencies.onProgress?.(formatEventProgress(event)); }
+        catch (error) { owner.fact("host", "NEXT_PROGRESS_DELIVERY_FAILED", undefined, projectLaunchHostFailure(error)); owner.transact({ type: "stop", code: "NEXT_PROGRESS_DELIVERY_FAILED" }); }
       },
     });
+    if (result.status === "fail" && !owner.outcome().stopped) {
+      owner.fact("refusal", "NEXT_WORKFLOW_RESULT_FAILED");
+      owner.transact({ type: "stop", code: "NEXT_WORKFLOW_RESULT_FAILED" });
+    }
+    let launchOutcome = owner.outcome();
+    let durableCheckpointRetention: "available" | "unavailable" = "available";
+    try { store.append({ runId, type: "run.admission.outcome", data: JSON.parse(JSON.stringify({ launchOutcome })) }); }
+    catch (error) { owner.fact("host", "NEXT_OUTCOME_RETENTION_UNAVAILABLE", undefined, projectLaunchHostFailure(error)); owner.transact({ type: "stop", code: "NEXT_OUTCOME_RETENTION_UNAVAILABLE" }); launchOutcome = owner.outcome(); durableCheckpointRetention = "unavailable"; }
     const details: OrchestratorNextRunResult["details"] = {
       ...result,
+      launchOutcome,
+      durableCheckpointRetention,
+      ...(launchOutcome.stopped ? { status: "fail" as const } : {}),
       workflow,
       runDirectory,
       eventLog: store.filePath,
     };
-    return { markdown: renderNextResult(details), details };
+    response = { markdown: renderNextResult(details) + (durableCheckpointRetention === "unavailable" ? "\n\nDurable checkpoint retention unavailable; admission stopped." : ""), details };
+    return response;
+  } catch (error) {
+    if (admission) { admission.fact("host", "NEXT_RUN_HOST_FAILURE", undefined, projectLaunchHostFailure(error)); admission.transact({ type: "stop", code: "NEXT_RUN_HOST_FAILURE" }); }
+    let launchOutcome = admission?.outcome() ?? RunAdmissionStore.retainedOutcome(runDirectory);
+    let durableCheckpointRetention: "available" | "unavailable" = "unavailable";
+    if (launchOutcome && admission) {
+      try { store.append({ runId, type: "run.admission.outcome", data: JSON.parse(JSON.stringify({ launchOutcome, phaseOutcomesState: "unavailable" })) }); durableCheckpointRetention = "available"; }
+      catch { admission!.fact("host", "NEXT_OUTCOME_RETENTION_UNAVAILABLE"); launchOutcome = admission!.outcome(); }
+    }
+    response = { markdown: "# Orchestrator Next: FAIL\n\nHOST refusal; phase outcomes unavailable. Inspect retained physical/model/provider/HOST facts. No successor admitted." + (durableCheckpointRetention === "unavailable" ? " Durable checkpoint retention unavailable." : ""),
+      details: { status: "fail", runId, workflow, runDirectory, eventLog: store.filePath, phaseOutcomesState: "unavailable", admission: inspectRunAccounting(runDirectory), ...(launchOutcome ? { launchOutcome } : {}), durableCheckpointRetention, hostFailure: projectLaunchHostFailure(error) } };
+    return response;
   } finally {
-    store.close();
+    try { store.close(); }
+    catch (error) {
+      if (admission) { admission.fact("host", "NEXT_EVENT_STORE_CLEANUP_FAILED", undefined, projectLaunchHostFailure(error)); admission.transact({ type: "stop", code: "NEXT_EVENT_STORE_CLEANUP_FAILED" }); }
+      if (response) { response.details.status = "fail"; response.details.durableCheckpointRetention = "unavailable"; if (admission) response.details.launchOutcome = admission.outcome(); response.markdown = "# Orchestrator Next: HOST REFUSAL\n\nEvent-store cleanup/retention unavailable; inspect retained facts."; }
+      else throw error;
+    }
   }
 }
 
@@ -201,7 +258,10 @@ async function inspectOrchestratorNext(
   const pinned = loadPinnedRun(runsRoot, runId);
   assertResumeOverridesMatch(params, pinned);
   const view = FileEventStore.read(runsRoot, runId);
-  const projection = projectRun(view.events);
+  let inspectedOutcome: LaunchOutcome | undefined;
+  try { inspectedOutcome = RunAdmissionStore.inspectOutcome(path.dirname(view.filePath)); } catch { /* legacy/unknown stays inspection-only */ }
+  const projection = projectRun(view.events, inspectedOutcome);
+  if (!inspectedOutcome && existsSync(path.join(path.dirname(view.filePath), "admission.json"))) projection.status = "failed";
   const adapter = new PiSubprocessWorkerAdapter({
     agents: dependencies.agents,
     allowLocalModel: params.allowLocalModel ?? false,
@@ -215,8 +275,10 @@ async function inspectOrchestratorNext(
   for (const id of workerIds) workers[id] = await adapter.inspect(id);
   const details: OrchestratorNextInspectResult["details"] = {
     action: "inspect",
+    admission: inspectRunAccounting(path.dirname(view.filePath)),
+    ...(inspectedOutcome ? { launchOutcome: inspectedOutcome } : {}),
     runId,
-    status: projection.status,
+    status: inspectedOutcome?.stopped ? "failed" : projection.status,
     workflow: pinned.workflow,
     workflowHash: pinned.compiled.hash,
     runDirectory: path.dirname(view.filePath),

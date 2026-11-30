@@ -52,6 +52,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { activeGraph } from "./active-tool-patches.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -347,7 +348,6 @@ function runPatcherCheck() {
       [PATCHER_SCRIPT, "check"],
       {
         encoding: "utf8",
-        timeout: 30_000,
         env: process.env,
         windowsHide: true,
       }
@@ -602,11 +602,7 @@ function verifyPiCoreStructure() {
       console.log(`  [WARN] Active CLI entrypoint is ${cliEntry ?? "unknown"}, not dist/bundle/cli.js`);
     } else {
       ok("Active Pi CLI entrypoint: dist/bundle/cli.js");
-      const chunksDir = path.join(piRoot, "dist", "bundle", "chunks");
-      const chunkText = fs.readdirSync(chunksDir)
-        .filter((name) => name.endsWith(".js"))
-        .map((name) => fs.readFileSync(path.join(chunksDir, name), "utf8"))
-        .join("\n");
+      const chunkText = [...activeGraph(piRoot).values()].join("\n");
       if (!chunkText.includes("expandPromptTemplates")) {
         allOk = fail("Bundled CLI exposes expandPromptTemplates command dispatch");
       } else {
@@ -730,7 +726,7 @@ function main() {
 // Run when invoked directly
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   const code = main();
-  process.exit(code);
+  process.exitCode = code;
 }
 
 export { main };

@@ -241,5 +241,5 @@ async function testVerifyOnlyEffects() {
   console.log("test-guard-decisions: all scenarios passed");
 })().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

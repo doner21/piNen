@@ -360,4 +360,4 @@ async function run() {
   console.log("PASS pev-resume: checkpoint round-trip (single+multi-verifier route metadata), resume-from-partial, resume-before-any-phase, per-task executor survivor, multi-planner survivor, multi-verifier survivor, inline wiring");
 }
 
-run().catch((error) => { console.error("test-pev-resume: FAIL"); console.error(error); process.exit(1); });
+run().catch((error) => { console.error("test-pev-resume: FAIL"); console.error(error); process.exitCode = 1; });

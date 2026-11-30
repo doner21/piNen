@@ -1,9 +1,9 @@
-import { promises as fsp } from "node:fs";
+import { promises as fsp, readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 
-export type Phase = "idle" | "polling" | "command-in-flight" | "verifying" | "done" | "failed";
+export type Phase = "idle" | "polling" | "command-in-flight" | "verifying" | "done" | "failed" | "cancelled";
 
 export interface ExecuteEntry {
 	ts: number;
@@ -56,6 +56,100 @@ export interface NewSessionDiagnostics {
 
 const NEW_SESSION_CONFIRMATION = "session_shutdown:new";
 const DIAGNOSTICS_FILE = "agent-new-session-diagnostics.json";
+const REFRESH_DIRECTORY = "agent-new-session-refreshes";
+
+const REPLACEMENT_STAGES = ["before-switch", "preparation", "retirement", "construction", "apply", "setup", "rebind", "with-session"] as const;
+type ReplacementStage = typeof REPLACEMENT_STAGES[number];
+type ReplacementOutcome = "pending" | "fulfilled" | "rejected" | "cancelled";
+type KickoffOutcome = "unobserved" | "not-requested" | "submitted" | "accepted" | "failed";
+interface ReplacementObservation {
+	schemaVersion: 1;
+	requestId: string;
+	sequence: number;
+	stage: ReplacementStage | "host";
+	outcome: ReplacementOutcome;
+	host: ReplacementOutcome;
+	stages: Partial<Record<ReplacementStage, ReplacementOutcome>>;
+	kickoff: KickoffOutcome;
+	actualWork: "unobserved";
+	failure?: "lifecycle-rejected" | "kickoff-rejected";
+}
+
+/** One exact-request bounded snapshot, separate from legacy shutdown diagnostics
+ * and its exclusive receipt. No reset/backfill, payloads, errors or capabilities.
+ * Synchronous best-effort persistence is intentional: a host failure notification
+ * must land BEFORE fatal presentation can terminate the process. No observer
+ * promise or write failure is awaited/allowed to control the lifecycle.
+ */
+export function createReplacementObservation(requestId: string, hasKickoff: boolean) {
+	const row: ReplacementObservation = {
+		schemaVersion: 1, requestId, sequence: 0, stage: "host", outcome: "pending", host: "pending",
+		stages: {}, kickoff: hasKickoff ? "unobserved" : "not-requested", actualWork: "unobserved",
+	};
+	let rank = -1;
+	let started = false;
+	let terminalStage: "rejected" | "cancelled" | undefined;
+	// Private continuity, established only AFTER this closure's successful write.
+	// Neither a larger local counter nor matching recovered facts confer ownership.
+	let persistedBytes: string | undefined;
+	const persist = () => {
+		if (requestId.length > 96 || !/^new-\d+-[a-z0-9-]{0,64}$/i.test(requestId)) return;
+		let tmp: string | undefined;
+		try {
+			const dir = resolve(dirname(resolveCanonicalNewSessionDiagnosticsPath()), "agent-new-session-outcomes");
+			const file = resolve(dir, `${requestId}.json`);
+			try {
+				// Refuse ALL competing/recovered snapshots, including identical facts
+				// and missing stages. Never merge/adopt another recorder's progress.
+				const previous = readFileSync(file, "utf8");
+				if (persistedBytes === undefined || previous !== persistedBytes) return;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code !== "ENOENT" || persistedBytes !== undefined) return;
+			}
+			mkdirSync(dir, { recursive: true });
+			tmp = resolve(dir, `.outcome-${randomUUID()}.tmp`);
+			const bytes = `${JSON.stringify(row)}\n`;
+			writeFileSync(tmp, bytes, { encoding: "utf8", flag: "wx" });
+			renameSync(tmp, file);
+			tmp = undefined;
+			persistedBytes = bytes;
+		} catch { /* unavailable evidence, not success or a new fatal error */ }
+		finally { if (tmp) { try { unlinkSync(tmp); } catch { /* best effort */ } } }
+	};
+	const onProgress = (event: { readonly stage: ReplacementStage | "host"; readonly outcome: ReplacementOutcome }) => {
+		// Explicit allowlists, never spread or stringify caller values.
+		const { stage, outcome } = event;
+		if (!["pending", "fulfilled", "rejected", "cancelled"].includes(outcome) || row.host !== "pending") return;
+		if (stage === "host") {
+			if ((outcome === "pending" && started) || (terminalStage && outcome !== terminalStage)) return;
+			started = true;
+			row.host = outcome;
+		} else {
+			const next = REPLACEMENT_STAGES.indexOf(stage);
+			if (!started || terminalStage || next < 0 || next < rank || row.stages[stage] === outcome ||
+				(row.stages[stage] && row.stages[stage] !== "pending")) return;
+			rank = next;
+			row.stages[stage] = outcome;
+			if (outcome === "rejected" || outcome === "cancelled") terminalStage = outcome;
+		}
+		row.stage = stage;
+		row.outcome = outcome;
+		if (outcome === "rejected") row.failure = "lifecycle-rejected";
+		row.sequence++;
+		persist();
+	};
+	const kickoff = (outcome: "submitted" | "accepted" | "failed") => {
+		if (!["submitted", "accepted", "failed"].includes(outcome) || !hasKickoff || !started || row.kickoff === "failed" ||
+			(outcome === "submitted" && (row.kickoff !== "unobserved" || row.host !== "pending")) ||
+			(outcome === "accepted" && row.kickoff !== "submitted") ||
+			(outcome === "failed" && row.kickoff !== "submitted" && row.kickoff !== "accepted")) return;
+		row.kickoff = outcome;
+		if (outcome === "failed") row.failure = "kickoff-rejected";
+		row.sequence++;
+		persist();
+	};
+	return { onProgress, kickoff };
+}
 
 export interface WriteDiagnosticsOptions {
 	/** Start a new request generation instead of inheriting terminal state. */
@@ -132,11 +226,56 @@ export function writeDiagnostics(
 	return operation;
 }
 
+/** One exclusive, single-line file per confirmed request: O(1) bookkeeping,
+ * including after reload and for stale confirmations. Never infer a row from
+ * inherited/recovered diagnostics. No persistence flag is added to diagnostics.
+ * This is not a transaction or an fsync guarantee: a crash/partial write can
+ * leave an incomplete file which exclusivity deliberately does not overwrite.
+ */
+async function recordConfirmedRefresh(
+	patch: Partial<NewSessionDiagnostics>,
+	cwd: string,
+): Promise<void> {
+	if (
+		patch.newSessionConfirmed !== true ||
+		patch.confirmedBy !== NEW_SESSION_CONFIRMATION ||
+		(patch.requestId?.length ?? 0) > 96 ||
+		!/^new-\d+-[a-z0-9-]{0,64}$/i.test(patch.requestId ?? "") ||
+		!Number.isSafeInteger(patch.confirmedAt) || patch.confirmedAt! <= 0
+	) return;
+	const recordCwd = patch.cwd ?? cwd;
+	if (typeof recordCwd !== "string" || !recordCwd || recordCwd.length > 4096) return;
+	try {
+		const dir = resolve(dirname(resolveCanonicalNewSessionDiagnosticsPath()), REFRESH_DIRECTORY);
+		await fsp.mkdir(dir, { recursive: true });
+		// Construct the allowlist explicitly; never spread diagnostic payloads.
+		const row = {
+			schemaVersion: 1,
+			requestId: patch.requestId,
+			confirmedAt: patch.confirmedAt,
+			cwd: recordCwd,
+			outcome: "confirmed",
+			confirmedBy: NEW_SESSION_CONFIRMATION,
+		};
+		await fsp.writeFile(resolve(dir, `${patch.requestId}.jsonl`), `${JSON.stringify(row)}\n`, {
+			encoding: "utf8", flag: "wx",
+		});
+	} catch (error) {
+		// EEXIST means leave the first observation untouched, not a claim that
+		// its bytes are complete. All other failures stay nonfatal and private.
+		if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+			try { process.stderr.write("[agent-new-session] refresh record not persisted\n"); }
+			catch { /* Even warning delivery must remain nonfatal. */ }
+		}
+	}
+}
+
 async function writeDiagnosticsOnce(
 	patch: Partial<NewSessionDiagnostics> & { attempts?: number; cwd?: string; executeCommandAvailable?: boolean },
 	cwd: string,
 	options: WriteDiagnosticsOptions,
 ): Promise<void> {
+	await recordConfirmedRefresh(patch, cwd);
 	let tmpPath: string | undefined;
 	try {
 		const diagPath = resolveCanonicalNewSessionDiagnosticsPath();
@@ -165,17 +304,14 @@ async function writeDiagnosticsOnce(
 		);
 		const patchEpoch = requestEpoch(patch.requestId);
 		const existingEpoch = requestEpoch(existing.requestId);
-		const staleDifferentRequest =
-			differentRequest &&
-			!options.resetForRequest &&
-			patchEpoch !== undefined &&
-			existingEpoch !== undefined &&
-			patchEpoch < existingEpoch;
 		const newerDifferentRequest =
 			differentRequest &&
 			patchEpoch !== undefined &&
 			existingEpoch !== undefined &&
 			patchEpoch > existingEpoch;
+		// Explicit starts establish the generation even when two IDs share a
+		// millisecond. A mismatched late update cannot confirm that generation.
+		const staleDifferentRequest = differentRequest && !options.resetForRequest && !newerDifferentRequest;
 		const resetForRequest = options.resetForRequest || newerDifferentRequest;
 
 		let merged: NewSessionDiagnostics;

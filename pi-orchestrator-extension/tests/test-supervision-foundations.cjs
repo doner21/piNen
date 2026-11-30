@@ -239,5 +239,5 @@ function testHistoricalRunStateBackwardCompatibilityAndBinding() {
   console.log("test-supervision-foundations: all scenarios passed");
 })().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

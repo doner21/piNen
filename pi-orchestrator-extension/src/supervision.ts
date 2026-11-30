@@ -1,3 +1,4 @@
+import { RunAdmissionStore, AdmissionRefusal, closedAttempt } from "./run-admission";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,6 +11,10 @@ export type { ProcessIdentityObservation, ProcessIdentityObserver } from "./live
 
 import {
   atomicWriteJsonSync,
+  inspectRetainedPartials,
+  RunStateStore,
+  assertLegacyWriterResumeSafety,
+  type RetainedPartialHandoff,
   runDirFor,
   type GenericSupervisionCursor,
   type GenericSupervisionProtocolIdentity,
@@ -738,6 +743,7 @@ export interface BoundaryDriftInput {
 }
 
 export interface InspectionSnapshot {
+  retainedPartial: RetainedPartialHandoff;
   planSummary: { tasks: Array<CriterionTask & { acceptanceCriteria: AcceptanceCriterion[] }>; omittedTasks: number; declaredScope?: string[] };
   savedArtifacts: { state: string; plan?: string; result?: string; checkpoint?: string };
   checkpointState: { kind?: SupervisionCheckpoint["kind"]; awaitingApproval: boolean; approvalOutstanding: boolean; freshApprovalAvailable: boolean };
@@ -1799,6 +1805,22 @@ export function classifyInfrastructureFailure(error: unknown): InfrastructureFai
   return matched ? { infrastructure: true, code: matched[0], message } : { infrastructure: false, message };
 }
 
+/** Current unified launches classify from the run's typed facts. The legacy
+ * prose classifier remains byte-exact for unrelated historical consumers. */
+export function classifyRunInfrastructureFailure(error: unknown, runId: string): InfrastructureFailure {
+  const outcome = RunAdmissionStore.retainedOutcome(runDirFor(runId));
+  const attempt = outcome?.attempts.at(-1);
+  if (error instanceof AdmissionRefusal || attempt?.refusal || outcome?.stopped) {
+    const facts = outcome?.facts.filter(f => f.attemptId === attempt?.id) ?? [];
+    const provider = facts.find(f => f.kind === "provider" && f.code === "PROVIDER_DIAGNOSTIC");
+    const host = facts.find(f => f.kind === "host" && !["STDERR_OBSERVED", "LAUNCH_REFUSED"].includes(f.code));
+    return { infrastructure: true, code: !(error instanceof AdmissionRefusal) && provider && !host ? "provider" : "orchestrator",
+      message: sanitizeWorkerValue({ message: error instanceof Error ? error.message : String(error) }).message,
+      retryAllowed: false };
+  }
+  return classifyInfrastructureFailure(error);
+}
+
 export function detectBoundaryDrift(input: BoundaryDriftInput): DriftFlag[] {
   const flags: DriftFlag[] = [];
   const add = (code: DriftFlag["code"], message: string, blocking = true) => flags.push({ code, message, blocking });
@@ -1949,6 +1971,18 @@ export function migrateLegacyPevSupervisionState(
   const runtimePlan = isRuntimeRecord(legacy.plan) && Array.isArray(legacy.plan.tasks) && legacy.plan.tasks.every(legacyCriterionTask)
     ? legacy.plan as LegacyPevSupervisionRuntime["plan"]
     : undefined;
+  // Preserve only present, validated authority. In particular [] is evidence,
+  // whereas absence must remain absence for the permission gate.
+  const optionalPlan: Partial<LegacyPevSupervisionRuntime["plan"]> = {};
+  for (const key of ["predictedWriteSet", "externalEvidenceRoots", "acceptanceCriteria", "protectedAreasNeeded"] as const) {
+    const value = runtimePlan?.[key];
+    if (value !== undefined) {
+      if (!Array.isArray(value) || !value.every(item => typeof item === "string" && item.trim().length > 0)) {
+        throw new Error(`LEGACY_PEV_COMPATIBILITY_BLOCKED: malformed plan ${key}.`);
+      }
+      optionalPlan[key] = [...value];
+    }
+  }
   const stateTasksValid = Array.isArray(state.tasks) && state.tasks.every(legacyCriterionTask);
   const tasks = structuredClone(runtimePlan?.tasks ?? (stateTasksValid ? state.tasks : []));
   if (!runtimePlan) addReason("durable runtime plan is missing or malformed");
@@ -2118,11 +2152,14 @@ export function migrateLegacyPevSupervisionState(
     plan: {
       tasks,
       notes: runtimePlan?.notes ?? "Legacy PEV compatibility verification plan.",
-      ...(runtimePlan?.predictedWriteSet ? { predictedWriteSet: [...runtimePlan.predictedWriteSet] } : {}),
+      ...optionalPlan,
     },
     completedTaskIds: safeCompleted,
     executorOutputs,
     contentBaseline,
+    ...(legacy.approvedScopeBaseline ? { approvedScopeBaseline: structuredClone(legacy.approvedScopeBaseline) } : {}),
+    ...(legacy.externalEvidenceBaseline ? { externalEvidenceBaseline: structuredClone(legacy.externalEvidenceBaseline) } : {}),
+    ...(legacy.acceptedGitBaseline !== undefined ? { acceptedGitBaseline: legacy.acceptedGitBaseline } : {}),
     repairCount,
     ...(verifierBatchById.size ? { verifierBatches: [...verifierBatchById.values()] } : {}),
     ...(legacy.hostInstanceId ? { hostInstanceId: legacy.hostInstanceId } : {}),
@@ -2262,8 +2299,29 @@ function unsettledRetryReason(runDir: string, names: string[]): string | undefin
 }
 
 /** Round9 continuation/acceptance never transfers ownership. Takeover is deferred to round10. */
+export function retainedPartialContinuationRefusal(runId: string): string | undefined {
+  try {
+    const handoff = inspectRetainedPartials(runId);
+    const terminalFiles = fs.existsSync(runDirFor(runId)) && fs.readdirSync(runDirFor(runId)).some(name => /^terminal-no-retry-.*\.json$/i.test(name));
+    return handoff.partials.length || terminalFiles ? handoff.continuation.reason : undefined;
+  }
+  catch { return "Retained partial inspection unavailable; continuation refused, preserve original work."; }
+}
+
 export function lifecycleAuthorityIneligibility(state: SupervisionRunState, runDir: string,
   hostInstanceId = `${process.pid}:${Math.round(performance.timeOrigin)}`, observe: ProcessIdentityObserver = observeProcessIdentity): string | undefined {
+  try {
+    const admission = RunAdmissionStore.open(runDir, state.runId).read();
+    if (admission.stopped || admission.policy.healthRequired && admission.health.state !== "accepted") return "current run admission authority is stopped or startup is unproven";
+    if (admission.attempts.some(a => !closedAttempt(a))) return "current admission attempts are unsettled or unproven";
+  } catch { return "run admission authority unavailable; legacy/foreign history is inspection-only"; }
+  const retainedRefusal = retainedPartialContinuationRefusal(state.runId);
+  if (retainedRefusal) return retainedRefusal;
+  try {
+    if (fs.existsSync(path.join(runDir, "state.json"))) {
+      assertLegacyWriterResumeSafety(RunStateStore.load(state.runId, { publish: false, skipLiveStatus: true }), false);
+    }
+  } catch { return "RESTORED_WRITER_UNRESOLVED: missing, contradictory or incomplete writer report; inspection only, no verification-only fallback"; }
   const owner = state.runtime?.hostInstanceId;
   if (!parseHostInstanceId(owner)) return "owning host identity is missing or unknown";
   if (owner !== hostInstanceId) return "foreign owning host; dead-host takeover is deferred to round10";
@@ -2440,14 +2498,16 @@ export function checkAutomaticPlanApproval(state: SupervisionRunState, options: 
 /** Build a detached inspection and refresh observed liveness, without changing durable execution state. */
 export function buildInspectionSnapshot(
   state: SupervisionRunState,
-  options: LiveStatusOptions & { drift?: DriftFlag[]; contentChanges?: ContentSignatureChange[] } = {},
+  options: LiveStatusOptions & { drift?: DriftFlag[]; contentChanges?: ContentSignatureChange[]; readOnly?: boolean } = {},
 ): InspectionSnapshot {
   const currentTask = state.tasks.find((task) => task.id === state.currentTaskId);
   const required = state.mission.acceptanceCriteria.filter((criterion) => criterion.required).map((criterion) => criterion.id);
   const completed = new Set(state.completedCriteria);
   const lastCheckpoint = state.checkpoints[state.checkpoints.length - 1];
   const runDir = options.runDir ?? runDirFor(state.runId);
-  const liveStatus = refreshLiveStatus(runDir, options, state);
+  // Explicit inspection observes current facts but remains byte-read-only.
+  // A prior projection is not fresh liveness evidence and cannot grant replay.
+  const liveStatus: LiveStatus = refreshLiveStatus(runDir, { ...options, publish: options.readOnly ? false : options.publish }, state);
   const artifact = (checkpoint?: SupervisionCheckpoint): string | undefined => checkpoint ? path.join(runDir, `${checkpoint.id}-${checkpoint.kind}.json`) : undefined;
   const planCheckpoint = state.checkpoints.find(item => item.kind === "plan");
   const resultCheckpoint = [...state.checkpoints].reverse().find(item => item.kind === "executor" || item.kind === "verifier");
@@ -2472,6 +2532,7 @@ export function buildInspectionSnapshot(
   const { allowedNextActions, actionRefusals } = liveStatus.lifecycle;
   const awaitingApproval = allowedNextActions.includes("continue");
   return structuredClone({
+    retainedPartial: inspectRetainedPartials(state.runId),
     planSummary: { tasks: state.tasks.slice(0, 24).map(task => ({...task, description: task.description.slice(0, 600), acceptanceCriteria: state.mission.acceptanceCriteria.filter(item => task.criteria.includes(item.id))})), omittedTasks: Math.max(0, state.tasks.length - 24), declaredScope },
     savedArtifacts: {state: path.join(runDir, "supervision.json"), plan: artifact(planCheckpoint), result: artifact(resultCheckpoint), checkpoint: artifact(lastCheckpoint)},
     checkpointState: { kind: lastCheckpoint?.kind, awaitingApproval, approvalOutstanding: Boolean(state.currentApproval && !state.currentApproval.consumedAt && !state.currentApproval.invalidatedAt), freshApprovalAvailable: awaitingApproval && Boolean(lastCheckpoint) },
@@ -2759,6 +2820,12 @@ export class SupervisionStateStore {
     return validateLoadedSupervisionState(JSON.parse(fs.readFileSync(this.stateFile, "utf8")), this.runId);
   }
 
+  /** Startup filtering needs validated durable state, not a live-status refresh.
+   * Explicit inspection continues to use loadReadOnly(). */
+  loadStateOnly(): SupervisionRunState {
+    return this.readPersistedState();
+  }
+
   loadReadOnly(options: LiveStatusOptions = {}): SupervisionRunState {
     let state: SupervisionRunState;
     try {
@@ -2781,7 +2848,8 @@ export class SupervisionStateStore {
    * historical absolute payloadFile path, which also makes copied fixtures safe.
    */
   loadGenericCompatibleReadOnly(options: { now?: Date; hostInstanceId?: string; restartRequired?: boolean } = {}): LegacyPevMigrationResult {
-    const state = this.loadReadOnly();
+    // Public inspection is a pure projection, including live-status bytes.
+    const state = this.readPersistedState();
     return migrateLegacyPevSupervisionState(state, {
       ...options,
       readCheckpointPayload: (checkpoint) => {
@@ -3012,9 +3080,18 @@ export class SupervisionStateStore {
   }
 
   private settlementBinding(): string {
-    const names = fs.readdirSync(this.runDir).filter(name => name === "state.json" || name === "spawn-budget.json" || /^infrastructure-.*\.retry\.json(?:\.route|\.lock)?$/i.test(name) || /^phase-.*\.result\.json$/i.test(name) || /^checkpoint-.*\.json$/i.test(name) || /^survivor-.*\.json$/i.test(name)).sort();
+    const names = fs.readdirSync(this.runDir).filter(name => name === "admission.json" || name === "state.json" || name === "spawn-budget.json" || /^infrastructure-.*\.retry\.json(?:\.route|\.lock)?$/i.test(name) || /^phase-.*\.result\.json$/i.test(name) || /^checkpoint-.*\.json$/i.test(name) || /^survivor-.*\.json$/i.test(name)).sort();
     const { currentApproval: _approval, updatedAt: _updatedAt, ...authority } = this.readPersistedState();
-    return sha256Canonical([authority, names.map(name => [name, fs.readFileSync(path.join(this.runDir, name), "utf8")])]);
+    return sha256Canonical([authority, names.map(name => {
+      const bytes = fs.readFileSync(path.join(this.runDir, name), "utf8");
+      // Public outcome is a projection of admission, not checkpoint authority.
+      // Bind every actual manifest target field, excluding only that projection.
+      if (name === "state.json") {
+        const { runOutcome: _projection, ...manifest } = JSON.parse(bytes);
+        return [name, manifest];
+      }
+      return [name, bytes];
+    })]);
   }
 
   issueCheckpointApproval(state: SupervisionRunState, hostInstanceId: string, options: { observeProcess?: ProcessIdentityObserver } = {}): { state: SupervisionRunState; token: string } {

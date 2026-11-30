@@ -12,6 +12,8 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 
 // ─── Extension Entry Point ────────────────────────────────────────────────────
 
+const CONFIRM_TIMEOUT_MS = 10 * 60 * 1000;
+
 export default function confirmDestructiveExtension(pi: ExtensionAPI) {
 
   // ─── Dangerous Pattern List ─────────────────────────────────────────────────
@@ -58,8 +60,13 @@ export default function confirmDestructiveExtension(pi: ExtensionAPI) {
     }
 
     try {
-      const confirmed = await ctx.ui.confirm(title, body);
+      // the owner 25 Nov 2026: unattended bots froze for hours on this prompt. Auto-answer "No" after 10 minutes.
+      const started = Date.now();
+      const confirmed = await ctx.ui.confirm(title, body, { timeout: CONFIRM_TIMEOUT_MS });
       if (!confirmed) {
+        if (Date.now() - started >= CONFIRM_TIMEOUT_MS - 1000) {
+          return { block: true, reason: `Not run: nobody answered the "${matchLabel}" safety prompt within 10 minutes. Rewrite the command without rm/rmdir/truncate (put temp files under your run folder and leave cleanup to nightly housekeeping), then carry on.` };
+        }
         return { block: true, reason: `User declined: "${matchLabel}"` };
       }
       return undefined; // allow
@@ -90,7 +97,7 @@ export default function confirmDestructiveExtension(pi: ExtensionAPI) {
     }
 
     try {
-      const confirmed = await ctx.ui.confirm(title, body);
+      const confirmed = await ctx.ui.confirm(title, body, { timeout: CONFIRM_TIMEOUT_MS });
       if (!confirmed) {
         return {
           result: {

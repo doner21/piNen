@@ -41,10 +41,11 @@ async function runPev(params) {
   const logPath = path.join(tmp, "log.jsonl");
   const agentDir = path.join(tmp, "agent");
   fs.mkdirSync(agentDir);
-  fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({
+  require('./fixtures/round10-ordinary-safety.cjs').privateSettings(agentDir, {
     defaultProvider: "fixture-default-provider",
     defaultModel: "fixture-default-model",
-  }));
+  });
+  const previousEnv = Object.fromEntries(['PI_CLI_PATH', 'FAKE_PI_LOG', 'PI_CODING_AGENT_DIR'].map(key => [key, process.env[key]]));
   process.env.PI_CLI_PATH = path.join(__dirname, "fake-pi.cjs");
   process.env.FAKE_PI_LOG = logPath;
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -60,9 +61,9 @@ async function runPev(params) {
       : [];
     return { result, calls };
   } finally {
-    delete process.env.PI_CLI_PATH;
-    delete process.env.FAKE_PI_LOG;
-    delete process.env.PI_CODING_AGENT_DIR;
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
@@ -242,4 +243,4 @@ async function run() {
   console.log("PASS nl-route-hardening: prose + structured (worded/slash/greedy) decoys never route, explicit params win (incl. provider-only/model-only), known aliases still route");
 }
 
-run().catch((error) => { console.error("test-nl-route-hardening: FAIL"); console.error(error); process.exit(1); });
+run().catch((error) => { console.error("test-nl-route-hardening: FAIL"); console.error(error); process.exitCode = 1; });

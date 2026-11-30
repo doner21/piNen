@@ -28,7 +28,7 @@ import {
   truncateWithNotice,
   type SubagentResult,
 } from "./substrate";
-import { RunStateStore, collectSurvivorResult, type LoadedRunState } from "./run-state";
+import { RunStateStore, collectSurvivorResult, assertLegacyWriterResumeSafety, type LoadedRunState } from "./run-state";
 import {
   GENERIC_EXECUTOR_SHAPE_EXECUTION,
   GENERIC_SHAPE_ADAPTER_ID,
@@ -423,7 +423,10 @@ export async function runDynamicWorkflow(
   const workflow = assertResolvedWorkflowIntegrity(resolved);
   if (context.params.task.trim() === "SHAPE_CANARY") return runDynamicWorkflowCanary(resolved);
 
-  if (context.resumeState) validateDynamicResumeState(workflow, context.resumeState, context.runId);
+  if (context.resumeState) {
+    assertLegacyWriterResumeSafety(context.resumeState);
+    validateDynamicResumeState(workflow, context.resumeState, context.runId);
+  }
   const runId = context.runId ?? `orc-${Date.now().toString(36)}-dynamic`;
   const phaseNames = phaseCheckpointNames(workflow);
   const store = context.resumeState
@@ -437,7 +440,7 @@ export async function runDynamicWorkflow(
         cloneProvenance(resolved.provenance) as unknown as Record<string, unknown>,
       );
   const phaseStateByName = new Map((context.resumeState?.state.phases ?? []).map((entry) => [entry.name, entry]));
-  const spawnGuard = new SpawnGuard(Math.min(workflow.maxSubagents, context.params.maxSubagents));
+  const spawnGuard = new SpawnGuard(context.admission, Math.min(workflow.maxSubagents, context.params.maxSubagents));
   const concurrency = Math.max(1, Math.min(workflow.maxConcurrency, context.params.concurrency, DYNAMIC_WORKFLOW_LIMITS.MAX_CONCURRENCY));
   const outputs = new Map<string, SubagentResult>();
   const orderedOutputs: Array<{ iteration: number; phaseId: string; result: SubagentResult; restored: boolean }> = [];
@@ -471,14 +474,14 @@ export async function runDynamicWorkflow(
         }
         if (restored) return { phase, result: restored, restored: true };
 
-        const spawnNumber = spawnGuard.reserve();
+        const spawnNumber = spawnGuard.spawned;
         const route = resolvePhaseRoute(phase.route, context);
         emit(`${workflow.name}: iteration ${iteration}/${workflow.maxIterations}, phase ${phase.id} spawning ${phase.agentName} (${spawnNumber}/${spawnGuard.cap}).`);
         try {
           const result = await spawnSubagent(
             phase.agentName,
             buildPhasePrompt(workflow, phase, context.params.task, outputs, iteration),
-            {
+            { admission: spawnGuard.batch(`${iteration}:${waves.indexOf(wave)}`, `${iteration}:${phase.id}`), admissionScope: spawnGuard, 
               agents: context.agents,
               cwd: context.params.cwd,
               allowLocalModel: context.params.allowLocalModel,
@@ -577,7 +580,11 @@ function validateRoute(value: unknown, phaseIndex: number): DynamicWorkflowRoute
   return { role: role as DynamicRouteRole, ...(provider ? { provider } : {}), ...(model ? { model } : {}) };
 }
 
-function resolvePhaseRoute(route: DynamicWorkflowRoute, context: OrchestrationShapeContext): {
+export function dynamicWorkflowHealthRoutes(resolved: ResolvedDynamicWorkflow, context: Pick<OrchestrationShapeContext, "params" | "inheritedModel">) {
+  return resolved.workflow.phases.map(phase => ({ role: phase.role, agentName: phase.agentName, ...resolvePhaseRoute(phase.route, context) }));
+}
+
+function resolvePhaseRoute(route: DynamicWorkflowRoute, context: Pick<OrchestrationShapeContext, "params" | "inheritedModel">): {
   inheritedModel?: { provider?: string; model?: string };
   modelOverride?: { provider?: string; model?: string };
 } {

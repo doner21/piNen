@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 const fs = require("node:fs");
 const path = require("node:path");
-const { execFileSync, spawnSync } = require("node:child_process");
+const { spawnSync } = require("node:child_process");
+
+function main() {
 
 function resolvePackageFile(request) {
   try {
@@ -12,8 +14,11 @@ function resolvePackageFile(request) {
 }
 
 const projectRoot = path.resolve(__dirname, "..");
-const tsconfigPath = path.join(projectRoot, "tsconfig.next.json");
-const tsconfig = JSON.parse(fs.readFileSync(tsconfigPath, "utf8"));
+const qualificationFile = path.resolve(projectRoot, "../../qualification-roots.json");
+if (fs.existsSync(qualificationFile)) require("../tools/qualification-roots.cjs");
+const tsconfigPath = fs.existsSync(qualificationFile)
+  ? path.resolve(projectRoot, "../../product-typecheck.json") : path.join(projectRoot, "tsconfig.next.json");
+const tsconfig = JSON.parse(fs.readFileSync(path.join(projectRoot, "tsconfig.next.json"), "utf8"));
 const includes = Array.isArray(tsconfig.include) ? tsconfig.include : [];
 for (const required of [
   "src/next/**/*.ts",
@@ -27,14 +32,14 @@ for (const required of [
 ]) {
   if (!includes.includes(required)) {
     console.error(`typecheck-next: tsconfig.next.json must include ${required}`);
-    process.exit(1);
+    return 1;
   }
 }
 
 const tsc = resolvePackageFile("typescript/lib/tsc.js");
 if (!tsc) {
   console.error("typecheck-next: TypeScript is unavailable; run npm install in pi-orchestrator-extension");
-  process.exit(2);
+  return 2;
 }
 
 let nodeTypes = resolvePackageFile("@types/node/package.json");
@@ -42,17 +47,11 @@ if (!nodeTypes) {
   // Pi package development check: peer dependencies may live beneath the
   // globally installed Pi package rather than this extension checkout.
   try {
-    let globalRoot;
-    if (process.env.npm_execpath && fs.existsSync(process.env.npm_execpath)) {
-      globalRoot = execFileSync(process.execPath, [process.env.npm_execpath, "root", "-g"], {
-        encoding: "utf8",
-        windowsHide: true,
-      }).trim();
-    } else if (process.platform === "win32" && process.env.APPDATA) {
-      globalRoot = path.join(process.env.APPDATA, "npm", "node_modules");
-    } else {
-      globalRoot = execFileSync("npm", ["root", "-g"], { encoding: "utf8", windowsHide: true }).trim();
-    }
+    // No discovery subprocess: qualification resolves supplied dependencies via
+    // the existing runtime hook. Ordinary Windows development has a fixed root.
+    const globalRoot = process.platform === "win32" && process.env.APPDATA
+      ? path.join(process.env.APPDATA, "npm", "node_modules") : undefined;
+    if (!globalRoot) throw Error("TYPECHECK_EXPLICIT_DEPENDENCIES_REQUIRED");
     const candidate = path.join(
       globalRoot,
       "@earendil-works",
@@ -69,7 +68,7 @@ if (!nodeTypes) {
 }
 if (!nodeTypes) {
   console.error("typecheck-next: @types/node is unavailable; run npm install in pi-orchestrator-extension");
-  process.exit(2);
+  return 2;
 }
 
 const typeRoot = path.dirname(path.dirname(nodeTypes));
@@ -84,4 +83,9 @@ const result = spawnSync(process.execPath, [
   stdio: "inherit",
   windowsHide: true,
 });
-process.exit(result.status ?? 1);
+if (result.error || result.signal !== null) return 1;
+return result.status ?? 1;
+}
+
+try { process.exitCode = main(); }
+catch (error) { console.error(error?.stack || error); process.exitCode = 1; }

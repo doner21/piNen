@@ -76,7 +76,14 @@ async function runNaturalLanguageControlsRegression() {
     "Use PT 5.5 for the planner."
   ].join(" ");
 
-  const { result, calls } = await executeWithFakePi(task);
+  // The isolated fixture has no ambient Pi default model. Give the otherwise
+  // unspecified execution/review roles explicit fixture routes; the planner's
+  // NL override and all production preflight/capacity/routing checks still run.
+  const fixtureRoute = { provider: "openai-codex", model: "gpt-5.5" };
+  const { result, calls } = await executeWithFakePi(task, { params: {
+    executorProvider: fixtureRoute.provider, executorModel: fixtureRoute.model,
+    verifierProvider: fixtureRoute.provider, verifierModel: fixtureRoute.model,
+  } });
   const markdown = result.content?.[0]?.text || "";
   const details = result.details;
 
@@ -139,7 +146,32 @@ async function runNaturalLanguageControlsRegression() {
   // Preflight provider health pings (F5 hardening) are 1-token probes, not
   // work subagents — they intentionally carry no intake contract.
   const workCalls = calls.filter((call) => call.agentName !== "preflight");
+  assert.ok(workCalls.length >= 3, "planner, executor work and verifier must really execute after preflight");
+  const executorCalls = workCalls.filter((call) => !["planner", "reviewer"].includes(call.agentName));
+  assert.ok(executorCalls.length > 0, "at least one executor must actually run");
+  for (const call of executorCalls) {
+    assert.equal(call.provider, fixtureRoute.provider, "executed work preserves the explicit fixture route");
+    assert.equal(call.model, fixtureRoute.model, "executed work preserves the explicit fixture model");
+  }
+  assert.ok(calls.some((call) => call.agentName === "preflight"), "production preflight must not be bypassed");
   assert.ok(workCalls.every((call) => call.promptHasIntake), "all work subagent prompts should receive the intake contract");
+  const intake = details.deterministicState.intake;
+  for (const call of workCalls) {
+    assert.ok(call.intakeSnapshot, "executed work must receive the serialized intake");
+    assert.equal(call.intakeSnapshot.originalTask, intake.originalTask, "executed work preserves the original task");
+    // Planner/reviewer use formatIntakeForPrompt; executors use the fuller
+    // promptMinification contract. Do not pretend the disabled shape-only
+    // propagation regressions ran, or require fields absent from the summary.
+    const fields = executorCalls.includes(call)
+      ? ["constraints", "invariants", "successCriteria", "failureCriteria", "executorOutputContract"]
+      : ["constraints", "successCriteria"];
+    for (const field of fields) {
+      // fake-pi records an absent optional output contract as JSON null.
+      const expected = field === "executorOutputContract" ? intake[field] ?? null : intake[field];
+      assert.deepEqual(call.intakeSnapshot[field], expected, `${call.agentName}: intake ${field} survives routing`);
+    }
+  }
+  console.log(`PASS natural-language production preflight -> intake -> routed work -> verifier: ${workCalls.length} actual fake-worker work calls`);
 }
 
 async function runEssentialRoutingContractRegression() {
@@ -342,5 +374,5 @@ async function runRegression() {
 
 runRegression().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

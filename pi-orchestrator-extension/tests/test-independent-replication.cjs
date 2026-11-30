@@ -296,4 +296,4 @@ async function run() {
   console.log("PASS independent-replication: static rules, registry discovery, canary, disjoint⇒PASS+fully-disjoint, identical-executor⇒PASS+narrowed caveat, lane-B verifier FAIL⇒overall FAIL, freeze-mismatch zero-spawn, tamper mid-run⇒FAIL at mid-re-verify, lane-confinement in both executor prompts, resume round-trip");
 }
 
-run().catch((error) => { console.error("test-independent-replication: FAIL"); console.error(error); process.exit(1); });
+run().catch((error) => { console.error("test-independent-replication: FAIL"); console.error(error); process.exitCode = 1; });

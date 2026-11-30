@@ -437,20 +437,13 @@ async function testEmptyVerifierFailsClosed() {
       "fail",
       "shape must fail closed when verifier output is empty/unparseable",
     );
-    assert.ok(
-      result.details.verifierVerdict,
-      "details must include verifier verdict even for empty output",
-    );
-    assert.equal(
-      result.details.verifierVerdict.isFail,
-      true,
-      "empty verifier output must produce fail verdict",
-    );
-    assert.match(
-      result.details.verifierVerdict.reasons[0],
-      /empty/,
-      "empty verifier reasons must mention empty output",
-    );
+    // The substrate now refuses absent terminal reports before the shape can
+    // parse a vote. It must not manufacture a verifier verdict or replay work.
+    assert.equal(result.details.verifierVerdict, undefined);
+    assert.match(result.details.abortReason, /INCOMPLETE: worker stop=stop; final_report=absent/);
+    const calls = fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+    assert.deepEqual(calls.map(call => call.agentName), ['planner', 'coder', 'reviewer'],
+      'empty verifier refuses after exactly one writer, with no retry');
   } finally {
     delete process.env.PI_CLI_PATH;
     delete process.env.FAKE_PI_LOG;
@@ -835,10 +828,10 @@ function testVerifierPromptContainsOrchestrationEvidence() {
   assert.match(source, /COLD_START_BEGIN\/END[\s\S]*TERMINAL_OPEN_BEGIN\/END[\s\S]*RELOAD_BEGIN\/END[\s\S]*NEW_SESSION_BEGIN\/END/);
 
   // Condition 6 must list all 4 lifecycle paths individually.
-  assert.match(source, /Cold start\n/);
-  assert.match(source, /Open-from-Terminal\n/);
-  assert.match(source, /Reload\n/);
-  assert.match(source, /New-session\n/);
+  assert.match(source, /Cold start\r?\n/);
+  assert.match(source, /Open-from-Terminal\r?\n/);
+  assert.match(source, /Reload\r?\n/);
+  assert.match(source, /New-session\r?\n/);
 
   // Each condition 3-9 must specify whether it judges against EXECUTOR OUTPUT or EVIDENCE block.
   assert.match(source, /\(Judge this against the EXECUTOR OUTPUT\.\)/);
@@ -996,5 +989,5 @@ async function run() {
 
 run().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

@@ -39,12 +39,17 @@ const ROOT=path.resolve(__dirname,'..'),load=createRequire(path.join(ROOT,'packa
  now=store.schedules[backup].dueAt+1;runtime.onAgentSettled(ctx);await settle();assert.equal(delivered,4,'backup arrives after the appended wake model turn fails');
  await runtime.onContext(ctx);runtime.onAgentSettled(ctx);await settle();assert.equal(delivered,4,'second path remains bounded');
  // Registered cancellation, not a replacement helper, cancels the matching backup.
- let tool,commands={};const events={};context.register({on:(n,fn)=>events[n]=fn,registerTool:t=>tool=t,registerCommand:(n,c)=>commands[n]=c,sendUserMessage(){}},deps);
+ let tool,commands={};const events={};context.register({events:{on(){}},on:(n,fn)=>events[n]=fn,registerTool:t=>tool=t,registerCommand:(n,c)=>commands[n]=c,sendUserMessage(){}},deps);
  for(const command of [false,true]){
   store=read();store.schedules.first.status='failed';store.schedules[backup].status='pending';fs.writeFileSync(storeFile,JSON.stringify(store));
   if(command)await commands['cancel-schedule'].handler('first',ctx);else await tool.execute('cancel',{action:'cancel',id:'first'},undefined,undefined,ctx);
   assert.equal(read().schedules[backup].status,'cancelled','registered cancellation cancels matching booked successor');
  }
+ // Owner input reserves the current turn even when a wake is already due.
+ seed();const beforeOwner=delivered;runtime.onInput({text:'URGENT owner input',source:'interactive'},ctx);await settle();
+ assert.equal(delivered,beforeOwner,'owner input comes before any due scheduler injection');
+ runtime.onAgentSettled(ctx);await settle();assert.equal(delivered,beforeOwner+1,'the existing settled boundary releases the due wake only after owner input');
+ await runtime.onContext(ctx);
  await runtime.onSessionShutdown();await events.session_shutdown?.({},ctx);
- console.log('PASS production delivery/storage after failed turn, actual backup arrival, session fencing and registered tool/command cancellation; bounded nonrecurrence');
+ console.log('PASS production delivery/storage after failed turn, backup arrival, session fencing, registered cancellation and owner-input-first seam; bounded nonrecurrence');
 })().catch(error=>{console.error('SCHEDULER_DELIVERY_CHECK_FAILED '+String(error.message).slice(0,180));process.exitCode=1;});

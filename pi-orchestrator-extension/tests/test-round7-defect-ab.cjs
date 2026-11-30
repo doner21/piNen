@@ -80,4 +80,4 @@ const createJiti = require(path.join(PI_MODULES, "jiti", "lib", "jiti.cjs"));
     delete process.env.PI_ORCHESTRATOR_RUNS_ROOT;
     fs.rmSync(runsRoot, { recursive: true, force: true });
   }
-})().catch((error) => { console.error(error); process.exit(1); });
+})().catch((error) => { console.error(error); process.exitCode = 1; });

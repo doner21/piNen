@@ -1,10 +1,29 @@
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { Type } from "@sinclair/typebox";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { getPiChildFirstJsonTimeoutMs, isPiJsonProtocolEvent, killOwnedProcessTree, resolvePiChildCommand } from "./lib/pi-child-launch.ts";
+import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { killOwnedProcessTree, resolvePiChildCommand } from "./lib/pi-child-launch.ts";
+import { NO_FORCE_KILL_GUARD_READY_MARKER } from "../../pi-orchestrator-extension/src/worker-execution-constraints.ts";
+import { standardHelperToolingArguments } from "../../pi-orchestrator-extension/src/worker-test-tooling.ts";
+import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
+const publicRequire = createRequire(import.meta.url);
+const startupTiming = publicRequire('../../pi-orchestrator-extension/src/startup-timing.cjs');
+const { observeRuntime, resolveRuntime, sameRuntime, freshnessLine, withFreshness, toolBoundary } = publicRequire("./lib/runtime-freshness.cjs");
+const { createCapture } = publicRequire("./lib/helper-diagnostics.cjs");
+const { createCollector } = publicRequire("./lib/standard-test-operations.cjs");
+const { createTestProgress } = publicRequire("./lib/test-progress.cjs");
+const { scrubWindowsKeys } = publicRequire("./lib/windows-environment.cjs");
+
+// Finite event-source seam: production consumes the real child JSON SDK events;
+// provider-free checks supply only events from the real bound SDK operation.
+export function createStandardTestRetention(binding: any, runtime: any, retain: (value: any) => void) {
+	const collector = createCollector(binding, runtime);
+	return { event: collector.event, finish() { const value = collector.snapshot(); retain(value); return value; } };
+}
+const { sanitizeWorkerText, sanitizeWorkerValue } = publicRequire("../../pi-orchestrator-extension/src/streaming-redactor.cjs");
 
 interface AgentDef {
 	name: string;
@@ -33,39 +52,16 @@ interface ResolvedModelSelection {
 }
 
 interface SubagentOverride {
+	runtime?: { cli: string; sourceRoot: string; reason: string };
 	model?: string;
 	provider?: string;
 	thinkingLevel?: string;
 }
 
-const agentsDir = join(homedir(), ".pi", "agent", "agents");
-const skillsDir = join(homedir(), ".pi", "agent", "skills");
-function resolveCliPath(): string {
-	if (process.env.PI_CLI_PATH && existsSync(process.env.PI_CLI_PATH)) {
-		return process.env.PI_CLI_PATH;
-	}
-	if (process.platform === "win32") {
-		const appData = process.env.APPDATA || join(homedir(), "AppData", "Roaming");
-		const candidates = [
-			join(appData, "npm", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js"),
-			join(appData, "npm", "node_modules", "@mariozechner", "pi-coding-agent", "dist", "cli.js"),
-		];
-		for (const c of candidates) {
-			if (existsSync(c)) return c;
-		}
-	} else {
-		const candidates = [
-			join(homedir(), ".npm-global", "lib", "node_modules", "@mariozechner", "pi-coding-agent", "dist", "cli.js"),
-			"/usr/local/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
-			"/usr/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
-		];
-		for (const c of candidates) {
-			if (existsSync(c)) return c;
-		}
-	}
-	throw new Error(
-		"Pi CLI not found. Set PI_CLI_PATH environment variable to the cli.js path, or ensure pi-coding-agent is installed globally.",
-	);
+const agentsDir = join(getAgentDir(), "agents");
+const skillsDir = join(getAgentDir(), "skills");
+function resolveCliPath(runtime?: SubagentOverride["runtime"]): string {
+	return resolveRuntime(runtime).cli;
 }
 
 const agencyProfiles = {
@@ -88,8 +84,8 @@ const agencyProfiles = {
 
 type AgencyLevel = keyof typeof agencyProfiles;
 
-function ensureCliPath(): string {
-	return resolveCliPath();
+function ensureCliPath(runtime?: SubagentOverride["runtime"]): string {
+	return resolveCliPath(runtime);
 }
 
 function parseFrontmatter(content: string): { data: Record<string, string>; body: string } | null {
@@ -122,7 +118,7 @@ function normalizeTools(raw?: string | string[], agencyLevel?: AgencyLevel): str
 	return [];
 }
 
-function loadJsonAgent(path: string): AgentDef | null {
+function loadJsonAgent(path: string, onError?: (error: unknown) => void): AgentDef | null {
 	try {
 		const raw = JSON.parse(readFileSync(path, "utf-8")) as {
 			name?: string;
@@ -147,12 +143,13 @@ function loadJsonAgent(path: string): AgentDef | null {
 			agencyLevel,
 			sourceFile: path,
 		};
-	} catch {
+	} catch (error) {
+		onError?.(error);
 		return null;
 	}
 }
 
-function loadMarkdownAgent(path: string): AgentDef | null {
+function loadMarkdownAgent(path: string, onError?: (error: unknown) => void): AgentDef | null {
 	try {
 		const parsed = parseFrontmatter(readFileSync(path, "utf-8"));
 		if (!parsed) return null;
@@ -170,35 +167,40 @@ function loadMarkdownAgent(path: string): AgentDef | null {
 			agencyLevel,
 			sourceFile: path,
 		};
-	} catch {
+	} catch (error) {
+		onError?.(error);
 		return null;
 	}
 }
 
-function loadAgents(): AgentDef[] {
+function loadAgents(onError?: (error: unknown) => void): AgentDef[] {
 	if (!existsSync(agentsDir)) return [];
 	const map = new Map<string, AgentDef>();
 	for (const entry of readdirSync(agentsDir)) {
 		const path = join(agentsDir, entry);
 		const agent = entry.endsWith(".json")
-			? loadJsonAgent(path)
+			? loadJsonAgent(path, onError)
 			: entry.endsWith(".md")
-				? loadMarkdownAgent(path)
+				? loadMarkdownAgent(path, onError)
 				: null;
 		if (agent) map.set(agent.name, agent);
 	}
 	return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
+function getAssistantText(message: JsonEventMessage): string {
+	if (message.role !== "assistant" || !Array.isArray(message.content)) return "";
+	return message.content
+		.filter((part) => part?.type === "text" && typeof part.text === "string")
+		.map((part) => part.text)
+		.join("\n")
+		.trim();
+}
+
+// History is for FAILED/partial-work diagnostics only, never successful output.
 function getFinalAssistantText(messages: JsonEventMessage[]): string {
 	for (let i = messages.length - 1; i >= 0; i--) {
-		const msg = messages[i];
-		if (msg.role !== "assistant" || !msg.content) continue;
-		const text = msg.content
-			.filter((part) => part.type === "text" && typeof part.text === "string")
-			.map((part) => part.text)
-			.join("\n")
-			.trim();
+		const text = getAssistantText(messages[i]);
 		if (text) return text;
 	}
 	return "";
@@ -273,6 +275,96 @@ function saveAgent(agent: Omit<AgentDef, "sourceFile">): { filePath: string; age
 	return { filePath, agent: { ...agent, sourceFile: filePath } };
 }
 
+// Shared full production JSON line consumer, including terminal/retry bookkeeping.
+// The ordinary producer and finite provider-free fixture use this same function.
+export function createSubagentLineConsumer(diagnostic?: any, standardTests?: { event: (event: any) => void }, progress?: { event: (event: any) => void }) {
+	const messages: JsonEventMessage[] = [];
+	let agentEnded = false;
+	let terminalAssistant: { text: string; stopReason?: string; errorMessage?: string } | undefined;
+	const assistantFailures: string[] = [];
+	const recoveredFailures: string[] = [];
+	const parseLine = (line: string) => {
+		if (!line.trim()) return;
+		try {
+			const event = JSON.parse(line) as {
+				type?: string;
+				message?: JsonEventMessage;
+				stopReason?: string;
+				errorMessage?: string;
+				error?: { message?: string };
+			};
+			// Authoritative delivery precedes all fallible observation. The collector
+			// owns its exception latch; diagnostic failures cannot skip bookkeeping.
+			standardTests?.event(event);
+			try { progress?.event(event); } catch { /* Observation only; no collector snapshot. */ }
+			try { diagnostic?.event(event); } catch { /* Observation only. */ }
+			// A later run/assistant turn makes every older answer partial work,
+			// not the terminal answer eligible to unlock the next role.
+			if (event.type === "agent_start" || event.type === "message_start" && event.message?.role === "assistant") {
+				terminalAssistant = undefined;
+				try { diagnostic?.resetAssistant(); } catch { /* Observation only. */ }
+				agentEnded = false;
+			}
+			// F3: Track agent_end so post-termination message_end is not
+			// mistaken for a failure (mirrors substrate.ts event-tracking).
+			// WS-BUG fix (§4.1): respect the child's retry lifecycle. When
+			// agent_end carries willRetry=true the child AgentSession is
+			// about to auto-retry the errored turn (agent-session.js
+			// _handlePostAgentRun/_prepareRetry), so this run's latched
+			// failures are transient: park them and keep tracking the next run.
+			if (event.type === "agent_end") {
+				if ((event as { willRetry?: boolean }).willRetry === true) {
+					terminalAssistant = undefined;
+					try { diagnostic?.resetAssistant(); diagnostic?.recoverAssistant(); } catch { /* Observation only. */ }
+					recoveredFailures.push(...assistantFailures);
+					assistantFailures.length = 0;
+					agentEnded = false;
+				} else {
+					agentEnded = true;
+				}
+			}
+
+			// WS-BUG fix (§4.1, belt-and-braces): a successful auto_retry_end
+			// also means earlier latched failures were recovered.
+			if (event.type === "auto_retry_end" && (event as { success?: boolean }).success === true) {
+				try { diagnostic?.recoverAssistant(); } catch { /* Selected completion remains current. */ }
+				recoveredFailures.push(...assistantFailures);
+				assistantFailures.length = 0;
+			}
+
+			if (event.type === "message_end" && event.message) {
+				messages.push(event.message);
+
+				// F3: Extract stopReason / errorMessage from assistant
+				// message_end events before agent_end (mirrors
+				// substrate.ts failure-detection machinery).
+				if (event.message.role === "assistant" && !agentEnded) {
+					terminalAssistant = undefined;
+					const stopReason =
+						event.message.stopReason ??
+						event.stopReason;
+					const errorMessage =
+						event.message.errorMessage ??
+						event.errorMessage ??
+						event.message.error?.message ??
+						event.error?.message;
+					terminalAssistant = { text: getAssistantText(event.message), stopReason, errorMessage };
+					try {
+						diagnostic?.selectAssistant({ ...event.message, stopReason, errorMessage, error: event.message.error ?? event.error });
+					} catch { /* Structured observations cannot alter terminal selection. */ }
+					const normalizedStopReason = typeof stopReason === "string" ? stopReason.toLowerCase() : undefined;
+					if (normalizedStopReason === "error" || normalizedStopReason === "aborted") {
+						assistantFailures.push(`assistant stopReason=${stopReason}`);
+					}
+					if (errorMessage) assistantFailures.push(`assistant errorMessage=${errorMessage}`);
+				}
+			}
+		} catch {}
+	};
+	return { parseLine, messages, assistantFailures, recoveredFailures,
+		get terminalAssistant() { return terminalAssistant; }, get agentEnded() { return agentEnded; } };
+}
+
 async function runSubagent(
 	agent: AgentDef,
 	task: string,
@@ -281,10 +373,61 @@ async function runSubagent(
 	signal?: AbortSignal,
 	allowLocalModel?: boolean,
 	modelOverride?: SubagentOverride,
+	onOwnership?: (inventory: unknown) => void,
+	onRuntime?: (runtime: unknown) => void,
+	diagnostic?: any,
+	standardScope?: { cwd: string; writeSet: string[]; evidenceRoots: string[]; helperCallId: string },
+	onStandardTests?: (value: any) => void,
+	verifyRuntime?: (runtime: any, command?: any) => void,
+	onProgress?: (value: any) => void,
 ): Promise<string> {
-	const cli = ensureCliPath();
-	const command = resolvePiChildCommand(cli);
-	const args: string[] = [...command.argsPrefix, "--mode", "json", "-p", "--no-session"];
+	// Cancellation is caller-owned; startup latency is not a cancellation policy.
+	if (signal?.aborted) throw new Error(`Subagent ${agent.name} aborted`);
+	diagnostic?.setStep("runtime-selection");
+	const cli = ensureCliPath(modelOverride?.runtime);
+	const resolveCommand = () => {
+		// Re-observe actual ambient selection, not only the original CLI path.
+		const selected = verifyRuntime ? resolveRuntime(modelOverride?.runtime) : { cli };
+		if (verifyRuntime) verifyRuntime(selected);
+		const value = resolvePiChildCommand(selected.cli, 'PI_CLI_PATH', { runtimeSelection: modelOverride?.runtime, verifyRuntime });
+		verifyRuntime?.(value.runtimeFreshness, value);
+		return value;
+	};
+	let command = resolveCommand();
+	onRuntime?.(command.runtimeFreshness);
+	if (command.env?.PI_SHARED_LOGIN_DIR) {
+		const { sharedPreflight } = await import("../shared-login/client.mjs");
+		if (verifyRuntime) resolveCommand();
+		diagnostic?.setStep("admission");
+		let readiness = false;
+		try {
+			await sharedPreflight({}, command.env, command.env.PI_SHARED_LOGIN_DIR);
+			readiness = true;
+		} finally {
+			startupTiming.sharedReadinessFinished(agent.name === 'coder' ? 'writer' : agent.name, readiness);
+		}
+		const admitted = resolveCommand();
+		if (admitted.env?.PI_SHARED_LOGIN_DIR !== command.env.PI_SHARED_LOGIN_DIR
+			|| !sameRuntime(admitted.runtimeFreshness, command.runtimeFreshness)
+			|| admitted.command !== command.command || admitted.launchRuntime !== command.launchRuntime) {
+			throw new Error("SUBAGENT_RUNTIME_DRIFT: shared selection or runtime changed during admission; no fallback");
+		}
+		command = admitted;
+		onRuntime?.(command.runtimeFreshness);
+	}
+	const noForceKill = process.env.PI_HEADLESS_COORDINATOR_NO_FORCE_KILL === "1";
+	const standardTests = noForceKill && standardScope ? createStandardTestRetention({ ...standardScope,
+		role: agent.name, sourceRoot: String(command.runtimeFreshness?.sourceRoot) }, command.runtimeFreshness,
+		value => onStandardTests?.(value)) : undefined;
+	standardTests?.finish(); // Also retain an admitted no-invocation on setup failure.
+	const args: string[] = [...command.argsPrefix, "--mode", "json", "-p", "--no-session",
+		"--extension", join(String(command.runtimeFreshness?.sourceRoot), "pi-orchestrator-extension/src/portable-discovery.ts")];
+	if (noForceKill) {
+		args.push("--extension", join(String(command.runtimeFreshness?.sourceRoot), "pi-orchestrator-extension/src/worker-execution-constraints.ts"));
+		if (standardScope) args.push(...standardHelperToolingArguments({ ...standardScope,
+			role: agent.name, sourceRoot: String(command.runtimeFreshness?.sourceRoot) }));
+	}
+	diagnostic?.setStep("model-selection");
 	const { provider, model, thinkingLevel } = resolveModelSelection(agent, ctx, allowLocalModel, modelOverride);
 	if (provider) args.push("--provider", provider);
 	if (model) args.push("--model", model);
@@ -296,161 +439,182 @@ async function runSubagent(
 	}
 	args.push("--append-system-prompt", agent.systemPrompt);
 
-	return await new Promise<string>((resolve, reject) => {
-		const child = spawn(command.command, args, {
-			cwd: cwd || ctx.cwd,
-			env: command.env ?? process.env,
-			stdio: ["pipe", "pipe", "pipe"],
-			shell: command.shell ?? false,
-			windowsHide: true,
-		});
+	const childEnv = { ...(command.env ?? process.env), PI_CLI_PATH: cli, PI_RUNTIME_SOURCE_ROOT: String(command.runtimeFreshness?.sourceRoot) };
+	scrubWindowsKeys(childEnv, ['PI_SESSION_FILE', 'PI_SESSION_ID', 'PI_PROVIDER', 'PI_MODEL', 'PI_REASONING_LEVEL', 'PI_CLI', 'PI_RUNTIME_FREEZE_REASON', 'NODE_OPTIONS', 'NODE_PATH', 'PI_CLI_PATH', 'PI_RUNTIME_SOURCE_ROOT']);
+	Object.assign(childEnv, { PI_CLI_PATH: cli, PI_RUNTIME_SOURCE_ROOT: String(command.runtimeFreshness?.sourceRoot) });
+	if (command.runtimeFreshness?.frozenReason) (childEnv as any).PI_RUNTIME_FREEZE_REASON = command.runtimeFreshness.frozenReason;
+	const options = { cwd: cwd || ctx.cwd, env: childEnv,
+		stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"], shell: command.shell ?? false, windowsHide: true };
+	let ownership: any;
+	diagnostic?.setStep("ownership-load");
+	if (noForceKill) {
+		// Load the SAME admitted source's creation-bound observer/prebuilt. No
+		// ancestry fallback, native build, second engine or cancellation control.
+		const selected = command.runtimeFreshness as any;
+		const makeJiti = createRequire(cli)("jiti");
+		ownership = await makeJiti(cli, { interopDefault: true, fsCache: false, moduleCache: false }).import(join(selected.sourceRoot, "pi-orchestrator-extension/src/worker-ownership.ts"));
+	}
+	// Ordinary L2 is admitted by its registered role/scope guard and the public
+	// runtime/shared binding above, not an invented L3 admission permit. Bind
+	// the actual native tracker to this invocation before releasing creation.
+	if (verifyRuntime) resolveCommand(); // After ownership import, before acquisition/spawn.
+	const launchId = noForceKill ? randomUUID() : undefined;
+	let tracker: any;
+	const progress = noForceKill && standardScope ? createTestProgress({ ...standardScope, role: agent.name }, {
+		helperLaunchId: launchId, getTree: () => tracker?.current(),
+		publish: (value: any) => {
+			const safe = sanitizeWorkerValue(value);
+			if (JSON.stringify(safe) === JSON.stringify(value)) onProgress?.(safe);
+		},
+	}) : undefined;
+	let handle: any;
+	let releaseCreation: (() => void) | undefined;
+	let listenersReady = false;
+	let creationReleased = false;
+	let setupFailure: unknown;
+	const continueCreation = () => {
+		if (!listenersReady || !handle || !tracker || !releaseCreation || creationReleased) return;
+		if (signal?.aborted) throw Error("SUBAGENT_ABORTED_BEFORE_CREATION");
+		const current = resolveCommand();
+		if (!sameRuntime(current.runtimeFreshness, command.runtimeFreshness)
+			|| current.command !== command.command || current.launchRuntime !== command.launchRuntime
+			|| current.env?.PI_SHARED_LOGIN_DIR !== command.env?.PI_SHARED_LOGIN_DIR) throw Error("SUBAGENT_RUNTIME_DRIFT");
+		creationReleased = true;
+		releaseCreation();
+	};
+	diagnostic?.setStep("spawn");
+	if (ownership) handle = ownership.prepareOwnedWorker(command.command, args, options, {
+		launchId,
+		attachOwnership(actual: any) {
+			if (tracker) throw Error("ONE_TRACKER_PER_SUBAGENT");
+			tracker = actual;
+			tracker.onChange(() => progress?.observe());
+		},
+	}, (release: () => void) => {
+		if (releaseCreation) throw Error("DUPLICATE_SUBAGENT_CREATION_CALLBACK");
+		releaseCreation = release;
+		continueCreation();
+	});
+	const child = handle ? handle.worker : spawn(command.command, args, options);
+	// Observe both outcomes immediately, even when acquisition fails before
+	// hello/root creation. A returned handle is not positive creation evidence.
+	const started = handle?.started.then(() => ({ ok: true }), (error: unknown) => ({ ok: false, error }));
+	const ended = handle?.ended.then(() => ({ ok: true }), (error: unknown) => ({ ok: false, error }));
+	const publishOwnership = (stage: 'launch' | 'closure') => {
+		try { onOwnership?.(sanitizeWorkerValue({ agent: agent.name, launchId, pid: child.pid, observedAt: new Date().toISOString(), stage,
+			provider, model, thinkingLevel, runtimeFreshness: command.runtimeFreshness,
+			exitCode: stage === 'closure' && Number.isInteger(child.exitCode) ? child.exitCode : null, signal: child.signalCode ?? null, processTree: tracker ? tracker.current() : 'unknown; no creation-bound inventory' })); } catch {}
+	};
+	publishOwnership('launch');
+	return await new Promise<string>((resolve, rejectResult) => {
+		const reject = (error: unknown) => { diagnostic?.fail(diagnostic.step, error); rejectResult(error); };
 
-		const messages: JsonEventMessage[] = [];
+		const stdoutDecoder = new StringDecoder("utf8");
+		const stderrDecoder = new StringDecoder("utf8");
+		let decodersFinalized = false;
 		let stdoutBuffer = "";
 		let stderr = "";
 		let aborted = false;
-		let agentEnded = false;
-		let protocolTimedOut = false;
-		let firstJsonProtocolEventSeen = false;
-		const firstJsonTimeoutMs = getPiChildFirstJsonTimeoutMs(command.env ?? process.env);
-		const firstJsonTimer = setTimeout(() => {
-			protocolTimedOut = true;
-			stderr += `\nPI_CHILD_FIRST_JSON_TIMEOUT: no valid JSON protocol event within ${firstJsonTimeoutMs}ms from ${basename(command.command)}; terminating owned child tree.`;
+		let stdinFailed = false;
+		let processEnded = false;
+		const stop = () => {
+			if (processEnded || aborted) return;
+			aborted = true;
+			// Observation-only policy: cancellation records failure, but the owned
+			// tree drains and closes naturally. Never signal its root/descendants.
+			if (noForceKill) return;
 			try { child.kill("SIGTERM"); } catch {}
-			killOwnedProcessTree(child.pid, "first-json-timeout");
-		}, firstJsonTimeoutMs);
-		firstJsonTimer.unref?.();
-		const markFirstJsonProtocolEvent = () => {
-			if (firstJsonProtocolEventSeen) return;
-			firstJsonProtocolEventSeen = true;
-			clearTimeout(firstJsonTimer);
+			// The launch helper already owns tree cleanup/escalation. Its existing
+			// delayed callback must not act after this root exits (PID reuse).
+			killOwnedProcessTree(child.pid, "abort", () => !processEnded);
 		};
-		const assistantFailures: string[] = [];
-		// WS-BUG fix (see WS-BUG-DIAGNOSIS-REPORT.md §2.3/§4, 2026-07-06):
-		// failures that the child auto-retried are moved here instead of
-		// poisoning the final verdict; they are reported as a footnote only.
-		const recoveredFailures: string[] = [];
-
-		const parseLine = (line: string) => {
-			if (!line.trim()) return;
-			try {
-				const event = JSON.parse(line) as {
-					type?: string;
-					message?: JsonEventMessage;
-					stopReason?: string;
-					errorMessage?: string;
-					error?: { message?: string };
-				};
-				if (isPiJsonProtocolEvent(event)) markFirstJsonProtocolEvent();
-
-				// F3: Track agent_end so post-termination message_end is not
-				// mistaken for a failure (mirrors substrate.ts event-tracking).
-				// WS-BUG fix (§4.1): respect the child's retry lifecycle. When
-				// agent_end carries willRetry=true the child AgentSession is
-				// about to auto-retry the errored turn (agent-session.js
-				// _handlePostAgentRun/_prepareRetry), so this run's latched
-				// failures are transient: park them and keep tracking the next run.
-				if (event.type === "agent_end") {
-					if ((event as { willRetry?: boolean }).willRetry === true) {
-						recoveredFailures.push(...assistantFailures);
-						assistantFailures.length = 0;
-						agentEnded = false;
-					} else {
-						agentEnded = true;
-					}
-				}
-
-				// WS-BUG fix (§4.1, belt-and-braces): a successful auto_retry_end
-				// also means earlier latched failures were recovered.
-				if (event.type === "auto_retry_end" && (event as { success?: boolean }).success === true) {
-					recoveredFailures.push(...assistantFailures);
-					assistantFailures.length = 0;
-				}
-
-				if (event.type === "message_end" && event.message) {
-					messages.push(event.message);
-
-					// F3: Extract stopReason / errorMessage from assistant
-					// message_end events before agent_end (mirrors
-					// substrate.ts failure-detection machinery).
-					if (event.message.role === "assistant" && !agentEnded) {
-						const stopReason =
-							event.message.stopReason ??
-							event.stopReason;
-						const errorMessage =
-							event.message.errorMessage ??
-							event.errorMessage ??
-							event.message.error?.message ??
-							event.error?.message;
-						const normalizedStopReason = stopReason?.toLowerCase();
-						if (normalizedStopReason === "error" || normalizedStopReason === "aborted") {
-							assistantFailures.push(`assistant stopReason=${stopReason}`);
-						}
-						if (errorMessage) assistantFailures.push(`assistant errorMessage=${errorMessage}`);
-					}
-				}
-			} catch {}
+		const finishLifecycle = () => {
+			processEnded = true;
+			signal?.removeEventListener("abort", stop);
 		};
+
+		const lineConsumer = createSubagentLineConsumer(diagnostic, standardTests, progress);
+		const { parseLine, messages, assistantFailures, recoveredFailures } = lineConsumer;
 
 		child.stdout.on("data", (chunk: Buffer) => {
-			stdoutBuffer += chunk.toString("utf-8");
+			stdoutBuffer += stdoutDecoder.write(chunk);
 			const lines = stdoutBuffer.split(/\r?\n/);
 			stdoutBuffer = lines.pop() || "";
 			for (const line of lines) parseLine(line);
 		});
 
 		child.stderr.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString("utf-8");
+			stderr += stderrDecoder.write(chunk);
 		});
 
-		child.on("error", (error) => {
-			clearTimeout(firstJsonTimer);
+		// Root exit can precede stdio closure: stop cancellation at exit, but
+		// retain close as the result boundary so trailing protocol is drained.
+		child.once("exit", finishLifecycle);
+		let transportFailure: Error | undefined;
+		child.on("error", (error: Error) => {
+			diagnostic?.fail("transport", error);
+			if (handle) { transportFailure ??= error; return; }
+			finishLifecycle();
+			standardTests?.finish(); progress?.finish();
 			reject(error);
 		});
-		child.on("close", (code) => {
-			clearTimeout(firstJsonTimer);
-			if (stdoutBuffer.trim()) parseLine(stdoutBuffer);
-			if (aborted) return reject(new Error(`Subagent ${agent.name} aborted`));
-			if (protocolTimedOut) {
-				return reject(new Error(JSON.stringify({
-					type: "pi_child_first_json_timeout",
-					agent: agent.name,
-					timeoutMs: firstJsonTimeoutMs,
-					pid: child.pid,
-					cwd: cwd || ctx.cwd,
-					commandBasename: basename(command.command),
-					launchRuntime: command.launchRuntime,
-				})));
+		const settleResult = async (code: number | null) => {
+			finishLifecycle();
+			// Only natural stdio close completes UTF-8, never root exit. Keep
+			// incomplete-tail replacement semantics and finalize each stream once.
+			if (!decodersFinalized) {
+				decodersFinalized = true;
+				stdoutBuffer += stdoutDecoder.end();
+				stderr += stderrDecoder.end();
 			}
-			const finalText = getFinalAssistantText(messages);
+			// close drains protocol; ended separately owns observer/transport end.
+			// Neither rejection nor missing identity can skip that responsibility.
+			diagnostic?.setStep("closure");
+			const start = started ? await started : undefined;
+			const end = ended ? await ended : undefined;
+			publishOwnership('closure');
+			if (stdoutBuffer.trim()) parseLine(stdoutBuffer);
+			standardTests?.finish(); // Retain FAIL/UNKNOWN even when lifecycle fails.
+			progress?.finish();
+			if (setupFailure) return reject(setupFailure);
+			if (start && !start.ok) { diagnostic?.setStep("start"); return reject(start.error); }
+			if (end && !end.ok) return reject(end.error);
+			if (transportFailure) return reject(transportFailure);
+			if (ownership && (!tracker || tracker.current().status !== "clean")) return reject(Error("SUBAGENT_TREE_CLOSURE_UNPROVEN; no later role is eligible"));
+			if (aborted) return reject(new Error(`Subagent ${agent.name} aborted`));
+			diagnostic?.setStep("terminal");
+			const finalText = lineConsumer.terminalAssistant?.text ?? "";
+			const partialText = getFinalAssistantText(messages);
 			const errorMessage = getLastErrorMessage(messages);
 
-			if (code !== 0 && !finalText) {
-				return reject(new Error(errorMessage || stderr || `Subagent ${agent.name} exited with code ${code ?? 1}`));
+			if (code !== 0) {
+				return reject(new Error(`Subagent ${agent.name} exited with code ${code ?? "unknown"}; artifacts_may_exist. ${errorMessage || ""}${partialText ? " Last assistant text: " + partialText.slice(0, 2000) : ""}`));
 			}
 
-			// F3: Exit 0 + no assistant text + no stderr = silent-empty
-			// failure (observed under openai-codex OAuth where the
-			// subagent auth path differs from orchestrate subprocesses).
-			if (!finalText && !stderr.trim()) {
+			if (stdinFailed) return reject(new Error(`SUBAGENT_STDIN_FAILED: Subagent ${agent.name} input closed early; artifacts_may_exist.${partialText ? " Last assistant text: " + partialText.slice(0, 2000) : ""}`));
+			if (noForceKill && !stderr.split(/\r?\n/).includes(NO_FORCE_KILL_GUARD_READY_MARKER)) {
+				return reject(new Error(`NO_FORCE_KILL_GUARD_UNATTESTED: Subagent ${agent.name} execution guard did not load; artifacts_may_exist.${partialText ? " Last assistant text: " + partialText.slice(0, 2000) : ""}`));
+			}
+
+			// Exit 0 + no assistant text is silent-empty; stderr is not an
+			// answer, and absence alone establishes no authentication/cause fact.
+			if (!finalText && !partialText) {
 				const failureDetail = assistantFailures.length > 0
 					? assistantFailures.join("; ")
 					: "no assistant text produced";
 				return reject(new Error(
 					`Subagent ${agent.name} produced no output despite exit code 0. ` +
 					`${failureDetail}. ` +
-					`This usually indicates an auth/provider issue (e.g. OAuth token refresh, missing API key).`,
+					`Cause unknown; diagnostic metadata may be unavailable.`,
 				));
 			}
 
-			// WS-BUG fix (§4.2): judge the run by its LAST assistant message,
-			// not by a failure list latched from the child's first run. Only
-			// reject when the FINAL outcome is an error (no successful
-			// completion after the failure). Failures cleared via willRetry /
-			// auto_retry_end above no longer poison a recovered run.
-			const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
-			const lastStopReason = lastAssistant?.stopReason?.toLowerCase();
-			const terminalError = lastStopReason === "error" || lastStopReason === "aborted";
+			// Recovery clears historical failures, not the selected completion's
+			// own effective error/reason/text. Unstarted post-end tails have no
+			// authority to replace these facts or the successful publication.
+			const lastAssistant = lineConsumer.terminalAssistant;
+			const lastStopReason = typeof lastAssistant?.stopReason === "string" ? lastAssistant.stopReason.toLowerCase() : undefined;
+			const terminalError = lastStopReason !== "stop" || !finalText || Boolean(lastAssistant?.errorMessage);
 
 			if (terminalError || assistantFailures.length > 0) {
 				// Genuine unrecovered failure at end-of-run. Reject with a
@@ -458,19 +622,19 @@ async function runSubagent(
 				// cwd, terminal + transient errors, and any last assistant text,
 				// so the orchestrator can check the filesystem for partial work.
 				const stderrSuffix = stderr.trim()
-					? `\nstderr: ${stderr.trim().slice(0, 500)}`
+					? "\nstderr: [WITHHELD]"
 					: "";
 				return reject(new Error(
 					[
-						`Subagent ${agent.name} terminal transport/assistant failure despite exit code 0 — classification: artifacts_may_exist`,
+						`Subagent ${agent.name} terminal assistant/incomplete failure despite exit code 0 — classification: artifacts_may_exist`,
 						`cwd: ${cwd || ctx.cwd}`,
 						`terminal error: ${lastAssistant?.errorMessage ?? errorMessage ?? "unknown"}`,
 						assistantFailures.length > 0 ? `final-run failures: ${assistantFailures.join("; ")}` : "",
 						recoveredFailures.length > 0 ? `earlier transient errors (auto-retried by child): ${recoveredFailures.join("; ")}` : "",
-						finalText
-							? `--- last assistant text before failure ---\n${finalText.slice(0, 2000)}`
+						partialText
+							? `--- last assistant text before failure ---\n${partialText.slice(0, 2000)}`
 							: "(no assistant text captured)",
-						`ACTION REQUIRED: inspect the filesystem for completed artifacts before re-running.${stderrSuffix}`,
+						`ACTION REQUIRED: preserve and inspect artifacts; no completed-writer replay or retry authority is granted.${stderrSuffix}`,
 					].filter(Boolean).join("\n"),
 				));
 			}
@@ -478,32 +642,41 @@ async function runSubagent(
 			// Success path. If the child auto-recovered transient stream errors
 			// (e.g. "Connection error.", "WebSocket error"), annotate as a
 			// footnote instead of failing the whole tool call.
-			let result = finalText || stderr || `(subagent ${agent.name} produced no output)`;
+			let result = finalText;
 			if (recoveredFailures.length > 0 && finalText) {
 				result += `\n\n[subagent transport note: transient stream error(s) auto-recovered by child retry: ${recoveredFailures.join("; ")}]`;
 			}
 			resolve(result);
-		});
-
-		child.stdin.write(task);
-		child.stdin.end();
+		};
+		child.on("close", (code: number | null) => { void settleResult(code).catch(reject); });
 
 		if (signal) {
-			const stop = () => {
-				aborted = true;
-				clearTimeout(firstJsonTimer);
-				try { child.kill("SIGTERM"); } catch {}
-				killOwnedProcessTree(child.pid, "abort");
-				setTimeout(() => {
-					try {
-						child.kill("SIGKILL");
-					} catch {}
-					killOwnedProcessTree(child.pid, "abort-hard-kill");
-				}, 1500).unref?.();
-			};
+			signal.addEventListener("abort", stop, { once: true });
+			// Also cover cancellation during synchronous spawn/setup.
 			if (signal.aborted) stop();
-			else signal.addEventListener("abort", stop, { once: true });
 		}
+		// EPIPE may arrive asynchronously after end(), including after root exit.
+		// Latch it until natural whole-tree close; never throw from a stream.
+		child.stdin.on("error", (error: Error) => { stdinFailed = true; diagnostic?.fail("input", error); });
+		const deliverInput = () => {
+			try {
+				if (!aborted) child.stdin.write(task);
+				child.stdin.end();
+			} catch (error) { stdinFailed = true; diagnostic?.fail("input", error); }
+		};
+		if (handle) {
+			// All stream/error/close/cancellation listeners precede activation and
+			// configuration release. Startup failure still ends input and drains.
+			try {
+				ownership.activateOwnedWorker(child);
+				listenersReady = true;
+				continueCreation();
+			} catch (error) { setupFailure = error; diagnostic?.fail("start", error); }
+			void started.then((start: any) => {
+				if (start.ok && !setupFailure) { publishOwnership('launch'); deliverInput(); }
+				else { try { child.stdin.end(); } catch { stdinFailed = true; } }
+			});
+		} else deliverInput();
 	});
 }
 
@@ -514,7 +687,7 @@ function formatAgent(agent: AgentDef): string {
 	return `${agent.name} — ${agent.description}\n  agency: ${agencyLevel}\n  model: ${model}\n  tools: ${tools}`;
 }
 
-function getTemplate(choice: string): Pick<AgentDef, "description" | "systemPrompt" | "skills"> {
+function getTemplate(choice: string): Pick<AgentDef, "description" | "systemPrompt"> & { skills: string[] } {
 	if (choice.startsWith("Research")) {
 		return {
 			description: "Research specialist for web and codebase investigation",
@@ -554,8 +727,57 @@ function getTemplate(choice: string): Pick<AgentDef, "description" | "systemProm
 	};
 }
 
-export default function subagentExtension(pi: ExtensionAPI) {
-	pi.registerTool({
+// Composition-only dependency. Never supplied by tool input, results or events.
+export function createSubagentExtension(diagnosticAdapter: (agent: string, id: string) => any,
+	standardAdapter?: (agent: string, id: string, value: any) => void,
+	dispatchAdapter?: (id: string, params: any, receiveVerifier?: (verify: any) => void) => any) {
+	return (pi: ExtensionAPI) => subagentExtension(pi, diagnosticAdapter, standardAdapter, dispatchAdapter);
+}
+
+export default function subagentExtension(pi: ExtensionAPI, diagnosticAdapter?: (agent: string, id: string) => any,
+	standardAdapter?: (agent: string, id: string, value: any) => void,
+	dispatchAdapter?: (id: string, params: any, receiveVerifier?: (verify: any) => void) => any) {
+	// Tool and slash share this boundary, including errors before child creation.
+	let invoke: (...args: any[]) => Promise<any>;
+	const register = (definition: any) => {
+		const execute = definition.execute;
+		invoke = async (...args: any[]) => {
+			// Before runtime resolution, configuration reads or provider admission.
+			// The ordinary L2 host supplies this closure; tool input cannot do so.
+			let verifyRuntime: ((runtime: any, command?: any) => void) | undefined;
+			if (dispatchAdapter) {
+				try { args[1] = dispatchAdapter(args[0], args[1], verify => { verifyRuntime = verify; }); }
+				catch { return { isError: true, content: [{ type: 'text', text: 'L2_PRODUCER_BINDING_REFUSED' }], details: { code: 'L2_PRODUCER_BINDING_REFUSED' } }; }
+			}
+			let attached;
+			try { attached = diagnosticAdapter?.(args[1]?.agent, args[0]); } catch { /* Observation only. */ }
+			const diagnostic = attached || createCapture({ agent: args[1]?.agent, toolCallId: args[0],
+                ownedPaths: Array.isArray(args[1]?.writeSet) ? args[1].writeSet.filter((v: unknown) => typeof v === 'string' && !/[?*]/.test(v as string)).map((v: string) => join(args[1]?.cwd || args[4]?.cwd, v)) : [], publish: (value: unknown) => pi.events.emit("subagent:diagnostic", value) });
+            // Owned path authority is the explicit write scope, never cwd or
+            // a path/metadata claim extracted from arbitrary command output.
+            const observedExecute = async () => {
+                const result = await execute(...args, diagnostic, verifyRuntime);
+                if (result.isError && !diagnostic.snapshot().count) diagnostic.fail(diagnostic.step, undefined);
+                return { ...result, details: { ...result.details, helperDiagnostics: diagnostic.snapshot() } };
+            };
+            diagnostic.emit();
+            let observation = observeRuntime();
+            try {
+				if (args[4]?.mode === "tui" || args[4]?.mode === "rpc") { diagnostic.fail("dispatch", undefined); return withFreshness({ isError: true, content: [{ type: "text", text: "Foreground helper work refused. Use headless_coordinator({action:'launch',level:2,task,cwd,writeSet})." }], details: { code: "FOREGROUND_LONG_WORK_REFUSED", helperDiagnostics: diagnostic.snapshot() } }, observation); }
+				diagnostic.setStep("runtime-selection");
+				observation = resolveRuntime(args[1]?.runtime);
+				verifyRuntime?.(observation);
+				const result = sanitizeWorkerValue(await observedExecute());
+				return withFreshness(result, result.details?.runtimeFreshness ?? observation);
+			} catch (error: any) {
+				diagnostic.fail(diagnostic.step, error);
+				observation = error?.runtimeFreshness ?? observation;
+				return withFreshness({ isError: true, content: [{ type: "text", text: "Subagent failed: " + sanitizeWorkerText(error?.message ?? "unknown failure") }], details: { helperDiagnostics: diagnostic.snapshot() } }, observation);
+			}
+		};
+		pi.registerTool({ ...definition, execute: toolBoundary(pi, definition.name, invoke) });
+	};
+	register({
 		name: "subagent",
 		label: "Subagent",
 		description: "Spawn a named subagent in its own isolated Pi context window and return its condensed result.",
@@ -573,9 +795,13 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			model: Type.Optional(Type.String({ description: "Override model for this subagent call (e.g. gpt-5.5, deepseek-v4-pro). If omitted, the agent's configured model or the parent session model is used." })),
 			provider: Type.Optional(Type.String({ description: "Override provider for this subagent call (e.g. openai-codex, deepseek). If omitted, the agent's configured provider or the parent session provider is used." })),
 			thinkingLevel: Type.Optional(Type.String({ description: "Optional thinking level override for this subagent call." })),
+			runtime: Type.Optional(Type.Object({ cli: Type.String(), sourceRoot: Type.String(), reason: Type.String({ minLength: 1 }) })),
+			writeSet: Type.Optional(Type.Array(Type.String())),
+			evidenceRoots: Type.Optional(Type.Array(Type.String())),
 		}),
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const agents = loadAgents();
+		async execute(_toolCallId: string, params: any, signal: AbortSignal | undefined, _onUpdate: any, ctx: any, diagnostic: any, verifyRuntime?: (runtime: any, command?: any) => void) {
+			diagnostic.setStep("preparation");
+			const agents = loadAgents(error => diagnostic.fail('preparation', error));
 			const agent = agents.find((entry) => entry.name === params.agent);
 			if (!agent) {
 				const available = agents.map((entry) => entry.name).join(", ") || "none";
@@ -588,8 +814,9 @@ export default function subagentExtension(pi: ExtensionAPI) {
 
 			// F4: Build per-call model/provider/thinkingLevel overrides.
 			const modelOverride: SubagentOverride | undefined =
-				params.model || params.provider || params.thinkingLevel
+				params.model || params.provider || params.thinkingLevel || params.runtime
 					? {
+							runtime: params.runtime,
 							model: params.model as string | undefined,
 							provider: params.provider as string | undefined,
 							thinkingLevel: params.thinkingLevel as string | undefined,
@@ -601,8 +828,10 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			// unhandled promise rejections in the no-override path).
 			let resolvedModel: ResolvedModelSelection;
 			try {
+				diagnostic.setStep("model-selection");
 				resolvedModel = resolveModelSelection(agent, ctx, params.allowLocalModel, modelOverride);
 			} catch (error: any) {
+				diagnostic.fail("model-selection", error);
 				// resolveModelSelection can throw for local-model blocking —
 				// surface it through the same structured error path as runSubagent failures.
 				try {
@@ -610,7 +839,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
 						agentName: params.agent,
 						exitCode: 1,
 						endTime: new Date().toISOString(),
-						errorMessage: error?.message,
+						errorMessage: sanitizeWorkerText(error?.message ?? "unknown failure"),
 						model: modelOverride?.model ?? agent.model ?? ctx.model?.id,
 						provider: modelOverride?.provider ?? agent.provider ?? ctx.model?.provider,
 					});
@@ -627,15 +856,35 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			try {
 				pi.events.emit("subagent:spawn", {
 					agentName: agent.name,
-					task: params.task,
+					task: "[WITHHELD]",
 					model: resolvedModel.model ?? ctx.model?.id,
 					provider: resolvedModel.provider ?? ctx.model?.provider,
 					startTime: new Date().toISOString(),
 				});
 			} catch { /* events are best-effort; never break the main flow */ }
 
+			let actualRuntimeFreshness: unknown;
+			let processTree: unknown = 'unknown';
+			let standardTestOperations: any;
+			const retainStandardTests = (value: any) => {
+				// Sanitize before either shared composition or tool-result IO. A
+				// changed binding cannot be rescued by sanitized lookalike data.
+				const safe = sanitizeWorkerValue(value);
+				if (JSON.stringify(safe) !== JSON.stringify(value)) return;
+				standardTestOperations = safe;
+				standardAdapter?.(agent.name, _toolCallId, safe);
+			};
 			try {
-				const result = await runSubagent(agent, params.task, params.cwd, ctx, signal, params.allowLocalModel, modelOverride);
+				const scope = params.writeSet || params.evidenceRoots ? '\nBinding scope: ' + JSON.stringify({ cwd: params.cwd ?? ctx.cwd, writeSet: params.writeSet ?? [], evidenceRoots: params.evidenceRoots ?? [] }) + '\n' : '';
+				const result = await runSubagent(agent, scope + params.task, params.cwd, ctx, signal, params.allowLocalModel, modelOverride, inventory => {
+					processTree = inventory;
+					pi.events.emit('subagent:ownership', inventory);
+				}, runtime => { actualRuntimeFreshness = runtime; }, diagnostic,
+					Array.isArray(params.writeSet) && params.writeSet.length && Array.isArray(params.evidenceRoots)
+						? { cwd: params.cwd ?? ctx.cwd, writeSet: [...params.writeSet], evidenceRoots: [...params.evidenceRoots], helperCallId: _toolCallId }
+						: undefined, retainStandardTests, verifyRuntime, testProgress => {
+						_onUpdate?.({ content: [], details: { testProgress } });
+					});
 				try {
 					pi.events.emit("subagent:exit", {
 						agentName: agent.name,
@@ -650,6 +899,9 @@ export default function subagentExtension(pi: ExtensionAPI) {
 					details: {
 						agent: agent.name,
 						description: agent.description,
+						processTree,
+						standardTestOperations,
+						runtimeFreshness: actualRuntimeFreshness,
 						agencyLevel: agent.agencyLevel,
 						model: resolvedModel.model ?? ctx.model?.id,
 						provider: resolvedModel.provider ?? ctx.model?.provider,
@@ -667,20 +919,24 @@ export default function subagentExtension(pi: ExtensionAPI) {
 					},
 				};
 			} catch (error: any) {
+				diagnostic.fail(diagnostic.step, error);
+				let observation = "";
+				try { observation = diagnostic.failureSummary?.() ?? ""; } catch { /* Observation only. */ }
+				const failureText = (error?.message || `Subagent ${agent.name} failed`) + (observation ? "\n" + observation : "");
 				try {
 					pi.events.emit("subagent:exit", {
 						agentName: params.agent,
 						exitCode: 1,
 						endTime: new Date().toISOString(),
-						errorMessage: error?.message,
+						errorMessage: sanitizeWorkerText(failureText),
 						model: resolvedModel.model ?? ctx.model?.id,
 						provider: resolvedModel.provider ?? ctx.model?.provider,
 					});
 				} catch { /* events are best-effort */ }
 				return {
-					content: [{ type: "text", text: error?.message || `Subagent ${agent.name} failed` }],
+					content: [{ type: "text", text: failureText }],
 					isError: true,
-					details: { agent: agent.name, sourceFile: agent.sourceFile },
+					details: { agent: agent.name, sourceFile: agent.sourceFile, processTree, standardTestOperations, runtimeFreshness: error?.runtimeFreshness ?? actualRuntimeFreshness },
 				metadata: { agent: agent.name, sourceFile: agent.sourceFile },
 				};
 			}
@@ -716,30 +972,38 @@ export default function subagentExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(`Available subagents:\n\n${agents.map(formatAgent).join("\n\n")}`, "info");
 			};
 
+			const publishSlash = (text: string, code: string) => {
+				const result = withFreshness({ content: [{ type: 'text', text }], details: { code } }, observeRuntime());
+				pi.sendMessage({ customType: 'subagent-result', content: result.content, details: result.details, display: true });
+			};
 			const handleSpawn = async (agentName?: string, providedTask?: string, allowLocalModel = false) => {
+				if (ctx.mode === "tui" || ctx.mode === "rpc") {
+					publishSlash("Long helper work runs hidden. Use headless_coordinator({action:'launch', level:2, task,cwd,writeSet}).", 'FOREGROUND_LONG_WORK_REFUSED');
+					return;
+				}
+				if (agentName && !agents.some(entry => entry.name === agentName)) {
+					const result = await invoke("slash", { agent: agentName, task: providedTask || "", allowLocalModel }, undefined, undefined, ctx);
+					pi.sendMessage({ customType: "subagent-result", content: result.content, details: result.details, display: true });
+					return;
+				}
 				let agent = agentName ? agents.find((entry) => entry.name === agentName) : undefined;
 				if (!agent) {
 					const choice = await ctx.ui.select(
 						"Choose a subagent",
 						agents.map((entry) => `${entry.name} — ${entry.description}`),
 					);
-					if (!choice) return;
+					if (!choice) { publishSlash('Subagent selection cancelled.', 'CANCELLED'); return; }
 					const selectedName = choice.split(" — ")[0];
 					agent = agents.find((entry) => entry.name === selectedName);
 				}
 				if (!agent) {
-					ctx.ui.notify("Subagent not found.", "error");
+					publishSlash('Subagent not found.', 'UNKNOWN_AGENT');
 					return;
 				}
 				const task = providedTask || (await ctx.ui.input(`Task for ${agent.name}`, "Describe the delegated task"));
-				if (!task) return;
-				ctx.ui.notify(`Running subagent ${agent.name}...`, "info");
-				try {
-					const result = await runSubagent(agent, task, undefined, ctx, undefined, allowLocalModel);
-					ctx.ui.notify(`Subagent ${agent.name} finished:\n\n${result}`, "info");
-				} catch (error: any) {
-					ctx.ui.notify(`Subagent ${agent.name} failed:\n${error?.message || error}`, "error");
-				}
+				if (!task) { publishSlash('Subagent task cancelled.', 'CANCELLED'); return; }
+				const result = await invoke("slash", { agent: agent.name, task, allowLocalModel }, undefined, undefined, ctx);
+				pi.sendMessage({ customType: "subagent-result", content: result.content, details: result.details, display: true });
 			};
 
 			const handleCreate = async () => {

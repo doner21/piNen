@@ -1,3 +1,4 @@
+import type { AdmissionContext } from "./run-admission";
 /**
  * Layer B — Orchestration Shape Interface
  * ========================================
@@ -63,12 +64,15 @@ export interface OrchestrationShape {
    * fail-closed, never as read-only. New registrations must provide it.
    */
   execution?: ShapeExecutionContract;
+  /** Pure route discovery, before health or any product prompt/session prep. */
+  healthRoutes?(params: NormalizedParams): Array<{ role: string; agentName: string; modelOverride?: { provider?: string; model?: string }; inheritedModel?: { provider?: string; model?: string } }>;
   /** Execute the orchestration using only substrate primitives. */
   run(context: OrchestrationShapeContext): Promise<OrchestrationShapeResult>;
 }
 
 /** Context passed to every OrchestrationShape.run() invocation. */
 export interface OrchestrationShapeContext {
+  admission: AdmissionContext;
   /** Normalized parameters from the tool/command invocation. */
   params: NormalizedParams;
   /** AbortSignal to cancel the entire orchestration. */
@@ -133,7 +137,21 @@ export interface WorkerExecutionConstraints {
   };
 }
 
+/** Internal producer DATA captured from original admission, never a plan/profile. */
+export interface StandardTestScope {
+  readonly cwd: string;
+  readonly writeSet: readonly string[];
+  readonly evidenceRoots: readonly string[];
+}
+/** One physical worker's correlated projection; not assistant test claims. */
+export interface StandardTestObservation {
+  helperCallId: string;
+  role: "coder" | "reviewer";
+  collection: Record<string, unknown>;
+}
+
 export interface NormalizedParams {
+  standardTestScope?: StandardTestScope;
   task: string;
   plannerAgent: string;
   executorAgent: string;

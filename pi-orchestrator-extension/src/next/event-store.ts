@@ -1,3 +1,4 @@
+import { RunAdmissionStore, type AdmissionPolicy, type LaunchOutcome } from "../run-admission";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeSync } from "node:fs";
 import path from "node:path";
 
@@ -91,11 +92,12 @@ export class FileEventStore implements EventStore {
     this.#lockFd = lockFd;
   }
 
-  static create(root: string, runId: string, clock: () => Date = () => new Date()): FileEventStore {
+  static create(root: string, runId: string, clock: () => Date = () => new Date(), admissionPolicy?: AdmissionPolicy): FileEventStore {
     assertRunId(runId);
     const canonicalRoot = ensureRoot(root);
     const runDirectory = path.join(canonicalRoot, runId);
-    mkdirSync(runDirectory, { recursive: false });
+    if (admissionPolicy) RunAdmissionStore.createFresh(runDirectory, runId, admissionPolicy);
+    else mkdirSync(runDirectory, { recursive: false });
     fsyncDirectoryBestEffort(canonicalRoot);
     const { lockPath, lockFd } = acquireWriterLease(runDirectory);
     try {
@@ -187,7 +189,7 @@ export class FileEventStore implements EventStore {
   }
 }
 
-export function projectRun(events: RunEvent[]): RunProjection {
+export function projectRun(events: RunEvent[], admission?: LaunchOutcome): RunProjection {
   if (!events.length) throw new EventStoreError("EMPTY_EVENT_LOG", "cannot project an empty event log");
   const ordered = [...events].sort((a, b) => a.seq - b.seq);
   const runIds = new Set(ordered.map((event) => event.runId));
@@ -248,6 +250,12 @@ export function projectRun(events: RunEvent[]): RunProjection {
     }
   }
   if (!runTerminal && projection.status !== "paused" && Object.values(projection.phases).some((phase) => phase.status !== "pending")) projection.status = "running";
+  // Kernel completion is a logical observation, not aggregate HOST success.
+  // Prefer the current read-only admission projection; retained outcome events
+  // preserve the same refusal when only the event stream was supplied.
+  const published = ordered.filter(e => e.type === "run.admission.outcome").at(-1)?.data.launchOutcome as LaunchOutcome | undefined;
+  const outcome = admission ?? published;
+  if (outcome && (outcome.runId !== projection.runId || outcome.stopped || outcome.durableRetention === "unavailable")) projection.status = "failed";
   return projection;
 }
 

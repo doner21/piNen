@@ -1,6 +1,6 @@
 ---
 name: pi-core-patch-reapply
-description: User-invoked maintenance for the legacy Pi dist/core compatibility patch and its slash commands. On Pi 0.84.2+ the agent reload/new-session bridges use supported expanded command dispatch and do not require pi.executeCommand.
+description: User-invoked maintenance for modular compatibility and active bundled grep/find Windows hiding. Reload/new-session bridges use supported expanded command dispatch, not pi.executeCommand.
 ---
 
 # Pi Core Patch Maintenance
@@ -21,9 +21,12 @@ Pi 0.84.3+ changed the Node CLI entrypoint to:
 dist/bundle/cli.js
 ```
 
-The legacy patcher edits `dist/core/*`. Therefore an `11/11 applied` result
-proves only that the modular files are patched; it does **not** prove that the
-active bundled CLI contains `pi.executeCommand`. `/reload` reloads resources
+The compatibility edits target `dist/core/*`; they do **not** inject
+`pi.executeCommand` into the active CLI. The 22 October 2026 owner-authorized
+maintenance also follows the real `package.json` `bin.pi` dependency graph and
+patches the CURRENT active bundled grep/rg and find/fd spawns with
+`windowsHide:true`. Fully applied now means **13/13**, including those two
+bundled spawns. The old modular-only **11/11** is not sufficient. `/reload` reloads resources
 and extensions but cannot rewrite already-imported core modules or inject the
 modular patch into the bundle.
 
@@ -37,11 +40,15 @@ and survive Pi npm updates.
 `agent/core-patch/reapply-pi-core-patch.mjs` retains:
 
 - modular-runtime `pi.executeCommand` compatibility edits
-- historical Windows `windowsHide: true` edits
-- backup-before-write, idempotency, static verification, and safe failure on
-  source drift
+- modular Windows `windowsHide: true` edits
+- active bundled grep/rg and find/fd hiding, discovered through the real bin graph
+- backup-before-write (including the bundle), idempotency, static verification,
+  uniqueness/semantic spawn assertions, and safe failure on source drift
 
-Do not treat those modular sentinels as active bundled-CLI evidence.
+The current supported bundle shape is Pi 0.87.1. Changed bindings/options or
+ambiguous reachable definitions safely refuse; never guess a chunk filename.
+New backups list their exact target paths, so rollback also restores the bundle.
+Older backup sets still restore their original modular targets.
 
 ## Slash commands
 
@@ -105,7 +112,10 @@ compatibility check/apply and automatically reloads extensions.
 - User-invoked only; no silent background patching.
 - Safe-fail when anchors drift.
 - Back up before mutation.
-- Never patch minified `dist/bundle/chunks/*.js` as a long-term solution.
+- No general minified rewrites. Owner authorization on 22 October 2026 permits
+  the two narrowly anchored current-bundle rg/fd hiding edits, with backups,
+  semantic/uniqueness checks and drift-safe refusal. This supersedes the former
+  blanket bundle prohibition for this maintenance case only.
 - Never omit `expandPromptTemplates: true` from public command dispatch.
 - Dispatch bridge commands only after stable idle; expanded commands execute
   before Pi's streaming/follow-up queue logic.
@@ -124,6 +134,19 @@ node agent/extensions/agent-reload/_verify-static.mjs
 node agent/core-patch/verify-patch-command-registration.mjs
 ```
 
-The registration verifier follows the real package `bin.pi` entrypoint,
-confirms the bundle exposes `expandPromptTemplates`, and confirms it is not
-mistaking modular `runtime.executeCommand` sentinels for bundled-runtime state.
+The registration verifier follows the real package `bin.pi` graph, confirms
+public `expandPromptTemplates`, and does not confuse modular command sentinels
+with bundled state. The patcher's check/verify/status includes active bundled
+rg/fd hiding (not only the modular sentinels).
+
+Private-target regression (never point an apply test at the installed package):
+
+```text
+node agent/core-patch/rgfd-maintenance.test.mjs <read-only-package-baseline>
+```
+
+This copies only patch targets and reachable JS sources into scratch, exercises
+apply/verify/idempotence, missing/ambiguous anchors, modular-only false green,
+and byte-exact rollback. See `agent/core-patch/RGFD-MAINTENANCE.md` for the real
+tool/window check and future helper installation plan. Standalone commands do
+not hot-load changes: no live reload/restart during this urgent maintenance.

@@ -4,14 +4,15 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
-const { execFileSync } = require("node:child_process");
+const { scopedLoader } = require('./fixtures/round10-ordinary-safety.cjs');
+const { GitBoundary } = require('./fixtures/round10-git-boundary.cjs');
+const gitBoundary = new GitBoundary();
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const SOURCE_PATH = path.join(PROJECT_ROOT, "src", "shapes", "ssi-single-writer-exclusive-lane.ts");
 const README_PATH = path.join(PROJECT_ROOT, "README.md");
 const PARADIGMS_PATH = path.join(PROJECT_ROOT, "PARADIGMS.md");
-const LIFECYCLE_PATH = path.join(PROJECT_ROOT, "shape-builder-lifecycle", "ssi-single-writer-exclusive-lane.json");
-const OPERATIONS_PATH = path.join(PROJECT_ROOT, "shape-builder-lifecycle", "ssi-single-writer-exclusive-lane-OPERATIONS.md");
+const REGISTRY_PATH = path.join(PROJECT_ROOT, 'src', 'index.ts');
 const PI_NODE_MODULES = path.join(
   os.homedir(),
   "AppData",
@@ -27,12 +28,13 @@ Module._initPaths();
 const createJiti = require(path.join(PI_NODE_MODULES, "jiti", "lib", "jiti.cjs"));
 
 function loadTestHook() {
-  const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-  return jiti(SOURCE_PATH).__ssiSingleWriterExclusiveLaneTest;
+  return scopedLoader({ dependencies: ['@earendil-works/pi-coding-agent', '@earendil-works/pi-ai', 'typebox'],
+    mocks: { 'node:child_process': { execFile: gitBoundary.execFile } },
+  }).load(SOURCE_PATH).__ssiSingleWriterExclusiveLaneTest;
 }
 
 function git(cwd, ...args) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
+  return gitBoundary.run(cwd, ...args).trim();
 }
 
 function makeRepo() {
@@ -152,9 +154,8 @@ function phaseFromPrompt(prompt) {
   return (prompt.match(/^SSI_SHAPE_PHASE: ([^\r\n]+)/) || [])[1] || "unknown";
 }
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+// A microtask rendezvous makes parallel starts observable without wall time.
+async function diagnosisBarrier() { await Promise.resolve(); }
 
 class FakeSubstrate {
   constructor(repoInfo, behavior = {}) {
@@ -182,13 +183,13 @@ class FakeSubstrate {
     if (phase === "parallel-read-only-diagnosis") {
       this.activeDiagnosis++;
       this.maxDiagnosis = Math.max(this.maxDiagnosis, this.activeDiagnosis);
-      await delay(12);
+      await diagnosisBarrier();
       this.activeDiagnosis--;
     }
     if (phase === "parallel-read-only-source-review") {
       this.activeReview++;
       this.maxReview = Math.max(this.maxReview, this.activeReview);
-      await delay(12);
+      await diagnosisBarrier();
       this.activeReview--;
     }
 
@@ -262,30 +263,19 @@ function assertStaticRules() {
 function assertOperationalCatalogAndLifecycle() {
   const readme = fs.readFileSync(README_PATH, "utf8");
   const paradigms = fs.readFileSync(PARADIGMS_PATH, "utf8");
-  const operations = fs.readFileSync(OPERATIONS_PATH, "utf8");
-  const lifecycle = JSON.parse(fs.readFileSync(LIFECYCLE_PATH, "utf8"));
+  const registry = fs.readFileSync(REGISTRY_PATH, 'utf8');
+  const source = fs.readFileSync(SOURCE_PATH, 'utf8');
 
   assert.match(readme, /`ssi-single-writer-exclusive-lane` — usable deterministic shape/);
-  assert.match(readme, /ssi-single-writer-exclusive-lane-OPERATIONS\.md/);
+  assert.match(readme, /ssi-single-writer-exclusive-lane/);
   assert.match(paradigms, /Usable deterministic (?:native )?generated shapes/);
-  assert.match(paradigms, /ssi-single-writer-exclusive-lane-OPERATIONS\.md/);
-  assert.match(operations, /What this shape is for/);
-  assert.match(operations, /Operational history/);
-  assert.match(operations, /orc-ms605rjj-zcrr/);
-  assert.match(operations, /04be11042608f7b42ad8ccfd2b3e89c70ccfb948/);
-
-  assert.equal(lifecycle.targetName, "ssi-single-writer-exclusive-lane");
-  assert.equal(lifecycle.lifecycleStatus, "canary_passed");
-  assert.equal(lifecycle.usable, true);
-  assert.equal(lifecycle.reloadRequired, false);
-  assert.equal(lifecycle.nextRequiredGate, null);
-  assert.equal(lifecycle.operationalLogPath, "shape-builder-lifecycle/ssi-single-writer-exclusive-lane-OPERATIONS.md");
-  assert.equal(lifecycle.operationalValidation?.productionProven, true);
-  assert.equal(lifecycle.operationalValidation?.discovery?.spawnedCount, 0);
-  assert.equal(lifecycle.operationalValidation?.productionRun?.status, "pass");
-  assert.equal(lifecycle.operationalValidation?.productionRun?.remoteVerified, true);
-  assert.equal(lifecycle.history?.some((entry) => entry.to === "reloaded_discovered"), true);
-  assert.equal(lifecycle.history?.some((entry) => entry.to === "canary_passed"), true);
+  assert.match(paradigms, /ssi-single-writer-exclusive-lane/);
+  assert.match(registry, /import\s*\{\s*ssiSingleWriterExclusiveLaneShape\s*\}\s*from\s*["']\.\/shapes\/ssi-single-writer-exclusive-lane["']/);
+  assert.match(registry, /\["ssi-single-writer-exclusive-lane",\s*ssiSingleWriterExclusiveLaneShape\]/);
+  assert.match(source, /export const ssiSingleWriterExclusiveLaneShape/);
+  assert.equal(typeof loadTestHook().run, 'function');
+  // Current canary/barriers/mutation/finalizer behavior below replaces retired
+  // run/hash/canary/remote receipts. No historical input is manufactured.
 }
 
 async function testHappyPathBarriersProfilesLockAndSkip() {
@@ -498,7 +488,8 @@ async function run() {
   console.log("PASS ssi-single-writer-exclusive-lane: barriers, profiles, route allowlist, lock, bounded repair, strict verdicts, fingerprints, and independent hashes");
 }
 
-run().catch((error) => {
+module.exports = { run };
+if (require.main === module) run().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

@@ -11,19 +11,12 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const Module = require("node:module");
-
-const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_NODE_MODULES = path.join(
-  os.homedir(), "AppData", "Roaming", "npm", "node_modules",
-  "@earendil-works", "pi-coding-agent", "node_modules",
-);
-process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
-Module._initPaths();
-const createJiti = require(path.join(PI_NODE_MODULES, "jiti", "lib", "jiti.cjs"));
-
+const { createIntegrationBoundary } = require('./fixtures/round10-integration-boundary.cjs');
+const { scopedLoader, privateSettings } = require('./fixtures/round10-ordinary-safety.cjs');
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+let boundary;
 function makeJiti() {
-  return createJiti(__filename, { interopDefault: true, moduleCache: false });
+  return file => boundary.load(file);
 }
 
 function writeLifecycleFake(dir) {
@@ -53,9 +46,7 @@ if (mode === "retry-recovered") {
   }});
   emit({ type: "agent_end" });
   emit({ type: "auto_retry_end", success: true });
-  process.exit(0);
-}
-if (mode === "terminal-unrecovered") {
+} else if (mode === "terminal-unrecovered") {
   emit({ type: "message_start" });
   emit({ type: "message_end", message: {
     role: "assistant",
@@ -64,9 +55,7 @@ if (mode === "terminal-unrecovered") {
     errorMessage: "WebSocket closed 1012."
   }});
   emit({ type: "agent_end" });
-  process.exit(0);
-}
-if (mode === "ambiguous-middle") {
+} else if (mode === "ambiguous-middle") {
   emit({ type: "message_start" });
   emit({ type: "tool_execution_start", toolName: "write" });
   emit({ type: "tool_execution_end", toolName: "write" });
@@ -77,10 +66,10 @@ if (mode === "ambiguous-middle") {
     errorMessage: "result stream lost after mutation"
   }});
   emit({ type: "agent_end" });
-  process.exit(0);
+} else {
+  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" } });
+  emit({ type: "agent_end" });
 }
-emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } });
-emit({ type: "agent_end" });
 `, "utf8");
   try { fs.chmodSync(fakePath, 0o755); } catch {}
   return fakePath;
@@ -95,6 +84,18 @@ function loadOrchestrateTool() {
     registerCommand() {},
   });
   assert.ok(tool, "orchestrate tool should be registered");
+  // This fixture covers cardinality/terminal semantics, not launch concurrency.
+  // Serialize modeled transport acceptance so a pending synthetic phase cannot
+  // be misread as missing historical dispatch evidence. Every call still uses
+  // the unchanged production spawner, budget, refusal and settlement handlers.
+  const substrate = boundary.load(path.join(PROJECT_ROOT, 'src/substrate.ts'));
+  const spawn = substrate.spawnSubagent;
+  let accepted = Promise.resolve();
+  substrate.spawnSubagent = (...args) => {
+    const result = accepted.then(() => spawn(...args));
+    accepted = result.catch(() => {});
+    return result;
+  };
   return tool;
 }
 
@@ -102,16 +103,28 @@ async function withFakeRuntime(mode, test) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ssi-ipc-runtime-"));
   const fakePath = writeLifecycleFake(tmp);
   const logPath = path.join(tmp, "calls.jsonl");
+  const workspace = path.join(tmp, 'workspace');
+  fs.mkdirSync(workspace); // telemetry/settings/runtime are outside product cwd
   const previous = {
     PI_CLI_PATH: process.env.PI_CLI_PATH,
     FAKE_RUNTIME_MODE: process.env.FAKE_RUNTIME_MODE,
     FAKE_PI_LOG: process.env.FAKE_PI_LOG,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PI_ORCHESTRATOR_RUNS_ROOT: process.env.PI_ORCHESTRATOR_RUNS_ROOT,
   };
   process.env.PI_CLI_PATH = fakePath;
   process.env.FAKE_RUNTIME_MODE = mode;
   process.env.FAKE_PI_LOG = logPath;
+  process.env.PI_CODING_AGENT_DIR = path.join(tmp, 'agent');
+  process.env.PI_ORCHESTRATOR_RUNS_ROOT = path.join(tmp, 'runs');
+  privateSettings(process.env.PI_CODING_AGENT_DIR, { defaultProvider: 'ssi-fixture', defaultModel: 'offline' });
+  boundary = createIntegrationBoundary();
+  boundary.addRoutes([['ssi-fixture', 'offline']]);
   try {
-    return await test({ tmp, logPath });
+    const result = await boundary.settle(test({ tmp: workspace, logPath }));
+    boundary.model.assertSettled();
+    assert.equal(boundary.clock.pending, 0, 'logical transport leaves no pending callback');
+    return result;
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
@@ -132,7 +145,7 @@ async function testRecoveredRetryLifecycle() {
     assert.equal(result.text, "recovered final result", "successful retry output must replace the failed attempt");
     assert.deepEqual(result.recoveredAssistantFailures, [
       "assistant stopReason=error",
-      "assistant errorMessage=Connection error.",
+      "model diagnostic type=unknown: MODEL FAILURE",
     ]);
     assert.match(progress.join("\n"), /auto-recovered by child retry/, "recovered transport telemetry must remain visible");
   });
@@ -147,7 +160,8 @@ async function testTerminalUnrecoveredFailure() {
       }),
       (error) => {
         assert.match(error.message, /reported assistant failure despite exit code 0/);
-        assert.match(error.message, /WebSocket closed 1012/);
+        assert.match(error.message, /MODEL FAILURE/);
+        assert.doesNotMatch(error.message, /WebSocket closed 1012/, 'raw transport diagnostic is not persisted');
         return true;
       },
     );
@@ -159,8 +173,8 @@ function compactPipeline(config) {
 }
 
 async function testExactPhaseCardinalityParsingAndRuntime() {
-  const { parsePipelineConfig } = makeJiti()(
-    path.join(PROJECT_ROOT, "src", "shapes", "composable-pipeline.ts"),
+  const { parsePipelineConfig } = scopedLoader({ dependencies: ['@earendil-works/pi-coding-agent', '@earendil-works/pi-ai', 'typebox'] }).load(
+    path.join(PROJECT_ROOT, 'src/shapes/composable-pipeline.ts'),
   );
   const expected = [["hypothesize", 3], ["critique", 2], ["verify", 2]];
   assert.deepEqual(
@@ -191,13 +205,17 @@ async function testExactPhaseCardinalityParsingAndRuntime() {
         supervision: "off",
         preflight: false,
         cwd: tmp,
-        maxSubagents: 10,
+        maxSubagents: 10, maxRetries: 0,
+        plannerProvider: 'ssi-fixture', plannerModel: 'offline',
+        executorProvider: 'ssi-fixture', executorModel: 'offline',
+        verifierProvider: 'ssi-fixture', verifierModel: 'offline',
       },
       undefined,
       () => {},
       { cwd: tmp },
     );
     const calls = fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+    assert.ok(result.details.pipeline, JSON.stringify(result.details));
     assert.deepEqual(result.details.pipeline.map(({ kind, count }) => [kind, count]), expected);
     assert.equal(result.details.hypotheses.length, 3);
     assert.equal(result.details.critiques.length, 2);
@@ -218,7 +236,10 @@ async function testNoFallbackAfterAmbiguousMutationAndNonResumableAbort() {
         supervision: "off",
         preflight: false,
         cwd: tmp,
-        maxSubagents: 4,
+        maxSubagents: 4, maxRetries: 0,
+        plannerProvider: 'ssi-fixture', plannerModel: 'offline',
+        executorProvider: 'ssi-fixture', executorModel: 'offline',
+        verifierProvider: 'ssi-fixture', verifierModel: 'offline',
       },
       undefined,
       () => {},
@@ -231,7 +252,8 @@ async function testNoFallbackAfterAmbiguousMutationAndNonResumableAbort() {
     assert.equal(result.details.aborted, true);
     assert.equal(result.details.code, "RESULT_LOST_AFTER_MUTATION");
     assert.equal(result.details.retryAllowed, false);
-    assert.match(result.details.terminalNoRetry.errorMessage, /result stream lost after mutation/);
+    assert.match(result.details.terminalNoRetry.errorMessage, /MODEL FAILURE/);
+    assert.doesNotMatch(JSON.stringify(result.details), /transient failed attempt|WebSocket closed 1012/);
     assert.equal(result.details.resumeSupported, false);
     assert.equal(result.details.resumable, false);
     assert.equal(result.details.resumeHint.runIdPurpose, "diagnostic-only");
@@ -253,11 +275,12 @@ async function main() {
   console.log("ok - composable xN/×N parsing and runtime cardinality are exact");
   await testNoFallbackAfterAmbiguousMutationAndNonResumableAbort();
   console.log("ok - ambiguous mutation suppresses fallback and reports non-resumable abort");
-  console.log("test-ssi-ipc-runtime-regressions: ALL PASS");
+  console.log("test-ssi-ipc-runtime-regressions: ALL PASS (logical transport only)");
 }
 
-main().catch((error) => {
+module.exports = { run: main };
+if (require.main === module) main().catch((error) => {
   console.error("test-ssi-ipc-runtime-regressions: FAIL");
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

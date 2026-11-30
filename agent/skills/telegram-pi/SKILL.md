@@ -63,8 +63,8 @@ Requires three environment variables to be set:
 | Env Var | Purpose | Example |
 |---------|---------|---------|
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather | `123456:ABC-DEF...` |
-| `TELEGRAM_ALLOWED_FROM` | Comma-separated Telegram user IDs | `123456789` |
-| `TELEGRAM_CHAT_ID` | Paired chat ID (usually same as user ID) | `123456789` |
+| `TELEGRAM_ALLOWED_FROM` | Comma-separated Telegram user IDs | `878335142` |
+| `TELEGRAM_CHAT_ID` | Paired chat ID (usually same as user ID) | `878335142` |
 
 **One-shot command:**
 

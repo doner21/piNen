@@ -1,0 +1,191 @@
+{
+  "version": 2,
+  "baselines": {
+   "live": {
+    "baselineRevision": "d396411aefd55b7e0239036013a27a26b7b69e56",
+    "files": {
+    "agent/window/window.cjs": {
+      "before": "d152100d87db0e380e49521d957c5845df8e56eba5c9b6f8926baaa6d041883d",
+      "after": "9e21af23c799e48833b1e1dda21f7dc755d7f50b470a715256019cd81dfbae7f",
+      "edits": [
+        {
+          "oldText": "const { watch } = require('node:fs');",
+          "newText": "const { watch } = require('node:fs');\nconst { selection } = require('../shared-login/selector.cjs');\nconst { validateInstallation } = require('../shared-login/runtime-binding.cjs');"
+        },
+        {
+          "oldText": "'agentDir', 'resourceAgentDir'];",
+          "newText": "'agentDir', 'resourceAgentDir', 'sharedLoginDir', 'credentialRenewalOwner', 'sharedLoginDisabled'];"
+        },
+        {
+          "oldText": " config ||= await loadConfig();",
+          "newText": " selection(process.env, config || {});\r\n config ||= await loadConfig();\r\n const sharedLoginDir = selection(process.env, config);\r\n const currentSelection = () => { if (selection(process.env, config) !== sharedLoginDir) throw Error('SHARED_LOGIN_CONFLICT'); };\r\n const admit = async () => {\r\n  currentSelection();\r\n  if (sharedLoginDir) {\r\n   const { sharedPreflight } = await import('../shared-login/client.mjs');\r\n   // Refuse before credential-capability access, after the import await too.\r\n   validateInstallation(config.piCli);\r\n   await sharedPreflight(config, process.env, sharedLoginDir); currentSelection();\r\n   validateInstallation(config.piCli);\r\n  }\r\n };\r\n await admit();"
+        },
+        {
+          "oldText": " const folder = mode === 'new' ? await prepareProject(input.target, config) : proposed;",
+          "newText": " await admit();\n const folder = mode === 'new' ? await prepareProject(input.target, config) : proposed;"
+        },
+        {
+          "oldText": " await deps.afterResolve?.();",
+          "newText": " await deps.afterResolve?.();\n await admit();"
+        },
+        {
+          "oldText": "  const launchDir = await fs.mkdtemp(path.join(runtime, 'launch-'));",
+          "newText": "  await admit();\n  const launchDir = await fs.mkdtemp(path.join(runtime, 'launch-'));"
+        },
+        {
+          "oldText": "async function privateAgent(source, launchDir) {",
+          "newText": "async function privateAgent(source, launchDir, sharedLoginDir = selection()) {\n if (selection() !== sharedLoginDir) throw Error('SHARED_LOGIN_CONFLICT');"
+        },
+        {
+          "oldText": "  const from = path.join(source, file);",
+          "newText": "  if (selection() !== sharedLoginDir) throw Error('SHARED_LOGIN_CONFLICT');\n  if (sharedLoginDir && file === 'auth.json') continue;\n  const from = path.join(source, file);"
+        },
+        {
+          "oldText": "await privateAgent(config.agentDir, launchDir)",
+          "newText": "await privateAgent(config.agentDir, launchDir, sharedLoginDir)"
+        },
+        {
+          "oldText": "piCli: config.piCli, agentDir, resourceAgentDir:",
+          "newText": "piCli: config.piCli, agentDir, sharedLoginDir, resourceAgentDir:"
+        },
+        {
+          "oldText": "   if (deps.launch) await deps.launch(spec);",
+          "newText": "   await admit();\n   if (sharedLoginDir) spec.env.PI_SHARED_LOGIN_DIR = sharedLoginDir;\n   if (deps.launch) await deps.launch(spec);"
+        }
+      ]
+    },
+    "agent/window/bootstrap.cjs": {
+      "before": "9e7cbe9263479c2b02be0439e8150065a6444e984fc1cb65fe3f887792fa7e3b",
+      "after": "354b72f6eb8c08a2562038d6fe3b1971caa08a5185bb65cfe4e7477e7ce12dd2",
+      "edits": [
+        {
+          "oldText": "async function createRuntime(request) {",
+          "newText": "const { selection } = require('../shared-login/selector.cjs');\r\nconst { validateInstallation } = require('../shared-login/runtime-binding.cjs');\r\nconst selections = new WeakMap();\r\nasync function checkSelection(request) {\r\n const directory = selection(process.env, request);\r\n // Omission discovers the default once. A prepared request remains bound.\r\n if (selections.has(request) && selections.get(request) !== directory) throw Error('SHARED_LOGIN_CONFLICT');\r\n selections.set(request, directory);\r\n if (directory) {\r\n  const { sharedPreflight } = await import('../shared-login/client.mjs');\r\n  // Keep the post-preflight validation too; import cannot admit a runtime.\r\n  validateInstallation(request.piCli);\r\n  await sharedPreflight(request, process.env, directory);\r\n  if (selection(process.env, request) !== directory) throw Error('SHARED_LOGIN_CONFLICT');\r\n  validateInstallation(request.piCli);\r\n  request.sharedLoginDir = directory;\r\n  process.env.PI_SHARED_LOGIN_DIR = directory;\r\n }\r\n}\r\n\r\nasync function createRuntime(request) {\n await checkSelection(request);"
+        },
+        {
+          "oldText": " const { applyHttpProxySettings, configureHttpDispatcher } = await import",
+          "newText": " await checkSelection(request);\n const { applyHttpProxySettings, configureHttpDispatcher } = await import"
+        },
+        {
+          "oldText": " const sdk = await import(pathToFileURL(path.join(dist, 'index.js')).href);",
+          "newText": " await checkSelection(request);\n const sdk = await import(pathToFileURL(path.join(dist, 'index.js')).href);\n await checkSelection(request);"
+        },
+        {
+          "oldText": " const resources = await require('./resources.cjs').discover(sdk, request, globalSettings);",
+          "newText": " const resources = await require('./resources.cjs').discover(sdk, request, globalSettings);\n await checkSelection(request);"
+        },
+        {
+          "oldText": " const factory = async ({ cwd, sessionManager, sessionStartEvent }) => {",
+          "newText": " const factory = async ({ cwd, sessionManager, sessionStartEvent }) => {\n  await checkSelection(request);"
+        },
+        {
+          "oldText": "  const settingsManager = sdk.SettingsManager.inMemory",
+          "newText": "  await checkSelection(request);\n  const settingsManager = sdk.SettingsManager.inMemory"
+        },
+        {
+          "oldText": "  const loader = services.resourceLoader;",
+          "newText": "  await checkSelection(request);\n  const loader = services.resourceLoader;"
+        },
+        {
+          "oldText": "  if (!created.session.model || created.modelFallbackMessage)",
+          "newText": "  try { await checkSelection(request); } catch (e) { created.session.dispose(); throw e; }\n  if (!created.session.model || created.modelFallbackMessage)"
+        },
+        {
+          "oldText": "  const env = windows.cleanEnv();",
+          "newText": "  await checkSelection(request);\n  const env = windows.cleanEnv();"
+        },
+        {
+          "oldText": "const windows = require('./window.cjs');",
+          "newText": "const windows = require('./window.cjs');\r\nconst { sharedFailure } = require('../shared-login/presentation.cjs');"
+        },
+        {
+          "oldText": " } catch {\r\n  await windows.publishReady(request, { error: 'Pi TUI startup or Telegram logon failed.' }).catch(() => {});\r\n  console.error('Pi window startup was not confirmed.');",
+          "newText": " } catch (error) {\r\n  const reason = sharedFailure(error, Boolean(request.sharedLoginDir)) || 'Pi TUI startup or Telegram logon failed.';\r\n  await windows.publishReady(request, { error: reason }).catch(() => {});\r\n  console.error(reason);"
+        }
+      ]
+    }
+   }
+  },
+  "head": {
+   "baselineRevision": "90d238dc",
+   "files": {
+    "agent/window/window.cjs": {
+     "before": "4fe058038abe4213c4b7de0583626178c169270781935d40beb92e58ad9524d9",
+     "after": "1005600c0f36fefe6b81577094a791f9aa728fff7d232ca9d1961bb374db9bee",
+     "edits": [
+      {
+       "oldText": "const { watch } = require('node:fs');\n\n",
+       "newText": "const { watch } = require('node:fs');\nconst { selection } = require('../shared-login/selector.cjs');\nconst { validateInstallation } = require('../shared-login/runtime-binding.cjs');\n\n"
+      },
+      {
+       "oldText": " const allowed = ['home', 'projectsRoot', 'runtimeRoot', 'piCli', 'telegramExtension', 'telegramRuntime', 'leanMethod', 'agentDir'];",
+       "newText": " const allowed = ['home', 'projectsRoot', 'runtimeRoot', 'piCli', 'telegramExtension', 'telegramRuntime', 'leanMethod', 'agentDir', 'sharedLoginDir', 'credentialRenewalOwner', 'sharedLoginDisabled'];"
+      },
+      {
+       "oldText": " config ||= await loadConfig();",
+       "newText": " selection(process.env, config || {});\n config ||= await loadConfig();\n const sharedLoginDir = selection(process.env, config);\n const currentSelection = () => { if (selection(process.env, config) !== sharedLoginDir) throw Error('SHARED_LOGIN_CONFLICT'); };\n const admit = async () => {\n  currentSelection();\n  if (sharedLoginDir) {\n   const { sharedPreflight } = await import('../shared-login/client.mjs');\n   // Refuse before credential-capability access, after the import await too.\n   validateInstallation(config.piCli);\n   await sharedPreflight(config, process.env, sharedLoginDir); currentSelection();\n   validateInstallation(config.piCli);\n  }\n };\n await admit();"
+      },
+      {
+       "oldText": " const folder = mode === 'new' ? await prepareProject(input.target, config) : proposed;",
+       "newText": " await admit();\n const folder = mode === 'new' ? await prepareProject(input.target, config) : proposed;"
+      },
+      {
+       "oldText": " await deps.afterResolve?.();",
+       "newText": " await deps.afterResolve?.();\n await admit();"
+      },
+      {
+       "oldText": "  const launchDir = await fs.mkdtemp(path.join(runtime, 'launch-'));",
+       "newText": "  await admit();\n  const launchDir = await fs.mkdtemp(path.join(runtime, 'launch-'));"
+      },
+      {
+       "oldText": "piCli: config.piCli, agentDir: config.agentDir, telegramExtension:",
+       "newText": "piCli: config.piCli, agentDir: config.agentDir, sharedLoginDir, telegramExtension:"
+      },
+      {
+       "oldText": "   if (deps.launch) await deps.launch(spec);",
+       "newText": "   await admit();\n   if (sharedLoginDir) spec.env.PI_SHARED_LOGIN_DIR = sharedLoginDir;\n   if (deps.launch) await deps.launch(spec);"
+      }
+     ]
+    },
+    "agent/window/bootstrap.cjs": {
+     "before": "e0907932579cd53ea152db19732ceab46985a767682efeddb817de4a3e5203c0",
+     "after": "b0943a0f60c7b254ec7fdf7d5d0dba11a369703cd7d508bcc296a21e2a3cf616",
+     "edits": [
+      {
+       "oldText": "async function createRuntime(request) {",
+       "newText": "const { selection } = require('../shared-login/selector.cjs');\nconst { validateInstallation } = require('../shared-login/runtime-binding.cjs');\nconst { sharedFailure } = require('../shared-login/presentation.cjs');\nconst selections = new WeakMap();\nasync function checkSelection(request) {\n const directory = selection(process.env, request);\n // Omission discovers the default once. A prepared request remains bound.\n if (selections.has(request) && selections.get(request) !== directory) throw Error('SHARED_LOGIN_CONFLICT');\n selections.set(request, directory);\n if (directory) {\n  const { sharedPreflight } = await import('../shared-login/client.mjs');\n  // Keep the post-preflight validation too; import cannot admit a runtime.\n  validateInstallation(request.piCli);\n  await sharedPreflight(request, process.env, directory);\n  if (selection(process.env, request) !== directory) throw Error('SHARED_LOGIN_CONFLICT');\n  validateInstallation(request.piCli);\n  request.sharedLoginDir = directory;\n  process.env.PI_SHARED_LOGIN_DIR = directory;\n }\n}\n\nasync function createRuntime(request) {\n await checkSelection(request);"
+      },
+      {
+       "oldText": " const sdk = await import(pathToFileURL(path.join(dist, 'index.js')).href);",
+       "newText": " const sdk = await import(pathToFileURL(path.join(dist, 'index.js')).href);\n await checkSelection(request);"
+      },
+      {
+       "oldText": " const factory = async ({ cwd, sessionManager, sessionStartEvent }) => {",
+       "newText": " const factory = async ({ cwd, sessionManager, sessionStartEvent }) => {\n  await checkSelection(request);"
+      },
+      {
+       "oldText": "  const settingsManager = sdk.SettingsManager.inMemory",
+       "newText": "  await checkSelection(request);\n  const settingsManager = sdk.SettingsManager.inMemory"
+      },
+      {
+       "oldText": "  if (services.diagnostics.some(d => d.type === 'error') || services.resourceLoader.getExtensions().errors.length)",
+       "newText": "  await checkSelection(request);\n  if (services.diagnostics.some(d => d.type === 'error') || services.resourceLoader.getExtensions().errors.length)"
+      },
+      {
+       "oldText": "  if (!created.session.model || created.modelFallbackMessage)",
+       "newText": "  try { await checkSelection(request); } catch (e) { created.session.dispose(); throw e; }\n  if (!created.session.model || created.modelFallbackMessage)"
+      },
+      {
+       "oldText": "  const env = windows.cleanEnv();",
+       "newText": "  await checkSelection(request);\n  const env = windows.cleanEnv();"
+      },
+      {
+       "oldText": " } catch {\n  await windows.publishReady(request, { error: 'Pi TUI startup or Telegram logon failed.' }).catch(() => {});\n  console.error('Pi window startup was not confirmed.');",
+       "newText": " } catch (error) {\n  const reason = sharedFailure(error, Boolean(request.sharedLoginDir)) || 'Pi TUI startup or Telegram logon failed.';\n  await windows.publishReady(request, { error: reason }).catch(() => {});\n  console.error(reason);"
+      }
+     ]
+    }
+   }
+  }
+ }
+}

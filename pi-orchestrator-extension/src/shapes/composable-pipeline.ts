@@ -41,7 +41,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { estimateExecutorContextBudget } from "../executor-recovery/budget-estimator";
-import { injectContinuationGuardrail } from "../executor-recovery/contract-types";
+import { injectContinuationGuardrail, prepareContinuationRoute, readContinuationContract, type ContinuationRoute, type ExecutorContinuationContract } from "../executor-recovery/contract-types";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -86,6 +86,8 @@ interface CandidatePlan { index: number; agentName: string; plan: Plan; text: st
 interface ExecutorOutput {
   taskId: string; description: string; agentName: string;
   output: string; stderr?: string; exitCode: number | null; durationMs: number;
+  /** Inspection metadata only, never authority to spawn/replay. */
+  continuationContract?: ExecutorContinuationContract;
 }
 
 interface VerifierVote {
@@ -311,57 +313,21 @@ function resolveComposableRoutes(params: NormalizedParams): ComposableRoutes {
 }
 
 async function preflightComposableRoutes(
-  routes: ComposableRoutes,
-  phases: PipelinePhase[],
-  params: NormalizedParams,
-  signal: AbortSignal | undefined,
-  emit: (text: string) => void,
-  evidence: PreflightEvidence[],
+  routes: ComposableRoutes, phases: PipelinePhase[], params: NormalizedParams,
+  signal: AbortSignal | undefined, emit: (text: string) => void, evidence: PreflightEvidence[],
+  admission: import("../run-admission").AdmissionContext,
 ): Promise<SelectedRoutes> {
-  const selected: SelectedRoutes = {
-    planner: routes.planner.primary,
-    executor: routes.executor.primary,
-    verifier: routes.verifier.primary,
-  };
-  const usedRoles = new Set(phases.map((phase) => roleForPhase(phase.kind)));
-
-  for (const role of ["planner", "executor", "verifier"] as const) {
-    if (!usedRoles.has(role)) continue;
-    const candidates = [routes[role].primary, ...routes[role].fallbacks];
-    if (!params.preflight) {
-      evidence.push({ role, ...candidates[0], status: "skipped", selected: true });
-      continue;
-    }
-
-    let healthy: ResolvedRoute | undefined;
-    for (const [index, route] of candidates.entries()) {
-      const [result] = await preflightProviderHealth(
-        [{ roles: [`composable-${role}`], provider: route.provider, model: route.model }],
-        {
-          cwd: params.cwd,
-          allowLocalModel: params.allowLocalModel,
-          signal,
-          onProgress: emit,
-          timeoutMs: 20_000,
-        },
-      );
-      const status = result?.ok ? "healthy" : "failed";
-      evidence.push({ role, ...route, status, selected: Boolean(result?.ok) });
-      if (result?.ok) {
-        healthy = route;
-        if (index > 0) emit(`Composable ${role} route selected fallback ${index}: ${route.provider}/${route.model}.`);
-        break;
-      }
-    }
-    if (!healthy) {
-      throw new PipelineConfigurationError(
-        "ROUTE_PREFLIGHT_FAILED",
-        `No healthy ${role} route remained after ${candidates.length} preflight attempt(s).`,
-        { role, candidates },
-      );
-    }
-    selected[role] = healthy;
+  const selected: SelectedRoutes = { planner: routes.planner.primary, executor: routes.executor.primary, verifier: routes.verifier.primary };
+  const usedRoles = [...new Set(phases.map(phase => roleForPhase(phase.kind)))];
+  if (!params.preflight) {
+    usedRoles.forEach(role => evidence.push({ role, ...selected[role], status: "skipped", selected: true }));
+    return selected;
   }
+  const results = await preflightProviderHealth(usedRoles.map(role => ({ roles: [role], ...selected[role] })), {
+    admission, cwd: params.cwd, allowLocalModel: params.allowLocalModel, signal, onProgress: emit,
+    timeoutMs: 20_000, totalTimeoutMs: 75_000, maxRetries: params.maxRetries,
+  });
+  for (const result of results) for (const role of result.roles) evidence.push({ role: role as keyof SelectedRoutes, ...selected[role as keyof SelectedRoutes], status: result.ok ? "healthy" : "failed", selected: result.ok });
   return selected;
 }
 
@@ -383,7 +349,7 @@ async function runComposablePipeline(
 ): Promise<OrchestrationShapeResult> {
   const { params, signal, onUpdate, inheritedModel, agents, inferredModelRouting } = context;
   const emit = (text: string) => onUpdate?.({ content: [{ type: "text", text }] });
-  const spawnGuard = new SpawnGuard(params.maxSubagents);
+  const spawnGuard = new SpawnGuard(context.admission, params.maxSubagents);
 
   // Parse and validate the entire declared pipeline before the first spawn.
   emit("Composable pipeline: parsing configuration...");
@@ -394,7 +360,7 @@ async function runComposablePipeline(
   const routingEvidence: RoutingEvidence[] = [];
   const preflightEvidence: PreflightEvidence[] = [];
   const selectedRoutes = await preflightComposableRoutes(
-    configuredRoutes, phases, params, signal, emit, preflightEvidence,
+    configuredRoutes, phases, params, signal, emit, preflightEvidence, context.admission,
   );
   emit(`Pipeline: ${phases.map((p) => `${p.kind}×${p.count}`).join(" → ") || "(empty)"}`);
 
@@ -415,7 +381,7 @@ async function runComposablePipeline(
   const maxRetries = Number.isFinite(params.maxRetries) ? Math.max(0, Math.trunc(params.maxRetries)) : 0;
 
   // Declared phases run once. Only the execute→verify segment below can repeat.
-  for (const phase of phases) {
+  for (const [phaseOrdinal, phase] of phases.entries()) {
     throwIfAborted(signal);
     emit(`Phase ${phase.kind.toUpperCase()}: spawning ${phase.count} agent(s)...`);
 
@@ -423,24 +389,24 @@ async function runComposablePipeline(
       case "research":
         research = await runPhase("research", phase, params, agents, spawnGuard, signal,
           emit, inheritedModel, selectedRoutes.planner, routingEvidence,
-          (idx, total) => buildPhasePrompt("research", idx, total, params.task, inferredModelRouting));
+          (idx, total) => buildPhasePrompt("research", idx, total, params.task, inferredModelRouting), phaseOrdinal);
         break;
       case "hypothesize":
         hypotheses = await runPhase("hypothesize", phase, params, agents, spawnGuard, signal,
           emit, inheritedModel, selectedRoutes.planner, routingEvidence,
-          (idx, total) => buildPhasePrompt("hypothesize", idx, total, params.task, inferredModelRouting));
+          (idx, total) => buildPhasePrompt("hypothesize", idx, total, params.task, inferredModelRouting), phaseOrdinal);
         break;
       case "critique":
         critiques = await runPhase("critique", phase, params, agents, spawnGuard, signal,
           emit, inheritedModel, selectedRoutes.planner, routingEvidence,
           (idx, total) => buildPhasePrompt("critique", idx, total, params.task, inferredModelRouting,
-            hypotheses, undefined, candidatePlans));
+            hypotheses, undefined, candidatePlans), phaseOrdinal);
         break;
       case "synthesize":
         syntheses = await runPhase("synthesize", phase, params, agents, spawnGuard, signal,
           emit, inheritedModel, selectedRoutes.planner, routingEvidence,
           (idx, total) => buildPhasePrompt("synthesize", idx, total, params.task, inferredModelRouting,
-            hypotheses, critiques, candidatePlans, expectedExecuteCount));
+            hypotheses, critiques, candidatePlans, expectedExecuteCount), phaseOrdinal);
         if (candidatePlans.length > 0 && syntheses.length > 0) {
           // The synthesis phase is the declared final-plan conversion. Its JSON
           // is parsed directly; malformed text converts deterministically to a
@@ -469,22 +435,22 @@ async function runComposablePipeline(
       case "execute":
         retryableExecutePhase = phase;
         executorOutputs = await runExecutePhase(params, agents, spawnGuard, signal, emit,
-          inheritedModel, selectedRoutes.executor, routingEvidence, plan, phase);
+          inheritedModel, selectedRoutes.executor, routingEvidence, plan, phase, context.runId, 1, phaseOrdinal);
         break;
       case "verify": {
         voteResult = await runVerifyPhase(params, agents, spawnGuard, signal, emit,
           inheritedModel, selectedRoutes.verifier, routingEvidence, inferredModelRouting,
-          phase, plan, executorOutputs, hypotheses, critiques, syntheses);
+          phase, plan, executorOutputs, hypotheses, critiques, syntheses, 1, phaseOrdinal);
         if (retryableExecutePhase) {
           attempts.push(toAttemptRecord(attempts.length + 1, executorOutputs, voteResult));
           for (let retry = 1; voteResult.passes <= voteResult.fails && retry <= maxRetries; retry++) {
             throwIfAborted(signal);
             emit(`Verifier majority FAIL: retrying execute → verify (${retry}/${maxRetries}).`);
             executorOutputs = await runExecutePhase(params, agents, spawnGuard, signal, emit,
-              inheritedModel, selectedRoutes.executor, routingEvidence, plan, retryableExecutePhase);
+              inheritedModel, selectedRoutes.executor, routingEvidence, plan, retryableExecutePhase, context.runId, attempts.length + 1, phases.indexOf(retryableExecutePhase));
             voteResult = await runVerifyPhase(params, agents, spawnGuard, signal, emit,
               inheritedModel, selectedRoutes.verifier, routingEvidence, inferredModelRouting,
-              phase, plan, executorOutputs, hypotheses, critiques, syntheses);
+              phase, plan, executorOutputs, hypotheses, critiques, syntheses, attempts.length + 1, phaseOrdinal);
             attempts.push(toAttemptRecord(attempts.length + 1, executorOutputs, voteResult));
           }
         }
@@ -519,13 +485,14 @@ async function runPhase<T extends { index: number; agentName: string; text: stri
   route: ResolvedRoute,
   routingEvidence: RoutingEvidence[],
   buildPrompt: (index: number, total: number) => string,
+  phaseOrdinal = 0,
 ): Promise<T[]> {
   const items = Array.from({ length: phase.count }, (_, i) => i);
   const results = await runBoundedPool(items, MAX_PHASE_CONCURRENCY, signal, async (index, _pi, ws) => {
     const prompt = buildPrompt(index, phase.count);
     const result = await spawnChecked(
       spawnGuard, params, agents, phase.agentName, prompt, ws, emit,
-      inheritedModel, route, roleForPhase(kind), kind, index + 1, routingEvidence,
+      inheritedModel, route, roleForPhase(kind), kind, index + 1, routingEvidence, false, params.cwd, `phase-${phaseOrdinal}:${kind}`,
     );
 
     // Budget estimation
@@ -581,6 +548,9 @@ async function runExecutePhase(
   routingEvidence: RoutingEvidence[],
   plan: Plan | null,
   phase: PipelinePhase,
+  runId?: string,
+  attempt = 1,
+  phaseOrdinal = 0,
 ): Promise<ExecutorOutput[]> {
   const effective = (plan && plan.tasks.length > 0) ? plan : {
     tasks: [{ id: "task-1", description: params.task, dependsOn: [] }],
@@ -600,7 +570,8 @@ async function runExecutePhase(
   const waves = buildExecutionWaves(executionTasks);
 
   const results = await runWorkGraph(waves, DEFAULT_EXEC_CONCURRENCY, signal, async (task, phaseIndex, ws) => {
-    const prompt = buildExecutorPrompt(params.task, effective, task);
+    const continuationRoute = prepareContinuationRoute(runId, task.id, params.cwd, params.externalEvidenceRoots);
+    const prompt = buildExecutorPrompt(params.task, effective, task, continuationRoute);
     const resolvedAgent = task.agent?.trim() && agents.has(task.agent.trim())
       ? task.agent.trim() : params.executorAgent;
     if (resolvedAgent !== params.executorAgent) {
@@ -611,7 +582,7 @@ async function runExecutePhase(
     }
     const result = await spawnChecked(
       spawnGuard, params, agents, resolvedAgent, prompt, ws, emit, inheritedModel,
-      route, "executor", "execute", phaseIndex + 1, routingEvidence, true,
+      route, "executor", "execute", phaseIndex + 1, routingEvidence, true, params.cwd, `execute-${phaseOrdinal}-${attempt}-${waves.findIndex(wave => wave.includes(task))}`, attempt, `${phaseOrdinal}:${task.id}`,
     );
 
     // Budget estimation
@@ -630,12 +601,13 @@ async function runExecutePhase(
       taskId: task.id, description: task.description, agentName: result.agentName,
       output: result.text, stderr: result.stderr || undefined,
       exitCode: result.exitCode, durationMs: result.durationMs,
+      continuationContract: readContinuationContract(task.id, continuationRoute) ?? undefined,
     };
   });
 
   // Artifact evidence collection
   try {
-    const gitResult = spawnSync("git", ["status", "--short"], { cwd: params.cwd, encoding: "utf-8", timeout: 5000 });
+    const gitResult = spawnSync("git", ["status", "--short"], { cwd: params.cwd, encoding: "utf-8", timeout: 5000, windowsHide: true });
     if (gitResult.status === 0 && gitResult.stdout.trim()) {
       const changedFiles = gitResult.stdout.trim().split("\n").filter(Boolean);
       emit(`Artifact evidence: ${changedFiles.length} file(s) on disk.`);
@@ -692,6 +664,8 @@ async function runVerifyPhase(
   hypotheses: Hypothesis[],
   critiques: Critique[],
   syntheses: Synthesis[],
+  attempt = 1,
+  phaseOrdinal = 0,
 ): Promise<{ votes: VerifierVote[]; passes: number; fails: number }> {
   const count = Math.min(phase.count, MAX_VERIFIER_COUNT);
   const artifactDir = mkdtempSync(path.join(os.tmpdir(), "pi-composable-verifier-"));
@@ -711,7 +685,7 @@ async function runVerifyPhase(
         const result = await spawnChecked(
           spawnGuard, params, agents, verifier.agentName, verifier.prompt, ws, emit,
           inheritedModel, route, "verifier", "verify", verifier.index, routingEvidence,
-          false, artifactDir,
+          false, artifactDir, `verify-${phaseOrdinal}-${attempt}`, attempt, `${phaseOrdinal}:verifier-${verifier.index}`,
         );
         const parsed = parseVerifierResult(result.text);
         emit(`Verifier ${verifier.index}/${count}: ${parsed.status.toUpperCase()} (${parsed.reasons.join("; ") || "no reasons"}).`);
@@ -808,7 +782,7 @@ function buildPlanPrompt(
   return `You are independent planner ${plannerIndex + 1} of ${plannerTotal} in a composable orchestration pipeline. Produce your own candidate execution plan; do not copy another planner. Return JSON:\n{"tasks":[{"id":"...","description":"...","dependsOn":[]}],"notes":"..."}\n\nOriginal task:\n${originalTask}\n\nPrior phase outputs:\n${priorText}\n\nRules: Return exactly ${expectedExecuteCount} task(s) so declared execute cardinality is honored. Keep task IDs stable (task-1, task-2...). Make descriptions self-contained. Do not execute. Route selection is orchestrator-owned; do not emit agent/model/provider fields.`;
 }
 
-function buildExecutorPrompt(originalTask: string, plan: Plan, task: PlanTask): string {
+function buildExecutorPrompt(originalTask: string, plan: Plan, task: PlanTask, continuationRoute?: ContinuationRoute): string {
   // Escape clause scanning & rewriting
   const escapeClauses = scanEscapeClauses(task.description);
   let sanitizedDescription = task.description;
@@ -832,7 +806,7 @@ function buildExecutorPrompt(originalTask: string, plan: Plan, task: PlanTask): 
 
   const planJson = truncateWithNotice(JSON.stringify(plan, null, 2), MAX_PHASE_CHARS * 2, "full plan");
   const taskJson = JSON.stringify(sanitizedTask, null, 2);
-  const guardrail = injectContinuationGuardrail(task.id);
+  const guardrail = injectContinuationGuardrail(task.id, continuationRoute);
   return `You are executing one task from a deterministic composable orchestration.\n\nOriginal task:\n${originalTask}\n\nFull plan:\n${planJson}\n\nAssigned executor task:\n${taskJson}${escapeNote}${outputTypeBlock}\n\nComplete only the assigned task. Return a concise report.\n${guardrail}`;
 }
 
@@ -1319,12 +1293,19 @@ async function spawnChecked(
   routingEvidence: RoutingEvidence[],
   phaseMutates = false,
   spawnCwd = params.cwd,
+  batchKey = `${phase}:${role}`,
+  attempt = 1,
+  operationKey = `${batchKey}:${phaseIndex}`,
 ): Promise<SubagentResult> {
-  const spawned = spawnGuard.reserve();
+  const spawned = spawnGuard.spawned;
   onProgress?.(`Spawning ${agentName} (${spawned}/${spawnGuard.cap}) in ${spawnCwd}`);
-  const result = await spawnSubagent(agentName, task, {
+  const result = await spawnSubagent(agentName, task, { admission: { ...spawnGuard.batch(batchKey), operation: operationKey,
+    ...(attempt > 1 ? { entitlement: { kind: "retry" as const, key: operationKey, limit: params.maxRetries } } : {}) }, admissionScope: spawnGuard, 
     agents, cwd: spawnCwd, allowLocalModel: params.allowLocalModel,
     signal, inheritedModel, onProgress, modelOverride, phaseMutates,
+    // Phase cwd/artifacts may be deleted as soon as this call returns. A root
+    // model report is not transport/native settlement; retain them until EOF.
+    waitForSettlement: true,
   });
   routingEvidence.push({
     phase,

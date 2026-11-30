@@ -1,26 +1,34 @@
 #!/usr/bin/env node
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const Module = require("node:module");
+const { scopedLoader, deny } = require('./fixtures/round10-ordinary-safety.cjs');
+const boundaries = require('./fixtures/round10-mission-boundaries.cjs');
+const { mission } = boundaries;
+const PROJECT_ROOT = path.resolve(__dirname, '..');
 
-const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_NODE_MODULES = path.join(PROJECT_ROOT, "node_modules");
-process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
-Module._initPaths();
-const createJiti = require(path.join(PI_NODE_MODULES, "@earendil-works", "pi-coding-agent", "node_modules", "jiti", "lib", "jiti.cjs"));
-const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-const mission = jiti(path.join(PROJECT_ROOT, "src", "mission", "index.ts"));
-const missionTool = jiti(path.join(PROJECT_ROOT, "src", "mission", "tool.ts"));
-
-(async () => {
-  const loadProbe = spawnSync(process.execPath, [path.join(__dirname, "fixtures", "durable-mission-load-without-process-inspection.cjs")], {
-    cwd: PROJECT_ROOT, encoding: "utf8", windowsHide: true,
-  });
-  assert.equal(loadProbe.status, 0, `${loadProbe.stdout}\n${loadProbe.stderr}`);
-  assert.match(loadProbe.stdout, /PASS extension load/);
+async function run() {
+  // Import/registration must not inspect a process, even when inspection fails.
+  const { createIntegrationBoundary } = require('./fixtures/round10-integration-boundary.cjs');
+  const extensionEnv = { ...process.env };
+  const extensionBoundary = createIntegrationBoundary({ env: extensionEnv });
+  extensionBoundary.load(path.join(PROJECT_ROOT, 'src/mission/process.ts')).SystemProcessInspector.prototype.inspect = deny('extension-load process inspection');
+  const extension = extensionBoundary.load(path.join(PROJECT_ROOT, 'src/index.ts')).default;
+  const toolsForLoad = new Map();
+  extension({ registerTool(tool) { toolsForLoad.set(tool.name, tool); }, registerCommand() {} });
+  for (const name of ['orchestrate', 'orchestrate_next', 'orchestrate_mission']) assert.ok(toolsForLoad.has(name));
+  const guarded = new Set();
+  extension({ registerTool(tool) {
+    if (tool.name === 'orchestrate_mission') throw Error('synthetic optional registration failure');
+    guarded.add(tool.name);
+  }, registerCommand() {} });
+  assert.ok(guarded.has('orchestrate')); assert.ok(guarded.has('orchestrate_next'));
+  extensionEnv.PI_ORCHESTRATOR_TEST_FAIL_MISSION_MODULE = '1';
+  await assert.rejects(() => toolsForLoad.get('orchestrate_mission').execute('synthetic', { action: 'inspect', runId: 'unused' }), /synthetic durable mission module load failure/);
+  delete extensionEnv.PI_ORCHESTRATOR_TEST_FAIL_MISSION_MODULE;
+  for (const name of ['orchestrate', 'orchestrate_next', 'orchestrate_mission']) assert.ok(toolsForLoad.has(name), 'lazy shell remains available after failed import');
+  extensionBoundary.model.assertSettled();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "durable-mission-tool-"));
   try {
     const cwd = path.join(root, "workspace");
@@ -29,8 +37,8 @@ const missionTool = jiti(path.join(PROJECT_ROOT, "src", "mission", "tool.ts"));
     fs.mkdirSync(cwd);
     fs.writeFileSync(path.join(cwd, "validate.cjs"), [
       "const fs = require('node:fs');",
-      "const actual = fs.existsSync('product.txt') ? fs.readFileSync('product.txt', 'utf8') : '';",
-      "if (actual !== 'fixed\\n') { console.error('not fixed'); process.exit(2); }",
+      "let actual = ''; try { actual = fs.readFileSync('product.txt', 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }",
+      "require('node:assert/strict').equal(actual, 'fixed\\n', 'not fixed');",
       "console.log('PASS');",
     ].join("\n"));
     const factory = new mission.ScriptedMissionWorkerFactory({
@@ -40,6 +48,16 @@ const missionTool = jiti(path.join(PROJECT_ROOT, "src", "mission", "tool.ts"));
         { events: [{ type: "settled", cursor: "resumed-cursor", tokens: 25 }] },
       ],
     });
+    // The public tool and mission handlers are unchanged. Inject only the
+    // logical process inspector at their existing argument boundary.
+    const inspector = { inspect(pid) {
+      return pid === process.pid ? new mission.SystemProcessInspector().inspect(pid) : factory.inspect(pid);
+    } };
+    const missionTool = scopedLoader({ globals: boundaries.clock.globals(), dependencies: ['@earendil-works/pi-ai', 'typebox'], mocks: {
+      '@earendil-works/pi-coding-agent': { defineTool: value => value, getPackageDir: deny('package discovery') },
+      './runner': { ...mission, runDurableMission: options => mission.runDurableMission({ ...options, processInspector: inspector }) },
+      './inspection': { ...mission, inspectDurableMission: options => mission.inspectDurableMission({ ...options, processInspector: inspector }) },
+    }, process: { pid: process.pid } }).load(path.join(PROJECT_ROOT, 'src/mission/tool.ts'));
     const tools = new Map();
     const fakePi = {
       registerTool(definition) { tools.set(definition.name, definition); },
@@ -102,11 +120,14 @@ const missionTool = jiti(path.join(PROJECT_ROOT, "src", "mission", "tool.ts"));
     assert.equal(cancelled.details.state, "CANCELLED");
     assert.equal(factory.sessions.length, sessionsBeforeAbort, "pre-aborted public invocation must not open a worker");
 
-    console.log("PASS durable-mission tool: opt-in registration, pinned inspection/resume, exact session recovery, abort, progress, and terminal validation");
+    boundaries.assertSettled();
+    console.log("PASS durable-mission tool (logical): opt-in registration, pinned inspection/resume, exact session recovery, abort, progress, and terminal validation");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-})().catch((error) => {
+}
+module.exports = { run };
+if (require.main === module) run().catch((error) => {
   console.error(error?.stack || error);
   process.exitCode = 1;
 });

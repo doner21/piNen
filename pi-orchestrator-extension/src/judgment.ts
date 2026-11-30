@@ -253,7 +253,7 @@ export function detectFalsePassContradiction(options: {
 
 // ── Structured provider errors (F5) ────────────────────────────────────────
 
-export type ProviderErrorType = "rate_limit" | "auth" | "not_found" | "network" | "timeout" | "aborted" | "unknown";
+export type ProviderErrorType = "rate_limit" | "auth" | "not_found" | "setting_refusal" | "cleanup" | "network" | "timeout" | "aborted" | "unknown";
 
 export interface ProviderHealthError {
   provider?: string;
@@ -274,14 +274,15 @@ export function parseProviderError(
   model?: string,
 ): ProviderHealthError {
   const text = String(rawText ?? "");
-  const compact = text.replace(/\s+/g, " ").trim();
-
   let type: ProviderErrorType = "unknown";
-  if (/preflight[^\n]*aborted|orchestration aborted|abortsignal/i.test(text)) type = "aborted";
-  else if (/preflight[^\n]*time(?:d)?\s*out|preflight_timeout/i.test(text)) type = "timeout";
+  if (/\bWORKER_RETRY_CONFIGURATION_REQUIRED\b/.test(text)) type = "setting_refusal";
+  else if (/\btype=setting_refusal\b|unsupported.{0,50}(?:thinking|reasoning)|(?:thinking|reasoning).{0,80}(?:not supported|unsupported|invalid|not allowed)|(?:setting|parameter).{0,60}(?:not supported|unsupported)/i.test(text)) type = "setting_refusal";
+  else if (/WORKER_PROCESS_GENERATION_NOT_CLEAN|RETRY_PREDECESSOR_CLEANUP_UNPROVEN|CLEANUP_FAILURE/i.test(text)) type = "cleanup";
+  else if (/preflight[^\n]*aborted|orchestration aborted|abortsignal/i.test(text)) type = "aborted";
+  else if (/preflight[^\n]*time(?:d)?\s*out|preflight_timeout|\betimedout\b|\btimeout\b|timed?\s*out/i.test(text)) type = "timeout";
   else if (/\b429\b|rate[\s_-]?limit|usage[\s_-]?limit|quota/i.test(text)) type = "rate_limit";
   else if (/no api key|api key|unauthorized|\b401\b|\b403\b|invalid[\s_-]?key|expired.*(token|oauth)|oauth.*expired|authentication/i.test(text)) type = "auth";
-  else if (/\b404\b|model.{0,20}not found|unknown model|no such model/i.test(text)) type = "not_found";
+  else if (/\b404\b|model.{0,20}not found|unknown model|no such model|(?:unsupported|unavailable) model|model.{0,40}(?:unavailable|not supported)/i.test(text)) type = "not_found";
   else if (/econnrefused|econnreset|etimedout|enotfound|network|socket hang up|fetch failed|timed? ?out/i.test(text)) type = "network";
 
   let resetsAt: string | undefined;
@@ -291,8 +292,13 @@ export function parseProviderError(
     text.match(/retry[-_ ]after["':\s]+"?([0-9]+)/i);
   if (resetsMatch) resetsAt = resetsMatch[1];
 
-  const message =
-    compact.length > 400 ? `${compact.slice(0, 400)}… (raw error truncated)` : compact || "unknown provider error";
+  // Provider diagnostics are classified in memory only. Persist safe labels,
+  // never a truncated provider body (which can still contain credentials).
+  const message = ({
+    rate_limit: "MODEL RATE LIMIT", auth: "MODEL AUTH REFUSAL", not_found: "MODEL UNAVAILABLE",
+    setting_refusal: "SETTING REFUSAL", cleanup: "CLEANUP FAILURE", network: "MODEL NETWORK FAILURE",
+    timeout: "MODEL TIMEOUT", aborted: "MODEL ABORTED", unknown: /policy|refus(?:al|ed)|flagged for possible .*risk|forbidden/i.test(text) ? "MODEL POLICY REFUSAL" : "MODEL FAILURE",
+  } satisfies Record<ProviderErrorType, string>)[type];
 
   const error: ProviderHealthError = { type, message };
   if (provider) error.provider = provider;

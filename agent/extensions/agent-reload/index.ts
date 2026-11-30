@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import { promises as fsp } from "node:fs";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 
 /**
  * Agent-operated Pi reload bridge — public command-dispatch +
@@ -35,7 +36,6 @@ import { randomUUID } from "node:crypto";
  */
 const RELOAD_COMMAND = "agent-reload-runtime";
 const POLL_INTERVAL_MS = 500;
-const MAX_WAIT_MS = 30_000;
 const IDLE_TICKS_REQUIRED = 2;
 const VERIFICATION_TIMEOUT_MS = 6_000;
 const EXECUTE_COMMAND_HARD_TIMEOUT_MS = 25_000;
@@ -106,6 +106,18 @@ const CANONICAL_DIAG_PATH = resolve(CANONICAL_DIAG_DIR, "agent-reload-diagnostic
 /** Authoritative success signal emitted by session_shutdown handler. */
 const RELOAD_CONFIRMATION = "session_shutdown:reload";
 
+function hasRequestId(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
+function isConfirmed(value: Partial<ReloadDiagnostics>, current: ReloadDiagnostics): boolean {
+	return hasRequestId(current.requestId) && value.requestId === current.requestId &&
+		value.reloadConfirmed === true && value.confirmedBy === RELOAD_CONFIRMATION &&
+		typeof value.confirmedAt === "number" && Number.isFinite(value.confirmedAt) &&
+		typeof current.requested === "number" && Number.isFinite(current.requested) &&
+		value.confirmedAt >= current.requested;
+}
+
 /**
  * Write diagnostics to the ONE canonical location with success-preserving
  * merge semantics (backported from agent-new-session v3 lifecycle-race-fix).
@@ -113,8 +125,8 @@ const RELOAD_CONFIRMATION = "session_shutdown:reload";
  * Rules:
  *  - One canonical path: ~/.pi/agent/agent-reload-diagnostics.json always.
  *  - Atomic write: temp file + rename (survives partial-write during teardown).
- *  - Success-preserving: once reloadConfirmed is observed, phase is locked to
- *    "done" and failure fields are cleared (confirmation dominance).
+ *  - Success-preserving only for a complete, same-request shutdown confirmation.
+ *    A fresh scheduled request starts with clean timing and control fields.
  *  - Write failures are logged to stderr; never swallowed silently.
  *  - Merge: patch overwrites scalars; arrays append and cap.
  */
@@ -137,54 +149,49 @@ async function writeDiagnosticsOnce(
 	try {
 		await fsp.mkdir(CANONICAL_DIAG_DIR, { recursive: true });
 
-		// 1. Read existing file; recover confirmation from raw text if malformed.
-		let raw: string | undefined;
-		let existing: ReloadDiagnostics;
-		let recoveredConfirmation = false;
-
+		const empty: ReloadDiagnostics = {
+			phase: "idle", attempts: 0, cwd: _cwd, executeCommandAvailable: false,
+		};
+		let existing = empty;
 		try {
-			raw = await fsp.readFile(CANONICAL_DIAG_PATH, "utf8");
-			existing = JSON.parse(raw as string);
-		} catch {
-			if (raw !== undefined) {
-				// JSON parse failed — check raw text for confirmation evidence.
-				if (raw.includes('"reloadConfirmed"') && raw.includes('true') &&
-				    raw.includes('"confirmedBy"') && raw.includes(`"${RELOAD_CONFIRMATION}"`)) {
-					recoveredConfirmation = true;
-				}
+			const parsed = JSON.parse(await fsp.readFile(CANONICAL_DIAG_PATH, "utf8"));
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && hasRequestId(parsed.requestId)) {
+				existing = parsed;
 			}
-			existing = {
-				phase: "idle",
-				attempts: 0,
-				cwd: _cwd,
-				executeCommandAvailable: false,
-			};
-		}
+		} catch { /* Missing/malformed text is not confirmation evidence. */ }
 
-		// 2. Merge: patch overwrites scalars; arrays append and cap.
-		const merged: ReloadDiagnostics = { ...existing, ...patch };
+		const sameRequest = hasRequestId(patch.requestId) && patch.requestId === existing.requestId;
+		const freshRequest = hasRequestId(patch.requestId) && patch.phase === "polling" &&
+			typeof patch.scheduled === "number" && Number.isFinite(patch.scheduled) &&
+			patch.requested === patch.scheduled;
+		const accepted = sameRequest || freshRequest;
+		const base = freshRequest && !sameRequest ? empty : existing;
+		const merged: ReloadDiagnostics = { ...base, ...(accepted ? patch : {}) };
 
-		if (patch.executeEntries && existing.executeEntries) {
-			merged.executeEntries = [...existing.executeEntries, ...patch.executeEntries].slice(-20);
-		} else if (existing.executeEntries && !patch.executeEntries) {
-			merged.executeEntries = existing.executeEntries;
-		}
-		if (patch.tickLog && existing.tickLog) {
-			merged.tickLog = [...existing.tickLog, ...patch.tickLog].slice(-80);
-		} else if (existing.tickLog && !patch.tickLog) {
-			merged.tickLog = existing.tickLog;
-		}
+		// Execute history spans requests; idle ticks belong to the current request.
+		merged.executeEntries = [
+			...(Array.isArray(existing.executeEntries) ? existing.executeEntries : []),
+			...(patch.executeEntries ?? []),
+		].slice(-20);
+		merged.tickLog = [
+			...(Array.isArray(base.tickLog) ? base.tickLog : []),
+			...(accepted ? patch.tickLog ?? [] : []),
+		].slice(-80);
 
-		// 3. Success-preserving: if confirmation was ever observed, force canonical success.
-		const confirmationObserved =
-			recoveredConfirmation ||
-			merged.reloadConfirmed === true ||
-			merged.confirmedBy === RELOAD_CONFIRMATION;
+		const confirmation = isConfirmed(base, merged) ? base :
+			accepted && isConfirmed(patch, merged) ? patch : undefined;
+		if (!confirmation) {
+			delete merged.reloadConfirmed;
+			delete merged.confirmedAt;
+			delete merged.confirmedBy;
+			if (merged.phase === "done") merged.phase = "failed";
+		}
 
 		merged.lastUpdated = new Date().toISOString();
 
-		if (confirmationObserved) {
+		if (confirmation) {
 			merged.phase = "done";
+			merged.confirmedAt = confirmation.confirmedAt;
 			merged.reloadConfirmed = true;
 			merged.confirmedBy = RELOAD_CONFIRMATION;
 			merged.reloadSilentlyFailed = false;
@@ -243,7 +250,8 @@ function clearAllTimers(): void {
  * for the success-preserving writer in session_shutdown and any late write.
  * Only clear it when starting a new request cycle (scheduleIdleReload).
  */
-function resetToIdle(cwd: string): void {
+function resetToIdle(cwd: string, requestId: string): void {
+	if (activeRequestId !== requestId) return;
 	clearAllTimers();
 	phase = "idle";
 	activeRequestId = undefined;
@@ -259,6 +267,7 @@ function scheduleIdleReload(pi: ExtensionAPI, ctx: ExtensionContext): void {
 	if (phase !== "idle" && phase !== "done" && phase !== "failed") {
 		// Should not reach here (execute() guards), but be safe.
 		void writeDiagnostics({
+			requestId: activeRequestId,
 			phase,
 			error: `scheduleIdleReload called from non-terminal phase ${phase}; coalesced`,
 			cwd: ctx.cwd,
@@ -268,7 +277,8 @@ function scheduleIdleReload(pi: ExtensionAPI, ctx: ExtensionContext): void {
 
 	phase = "polling";
 	reloadConfirmed = false;
-	activeRequestId = `reload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+	const requestId = `reload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+	activeRequestId = requestId;
 
 	const startedAt = Date.now();
 	const cwd = ctx.cwd;
@@ -276,7 +286,7 @@ function scheduleIdleReload(pi: ExtensionAPI, ctx: ExtensionContext): void {
 	let attempts = 0;
 
 	void writeDiagnostics({
-		requestId: activeRequestId,
+		requestId,
 		phase: "polling",
 		scheduled: startedAt,
 		requested: startedAt,
@@ -286,22 +296,8 @@ function scheduleIdleReload(pi: ExtensionAPI, ctx: ExtensionContext): void {
 	}, cwd);
 
 	pollInterval = setInterval(() => {
+		if (activeRequestId !== requestId) return;
 		attempts++;
-
-		// --- max-wait timeout ---
-		if (Date.now() - startedAt > MAX_WAIT_MS) {
-			void writeDiagnostics({
-				requestId: activeRequestId,
-				phase: "failed",
-				attempts,
-				timeout: true,
-				error: `idle poll timed out after ${MAX_WAIT_MS}ms without ${IDLE_TICKS_REQUIRED} stable idle ticks`,
-				cwd,
-				executeCommandAvailable,
-			}, cwd);
-			resetToIdle(cwd);
-			return;
-		}
 
 		// --- stable idle check: isIdle AND no pending messages ---
 		let isIdle = false;
@@ -314,14 +310,14 @@ function scheduleIdleReload(pi: ExtensionAPI, ctx: ExtensionContext): void {
 				: false;
 		} catch (e) {
 			void writeDiagnostics({
-				requestId: activeRequestId,
+				requestId,
 				phase: "failed",
 				attempts,
 				error: `isIdle/hasPendingMessages error: ${(e as Error).message}`,
 				cwd,
 				executeCommandAvailable,
 			}, cwd);
-			resetToIdle(cwd);
+			resetToIdle(cwd, requestId);
 			return;
 		}
 		const stableIdle = isIdle && !hasPending;
@@ -333,7 +329,7 @@ function scheduleIdleReload(pi: ExtensionAPI, ctx: ExtensionContext): void {
 
 		// per-tick log (cap applied in writeDiagnostics)
 		void writeDiagnostics({
-			requestId: activeRequestId,
+			requestId,
 			phase: "polling",
 			attempts,
 			tickLog: [{ ts: Date.now(), isIdle, hasPendingMessages: hasPending, stableIdle, idleTicks }],
@@ -346,7 +342,7 @@ function scheduleIdleReload(pi: ExtensionAPI, ctx: ExtensionContext): void {
 			if (pollInterval) { clearInterval(pollInterval); pollInterval = undefined; }
 			phase = "command-in-flight";
 			void writeDiagnostics({
-				requestId: activeRequestId,
+				requestId,
 				phase: "command-in-flight",
 				idleDetected: Date.now(),
 				attempts,
@@ -382,7 +378,7 @@ function fireReload(
 			cwd,
 			executeCommandAvailable,
 		}, cwd);
-		resetToIdle(cwd);
+		resetToIdle(cwd, requestId);
 		return;
 	}
 	const executeCommand = async (): Promise<void> => {
@@ -391,6 +387,7 @@ function fireReload(
 
 	// Hard timeout: if executeCommand never resolves/rejects, reset state.
 	hardTimer = setTimeout(() => {
+		if (activeRequestId !== requestId) return;
 		void writeDiagnostics({
 			requestId,
 			phase: "failed",
@@ -401,7 +398,7 @@ function fireReload(
 			executeCommandAvailable,
 		}, cwd);
 		// Cannot cancel the underlying promise; reset state so a new call can proceed.
-		resetToIdle(cwd);
+		resetToIdle(cwd, requestId);
 	}, EXECUTE_COMMAND_HARD_TIMEOUT_MS);
 
 	const cmdStartedAt = Date.now();
@@ -414,6 +411,7 @@ function fireReload(
 		]),
 	).then(
 		() => {
+			if (activeRequestId !== requestId) return;
 			// Clear the hard timer (the race resolved first).
 			if (hardTimer) { clearTimeout(hardTimer); hardTimer = undefined; }
 			const duration = Date.now() - cmdStartedAt;
@@ -441,11 +439,12 @@ function fireReload(
 			// verification backstop in case session_shutdown is delayed.
 			phase = "verifying";
 			verifyTimer = setTimeout(
-				() => onVerificationTimeout(pi, ctx, cwd, attempts),
+				() => onVerificationTimeout(pi, ctx, cwd, attempts, requestId),
 				VERIFICATION_TIMEOUT_MS,
 			);
 		},
 		(e: unknown) => {
+			if (activeRequestId !== requestId) return;
 			if (hardTimer) { clearTimeout(hardTimer); hardTimer = undefined; }
 			const msg = e instanceof Error ? e.message : String(e);
 			const isHardTimeout = msg === "hard-timeout";
@@ -463,7 +462,7 @@ function fireReload(
 			// A rejection is a real failure (e.g. AgentHarnessError "busy"),
 			// not a silent no-op. Do not retry on rejection.
 			retryCount = 0;
-			resetToIdle(cwd);
+			resetToIdle(cwd, requestId);
 		},
 	);
 }
@@ -473,7 +472,9 @@ function onVerificationTimeout(
 	ctx: ExtensionContext,
 	cwd: string,
 	attempts: number,
+	requestId: string,
 ): void {
+	if (activeRequestId !== requestId) return;
 	verifyTimer = undefined;
 	if (reloadConfirmed) {
 		// Confirmed late; nothing to do.
@@ -483,7 +484,7 @@ function onVerificationTimeout(
 	}
 	// Silent failure: executeCommand resolved but no session_shutdown{reason:reload}.
 	void writeDiagnostics({
-		requestId: activeRequestId,
+		requestId,
 		phase: "failed",
 		attempts,
 		reloadSilentlyFailed: true,
@@ -496,13 +497,14 @@ function onVerificationTimeout(
 	if (retryCount < MAX_RETRIES) {
 		retryCount++;
 		void writeDiagnostics({
-			requestId: activeRequestId,
+			requestId,
 			retried: true,
 			retryCount,
 			cwd,
 			executeCommandAvailable,
 		}, cwd);
 		retryTimer = setTimeout(() => {
+			if (activeRequestId !== requestId) return;
 			retryTimer = undefined;
 			// Re-arm the poll from the failed phase.
 			phase = "idle";
@@ -511,7 +513,7 @@ function onVerificationTimeout(
 	} else {
 		// Terminal failure; the scheduled continuation will surface it.
 		retryCount = 0;
-		resetToIdle(cwd);
+		resetToIdle(cwd, requestId);
 	}
 }
 
@@ -532,6 +534,21 @@ export default function agentReload(pi: ExtensionAPI): void {
 	// Success-preserving: once confirmed, no later write can regress to failure.
 	pi.on("session_shutdown", (event: { reason?: string; targetSessionFile?: string }) => {
 		clearAllTimers();
+		// A shutdown while merely waiting retires, but cannot confirm, this request.
+		if (event?.reason === "reload" && phase !== "command-in-flight" && phase !== "verifying") {
+			if (phase === "polling" && activeRequestId) {
+				const cwd = lastKnownCwd ?? process.cwd();
+				void writeDiagnostics({
+					requestId: activeRequestId,
+					phase: "failed",
+					error: "session_shutdown:reload before reload command dispatch; request retired",
+					cwd,
+					executeCommandAvailable,
+				}, cwd);
+				resetToIdle(cwd, activeRequestId);
+			}
+			return;
+		}
 		if (event?.reason === "reload" && activeRequestId) {
 			reloadConfirmed = true;
 			phase = "done";
@@ -561,11 +578,15 @@ export default function agentReload(pi: ExtensionAPI): void {
 			"Schedule a deferred Pi runtime reload that fires when the agent becomes idle. " +
 			"Dispatches the registered reload command through Pi's supported command-expansion " +
 			"API and confirms success via session_shutdown{reason:reload}. No private core patch " +
-			"is required on Pi 0.84.2 or newer.",
+			"is required on Pi 0.84.2 or newer. Omitted operation or operation=reload keeps this behavior. " +
+			"operation=session-switch-status instead returns a read-only CURRENT captured-validator " +
+			"observation without scheduling or reloading. See the updated public operation schema " +
+			"before calling status: the old tool ignores arguments and schedules a reload.",
 		promptSnippet:
-			"Schedule a deferred reload that fires when the agent becomes idle after the turn ends",
+			"Read-only CURRENT session-switch status, or a deferred reload after the turn ends",
 		promptGuidelines: [
-			"Call agent_scheduler first in a separate call and confirm success.",
+			"For read-only status, use operation=session-switch-status only after seeing it in the public schema; no scheduler or stop is needed.",
+			"For reload only, follow the remaining guidelines: call agent_scheduler first in a separate call and confirm success.",
 			"Then call agent_reload_runtime with {} and stop immediately.",
 			"The reload runs shortly after your turn ends and the agent becomes idle, " +
 				"before the scheduled continuation arrives.",
@@ -578,9 +599,33 @@ export default function agentReload(pi: ExtensionAPI): void {
 				"from its settled idle poll. Omitting command expansion sends literal slash text " +
 				"to the model instead of invoking the registered command.",
 		],
-		parameters: Type.Object({}, { additionalProperties: false }),
+		parameters: Type.Object({
+			operation: Type.Optional(Type.Union([
+				Type.Literal("reload"), Type.Literal("session-switch-status"),
+			])),
+		}, { additionalProperties: false }),
 		executionMode: "sequential",
 		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+			// Read-only operation must return before any reload state, diagnostics or timers.
+			if (_params.operation === "session-switch-status") {
+				let result: unknown;
+				try {
+					// Native sibling path preserves the unchanged collector's __dirname.
+					const { collectStatus } = createRequire(import.meta.url)("../session-switch-status/status.cjs");
+					result = collectStatus(ctx);
+				} catch {
+					result = {
+						schemaVersion: 1,
+						observation: "CURRENT captured-validator observation",
+						status: "unavailable",
+						failureCode: "COLLECTOR_UNAVAILABLE",
+					};
+				}
+				return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+			}
+			if (_params.operation !== undefined && _params.operation !== "reload") {
+				throw new Error("Unknown agent_reload_runtime operation.");
+			}
 			lastKnownCwd = ctx.cwd;
 
 			// Top-of-execute diagnostics (runs before any guard).
@@ -593,6 +638,7 @@ export default function agentReload(pi: ExtensionAPI): void {
 				coalesced: phase === "polling" || phase === "command-in-flight" || phase === "verifying",
 			};
 			void writeDiagnostics({
+				requestId: activeRequestId,
 				executeEntries: [entry],
 				cwd: ctx.cwd,
 			}, ctx.cwd);
@@ -627,6 +673,43 @@ export default function agentReload(pi: ExtensionAPI): void {
 				}],
 				details: { command: RELOAD_COMMAND, deferred: true, requestId: activeRequestId, phase: "polling" },
 			};
+		},
+	});
+
+	// Independent diagnostic: no collector load or observation until explicit invocation.
+	pi.registerCommand("session-switch-status", {
+		description:
+			"Read-only CURRENT captured-validator observation. No arguments. " +
+			"Not historical attribution or proof a session will switch.",
+		handler: async (args, ctx) => {
+			let result: unknown;
+			if (args.length !== 0) {
+				result = {
+					schemaVersion: 1,
+					observation: "CURRENT captured-validator observation",
+					status: "refused",
+					failureCode: "ARGUMENTS_NOT_SUPPORTED",
+				};
+			} else {
+				try {
+					// Keep the native collector at its sibling path: its __dirname is significant.
+					const { collectStatus } = createRequire(import.meta.url)("../session-switch-status/status.cjs");
+					result = collectStatus(ctx);
+				} catch {
+					result = {
+						schemaVersion: 1,
+						observation: "CURRENT captured-validator observation",
+						status: "unavailable",
+						failureCode: "COLLECTOR_UNAVAILABLE",
+					};
+				}
+			}
+			pi.sendMessage({
+				customType: "session-switch-status",
+				content: JSON.stringify(result),
+				display: true,
+				details: result,
+			}, { triggerTurn: false });
 		},
 	});
 

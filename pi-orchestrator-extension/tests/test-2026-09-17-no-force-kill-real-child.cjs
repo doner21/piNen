@@ -16,10 +16,10 @@ const PHASE_ROOT = path.join(TEMP_ROOT, "phase-evidence");
 for (const directory of [WORKSPACE, AGENT_DIR, RUNS_ROOT, NEXT_RUNS_ROOT, PHASE_ROOT]) {
   fs.mkdirSync(directory, { recursive: true });
 }
-fs.writeFileSync(path.join(AGENT_DIR, "settings.json"), JSON.stringify({
+require('./fixtures/round10-ordinary-safety.cjs').privateSettings(AGENT_DIR, {
   defaultProvider: "fixture",
   defaultModel: "guard-model",
-}, null, 2), "utf8");
+});
 fs.writeFileSync(path.join(AGENT_DIR, "auth.json"), "{}\n", "utf8");
 fs.writeFileSync(path.join(AGENT_DIR, "models.json"), JSON.stringify({
   providers: {

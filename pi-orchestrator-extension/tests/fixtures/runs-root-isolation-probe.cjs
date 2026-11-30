@@ -9,7 +9,10 @@ const ROOT = path.resolve(__dirname, "..", "..");
 const ownerRoot = path.resolve(process.env.PI_ORCHESTRATOR_TEST_RUNS_OWNER || "");
 const legacyRoot = path.resolve(process.env.PI_ORCHESTRATOR_RUNS_ROOT || "");
 const nextRoot = path.resolve(process.env.PI_ORCHESTRATOR_NEXT_RUNS_ROOT || "");
-assert.ok(ownerRoot.startsWith(path.resolve(os.tmpdir()) + path.sep), "runner must declare an OS-temp owner root");
+assert.equal(ownerRoot, fs.realpathSync.native(ownerRoot), "runner must declare a canonical owner root");
+assert.equal(path.resolve(os.tmpdir()), ownerRoot, "runner redirects process-local temporary storage to its owner root");
+assert.ok(!ownerRoot.startsWith(ROOT + path.sep), "owned storage must be outside source");
+assert.equal(fs.lstatSync(ownerRoot).isSymbolicLink(), false, "owned storage must be physical");
 assert.ok(legacyRoot.startsWith(ownerRoot + path.sep), "legacy runs root must belong to the runner");
 assert.ok(nextRoot.startsWith(ownerRoot + path.sep), "next runs root must belong to the runner");
 

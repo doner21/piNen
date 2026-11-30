@@ -1,27 +1,77 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createRequire } from "node:module";
+const { selection } = createRequire(import.meta.url)("../../agent/shared-login/selector.cjs");
 import { atomicWriteJsonSync } from "./run-state";
-import type { RetryPredecessorEvidence } from "./process-generation";
+import { observeHostPublication } from "./host-publications";
+import { readRunProcessTrees, type RetryPredecessorEvidence } from "./process-generation";
+import { sanitizeWorkerFailureDiagnostics } from "./streaming-redactor.cjs";
+import type { ActionEvidenceLedger } from "./action-evidence";
+
+/** Positive host effect proof, not a role name or a net diff. Unused bash is
+ * harmless; executed bash needs an authenticated confined-operation receipt.
+ * Auth, rate limiting, protocol/response failures and policy refusals are not
+ * transport replacements. Diagnostics are allowlisted host observations. */
+export function eligibleToolTransportReplacement(input: {
+  diagnostics: unknown; telemetryComplete: boolean;
+  tools: { total: number; mutating: number }; enforcedReadOnly: boolean;
+  actionEvidence?: ActionEvidenceLedger;
+}): boolean {
+  const facts = sanitizeWorkerFailureDiagnostics(input.diagnostics), ledger = input.actionEvidence;
+  const safety = ledger?.replacementSafety;
+  const monotonic = safety?.schemaVersion === 1 && !!safety.launchId && !safety.unsafe && !safety.unknown
+    && safety.started === input.tools.total && safety.completed === input.tools.total
+    && safety.safeReads + safety.confinedChecks === input.tools.total && input.tools.mutating <= safety.confinedChecks;
+  const completeTools = safety ? monotonic : ledger?.schemaVersion === 1 && ledger.source === "host-jsonl-tool-events"
+    && ledger.incompleteEntries === 0 && ledger.omittedEntries === 0 && ledger.omittedCompletedEntries === 0
+    && ledger.totalEntries === input.tools.total && ledger.totalCompletedEntries === input.tools.total
+    && ledger.entries.length === input.tools.total && ledger.entries.every(entry => entry.status === "completed" && ["read", "grep", "find", "ls"].includes(entry.toolName));
+  return completeTools === true && input.enforcedReadOnly && input.telemetryComplete && input.tools.total > 0 && (monotonic || input.tools.mutating === 0)
+    && facts?.structuredMetadata === "present" && !transportRetryExcluded(facts)
+    && facts.httpStatus === undefined && facts.diagnostics.length > 0
+    && facts.diagnostics.at(-1)?.type === "provider_transport_failure" && facts.diagnostics.at(-1)?.fallbackTransport === undefined;
+}
+
+/** An excluded structured category wins over contradictory transport prose. */
+export function transportRetryExcluded(diagnostics: unknown): boolean {
+  const facts = sanitizeWorkerFailureDiagnostics(diagnostics);
+  if (!facts) return false;
+  return facts.retryExcluded === true || [facts, ...facts.diagnostics].some(item =>
+    item.httpStatus !== undefined || /Authentication|PermissionDenied|RateLimit|BadRequest|Abort|Protocol|Syntax/.test(item.errorName ?? "")
+    || /auth|api_key|permission|rate_limit|usage_limit|quota|policy|context_length|invalid_request|ABORT/.test(item.errorCode ?? ""));
+}
+
+export class SubagentTransportReplacementError extends Error {
+  readonly info = { code: "worker_transport_replacement", retryAllowed: false, retryEligible: true, retryAttempted: false, mutationAmbiguous: false };
+  constructor() { super("PROVIDER_TRANSPORT_FAILURE: first tool-using read-only attempt lost its report; preserve failure; only one fresh same-route replacement after proven whole-tree closure."); this.name = "SubagentTransportReplacementError"; }
+}
 
 export interface InfrastructureRetryOptions {
   /** Stable original phase/task identity, not a continuation's prompt or spawn index. */
   identity?: string;
   file?: string;
-  reserve: () => void;
+  /** Compatibility with prompt-keyed PEV claims: never replenish a same-attempt claim. */
+  legacyClaim?: { file: string; identity: string; phaseName: string };
 }
 /** One logical operation owns every predecessor, including mixed policy/auth
  * attempts. Consumption is committed only at the final synchronous spawn seam. */
 export interface PolicyRetryBudget {
+  entitlement?: import("./run-admission").AttemptRecord["entitlement"];
   used: boolean;
-  consume: () => void;
   retain: (evidence: RetryPredecessorEvidence) => void;
   beforeDispatch: () => void;
   readonly predecessors: readonly RetryPredecessorEvidence[];
   resumePolicy?: OriginalPhaseEvidence;
+  transportReplacement?: boolean;
+  assertRoute?: (route: RetryRoute) => void;
+  assertTargets?: () => void;
+  /** Production verifier operations must not enter unrelated retry mechanisms. */
+  transportManaged?: boolean;
+  targetBinding?: string;
 }
-export interface RetryRoute { provider: string; model: string; api?: string; baseUrl?: string; }
+export interface RetryRoute { provider: string; model: string; modelArgument?: string; api?: string; baseUrl?: string; }
 export interface OriginalPhaseEvidence { phaseResultFile?: string; phaseLogFile?: string; }
 interface RetryState {
   version: 1;
@@ -32,6 +82,9 @@ interface RetryState {
   policyRetryConsumed?: boolean;
   predecessors?: RetryPredecessorEvidence[];
   pendingPolicy?: boolean;
+  transportReplacement?: boolean;
+  transportReplacementConsumed?: boolean;
+  targetBinding?: string;
 }
 
 /** No worker claim, local expiry, file modification or elapsed time is proof.
@@ -40,6 +93,10 @@ interface RetryState {
  * No provider error/response is persisted. No refresh owner is introduced. */
 export async function confirmIsolatedRoute(route: RetryRoute): Promise<boolean> {
   try {
+    // This legacy restoration operation cannot borrow supported broker-backed
+    // SDK credentials. Shared selection (including conflicts) therefore refuses
+    // before inspecting any isolated auth or constructing another auth owner.
+    if (selection()) return false;
     const dir = process.env.PI_CODING_AGENT_DIR;
     if (!dir || !path.isAbsolute(dir) || /(?:^|[\\/])\.pi(?:[\\/]|$)/i.test(dir) || realpathSync(dir) !== path.resolve(dir)) return false;
     for (let p = dir;; p = path.dirname(p)) {
@@ -73,130 +130,61 @@ export async function confirmIsolatedRoute(route: RetryRoute): Promise<boolean> 
   } catch { return false; }
 }
 
-/** One exclusive durable claim covers probe + consume + dispatch + settlement.
- * An abandoned claim is deliberately NOT stolen: uncertain dispatch cannot be
- * converted into another writer. A consumed record never resets on continuation.
- * The callback re-enters the ordinary launcher admission and permission checks. */
+/** The physical reducer consumes retry entitlement in the same authorization as
+ * its charge. Eligibility is observation-only; legacy retry files are read-only
+ * and inspection-only. No writable retry claim/counter is an admission route. */
 export async function withInfrastructureRetry<T>(input: {
   options?: InfrastructureRetryOptions;
-  route: () => Promise<RetryRoute>;
+  admission: import("./run-admission").AdmissionContext;
   identity: string;
   originalEvidence?: OriginalPhaseEvidence;
   launch: (retry: boolean, evidence?: OriginalPhaseEvidence, policyRetry?: PolicyRetryBudget) => Promise<T>;
   eligible: (error: unknown) => boolean;
-  refused: (attempted: boolean) => Error;
+  replacementEligible?: (error: unknown) => boolean;
+  policyEligible?: (error: unknown) => boolean;
+  refused: (attempted: boolean, allowed?: boolean) => Error;
   assess: (evidence: readonly RetryPredecessorEvidence[]) => unknown;
   blocked: (error: unknown) => boolean;
+  transportManaged?: boolean;
+  assertTargets?: () => void;
+  targetBinding?: string;
 }): Promise<T> {
-  const options = input.options;
-  if (!options?.file) {
-    const predecessors: RetryPredecessorEvidence[] = [];
-    const policyRetry: PolicyRetryBudget = { used: false, predecessors,
-      retain: pin => { predecessors.push(structuredClone(pin)); },
-      consume() { input.assess(predecessors); this.used = true; },
-      beforeDispatch() { if (predecessors.length) input.assess(predecessors); } };
-    return input.launch(false, undefined, policyRetry);
-  }
-  const file = options.file;
-  const binding = createHash("sha256").update(options.identity ?? input.identity).digest("hex");
-  const read = (): RetryState | undefined => existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : undefined;
-  let saved: RetryState | undefined;
-  mkdirSync(path.dirname(file), { recursive: true });
-  let fd: number | undefined;
-  try {
-    fd = openSync(file + ".lock", "wx", 0o600);
-    saved = read();
-    if (saved && (saved.version !== 1 || saved.binding !== binding)) throw new Error("INFRASTRUCTURE_RETRY_BINDING_CHANGED: dispatch refused.");
-    if (saved && (saved.policyRetryConsumed !== undefined && typeof saved.policyRetryConsumed !== "boolean"
-      || saved.pendingPolicy !== undefined && typeof saved.pendingPolicy !== "boolean"
-      || saved.predecessors !== undefined && !Array.isArray(saved.predecessors))) throw new Error("POLICY_RETRY_STATE_UNKNOWN: dispatch refused.");
-    if (saved && saved.status !== "waiting") throw new Error("INFRASTRUCTURE_RETRY_CONSUMED_OR_UNCERTAIN: preserve settled work; no dispatch and no new zero-tool claim.");
-    const route = await input.route();
-    const routeBinding = createHash("sha256").update(JSON.stringify(route)).digest("hex");
-    const routeFile = file + ".route";
-    if (existsSync(routeFile)) {
-      if (readFileSync(routeFile, "utf8") !== routeBinding) throw new Error("INFRASTRUCTURE_RETRY_ROUTE_CHANGED: frozen route dispatch refused.");
-    } else writeFileSync(routeFile, routeBinding, { flag: "wx", mode: 0o600 });
-    // Continuations may have a different physical spawn count. The first claim,
-    // not that count, owns all original and retry evidence paths. Old waiting
-    // claims without evidence refuse rather than inventing a new phase.
-    if (saved && input.originalEvidence && !saved.originalEvidence) throw new Error("INFRASTRUCTURE_ORIGINAL_EVIDENCE_UNKNOWN: preserve settled shards; dispatch refused.");
-    const state: RetryState = saved ?? { version: 1, binding, status: "running", restoration: "unconfirmed", policyRetryConsumed: false, originalEvidence: input.originalEvidence };
-    // Older waiting records already have authoritative policy-attempt sidecars.
-    // Keep that consumption on upgrade; absence never replenishes a recorded bit.
-    const original = state.originalEvidence?.phaseResultFile;
-    const priorPolicy = original?.replace(/\.result\.json$/, "-policy-retry.result.json");
-    if (saved && state.policyRetryConsumed === undefined && priorPolicy && priorPolicy !== original && existsSync(priorPolicy)) {
-      state.policyRetryConsumed = true; atomicWriteJsonSync(file, state);
-    }
-    let pendingInfrastructure = false;
-    const predecessors = state.predecessors ??= [];
-    const policyRetry: PolicyRetryBudget = { used: state.policyRetryConsumed === true, predecessors,
-      retain(pin) {
-        predecessors.push(structuredClone(pin));
-        atomicWriteJsonSync(file, state);
-      },
-      consume() {
-        if (this.used) throw new Error("POLICY_RETRY_CONSUMED: no further rewording dispatch.");
-        state.pendingPolicy = true;
-        atomicWriteJsonSync(file, state);
-        input.assess(predecessors);
-        this.used = true;
-      },
-      beforeDispatch() {
-        // All awaits (restoration, prompt admission, preparation) precede this
-        // check. Nothing asynchronous may intervene before physical spawn.
-        if (predecessors.length || pendingInfrastructure || state.pendingPolicy) input.assess(predecessors);
-        if (pendingInfrastructure) {
-          options.reserve();
-          state.status = "consumed"; state.restoration = "confirmed";
-          pendingInfrastructure = false;
-        }
-        if (state.pendingPolicy) {
-          options.reserve();
-          state.policyRetryConsumed = true; state.pendingPolicy = false;
-          this.used = true;
-        }
-        atomicWriteJsonSync(file, state);
-      },
-    };
-    if (!saved) {
-      atomicWriteJsonSync(file, state);
-      try {
-        const result = await input.launch(false, state.originalEvidence, policyRetry);
-        state.status = "settled"; atomicWriteJsonSync(file, state);
-        return result;
-      } catch (error) {
-        state.status = input.eligible(error) || input.blocked(error) ? "waiting" : "failed";
-        atomicWriteJsonSync(file, state);
-        if (state.status !== "waiting" || input.blocked(error)) throw error;
-      }
-    }
-    input.assess(predecessors);
-    if (state.pendingPolicy) {
-      // Resume only the already eligible read-only rewording, never its
-      // predecessor. A consumed infrastructure allowance stays consumed.
-      const prior = predecessors.at(-1);
-      policyRetry.resumePolicy = { phaseResultFile: prior?.file, phaseLogFile: prior?.file?.replace(/\.result\.json$/, ".log") };
-      policyRetry.used = true;
-    } else {
-      if (!await confirmIsolatedRoute(route)) {
-        state.restoration = "refused"; atomicWriteJsonSync(file, state);
-        throw input.refused(false);
-      }
-      input.assess(predecessors);
-      pendingInfrastructure = true;
-    }
-    try {
-      const result = await input.launch(state.restoration === "confirmed" || pendingInfrastructure, state.originalEvidence, policyRetry);
-      state.status = "settled"; atomicWriteJsonSync(file, state);
-      return result;
-    } catch (error) {
-      state.status = input.blocked(error) ? "waiting" : "failed"; atomicWriteJsonSync(file, state);
-      if (input.eligible(error)) throw input.refused(true);
+  const context = input.admission;
+  if (!context) throw new Error("RUN_ADMISSION_CONTEXT_REQUIRED");
+  context.store.assert(context);
+  if (input.options?.file && existsSync(input.options.file) || input.options?.legacyClaim?.file && existsSync(input.options.legacyClaim.file)) throw new Error("LEGACY_RETRY_INSPECTION_ONLY");
+  const predecessors: RetryPredecessorEvidence[] = [];
+  let route: RetryRoute | undefined;
+  const policyRetry: PolicyRetryBudget = {
+    used: false, predecessors, transportManaged: input.transportManaged, targetBinding: input.targetBinding,
+    retain(pin) { predecessors.push(structuredClone(pin)); },
+    beforeDispatch() { context.store.assert(context); if (predecessors.length) input.assess(predecessors); },
+    // Exhaustive unchanged-target proof authorizes a transport replacement,
+    // not the initial ordinary launch. Host publications within a supported
+    // in-workspace run root still make replacement causation UNKNOWN.
+    assertTargets() { if (policyRetry.transportReplacement) input.assertTargets?.(); },
+    assertRoute(candidate) {
+      if (route && JSON.stringify(route) !== JSON.stringify(candidate)) throw new Error("INFRASTRUCTURE_RETRY_ROUTE_CHANGED");
+      route ??= structuredClone(candidate);
+    },
+  };
+  try { return await input.launch(false, input.originalEvidence, policyRetry); }
+  catch (error) {
+    if (context.store.read().policy.retries < 1) {
+      if (input.eligible(error)) throw input.refused(false, false);
       throw error;
     }
-  } finally {
-    if (fd !== undefined) { closeSync(fd); unlinkSync(file + ".lock"); }
+    if (input.blocked(error) || !input.options) throw error;
+    const replacement = input.replacementEligible?.(error) === true;
+    const policy = input.policyEligible?.(error) === true;
+    if (!replacement && !policy && !input.eligible(error)) throw error;
+    input.assess(predecessors);
+    if (replacement) input.assertTargets?.();
+    else if (!policy && (!route || !await confirmIsolatedRoute(route))) throw input.refused(false);
+    input.assess(predecessors);
+    policyRetry.used = true; policyRetry.transportReplacement = replacement;
+    if (policy) policyRetry.resumePolicy = input.originalEvidence;
+    policyRetry.entitlement = { kind: "retry", key: input.options.identity ?? input.identity, limit: 1 };
+    return input.launch(true, input.originalEvidence, policyRetry);
   }
 }

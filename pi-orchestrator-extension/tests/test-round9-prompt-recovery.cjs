@@ -11,7 +11,7 @@ function physical(file) {
   }
   assert.equal(fs.realpathSync(file), file); return file;
 }
-const ts = require(physical(path.join(require('../tools/round9-runtime.cjs').modules, 'typescript/lib/typescript.js')));
+const { ts } = require('./round10-2-support.cjs'); // Read-only approved frozen compiler, no legacy prepared-runtime dependency.
 function declarations(file, names) {
   const source = fs.readFileSync(physical(path.join(ROOT, file)), 'utf8');
   const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);

@@ -631,5 +631,5 @@ async function testDefaultOffAndSameRunDurableTransition() {
   console.log("test-adaptive-supervision-foundations: all scenarios passed");
 })().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

@@ -27,6 +27,20 @@ assert.ok(launcherArgs.includes("--provider") && launcherArgs.includes("fixture"
 assert.ok(launcherArgs.includes("--model") && launcherArgs.includes("evidence-model"),
   "production launcher must preserve the bare model ID when real CLI round-trip proves it exact");
 
+const negativeMode = process.env.PI_ACTION_EVIDENCE_GUARD_NEGATIVE_MODE;
+assert.ok(negativeMode === undefined || ["missing", "wrong-version"].includes(negativeMode),
+  "unknown guard-negative fixture mode must not silently change the accepted path");
+// NEGATIVE ONLY: like the existing no-force-kill launcher omission control,
+// ignore only the guard argument. The real bootstrap and monitor still load.
+// The accepted path uses every production extension and never fabricates ready.
+const effectiveExtensionPaths = negativeMode
+  ? extensionPaths.filter((entry) => path.basename(entry) !== "worker-execution-constraints.ts")
+  : extensionPaths;
+if (negativeMode === "wrong-version") {
+  // Deliberately invalid transport stimulus, never accepted-path attestation.
+  process.stderr.write("NO_FORCE_KILL_GUARD_READY:v0\n");
+}
+
 function readPrompt() {
   return new Promise((resolve) => {
     let value = "";
@@ -55,11 +69,17 @@ Module._initPaths();
     agentDir: AGENT_DIR,
     settingsManager,
     noExtensions: true,
-    additionalExtensionPaths: extensionPaths,
+    additionalExtensionPaths: effectiveExtensionPaths,
+    appendSystemPrompt: [launcherArgs[launcherArgs.indexOf("--append-system-prompt") + 1]],
   });
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, [],
-    "the real no-force-kill guard must load cleanly before model/tool dispatch");
+    "all requested production extensions must load cleanly before model/tool dispatch");
+  assert.deepEqual(resourceLoader.getExtensions().extensions.map((extension) => path.resolve(extension.resolvedPath)),
+    effectiveExtensionPaths.map((entry) => path.resolve(entry)),
+    "the physical SDK loader must construct every requested production extension, not merely report no errors");
+  assert.equal(effectiveExtensionPaths.length, negativeMode ? 2 : 3,
+    "only labeled negative modes may omit the guard; the accepted path constructs all three genuine factories");
   const created = await sdk.createAgentSession({
     cwd: WORKSPACE,
     agentDir: AGENT_DIR,
@@ -71,7 +91,10 @@ Module._initPaths();
     tools: ["bash", "edit"],
   });
   const session = created.session;
-  session.agent.subscribe((event) => process.stdout.write(`${JSON.stringify(event)}\n`));
+  // Match the SDK's JSON/print host lifecycle: bind the real extension runtime
+  // before dispatch, and publish session events (not the low-level agent bus).
+  // Only the production extensions may emit their readiness attestations.
+  const unsubscribe = session.subscribe((event) => process.stdout.write(`${JSON.stringify(event)}\n`));
 
   const assertionCommand = "API_TOKEN=super-secret-value node assert-after.cjs";
   const faux = ai.createFauxCore({
@@ -96,15 +119,35 @@ Module._initPaths();
   session.agent.streamFunction = faux.streamSimple;
 
   try {
+    await session.bindExtensions({
+      mode: "json",
+      onError: (error) => { throw new Error(`Production extension failed: ${error.extensionPath}: ${error.error}`); },
+    });
     const prompt = await readPrompt();
     assert.equal(prompt, "Run the real assertion, edit subject.txt, then rerun the same assertion.");
     await session.prompt(prompt);
     assert.equal(fs.readFileSync(path.join(WORKSPACE, "subject.txt"), "utf8"), "after\n");
     assert.equal(faux.state.callCount, 4);
   } finally {
+    unsubscribe();
     session.dispose();
   }
+  if (negativeMode) {
+    // Actual fixture observations after successful dispatch/disposal, not a
+    // readiness or terminal-result substitute. The host must still refuse.
+    fs.writeFileSync(path.join(WORKSPACE, `guard-negative-${negativeMode}.json`), JSON.stringify({
+      mode: negativeMode,
+      loadedExtensions: resourceLoader.getExtensions().extensions.map((extension) => path.basename(extension.resolvedPath)),
+      modelCalls: faux.state.callCount,
+      subject: fs.readFileSync(path.join(WORKSPACE, "subject.txt"), "utf8"),
+    }), { flag: "wx" });
+  }
 })().catch((error) => {
+  // A failed bootstrap has no monitor attestation. Publish its sanitized
+  // diagnostic as non-protocol data so the host retains the original refusal
+  // rather than losing this fixture's setup error behind withheld stderr.
+  const { sanitizeWorkerText } = require(path.join(ROOT, "src", "streaming-redactor.cjs"));
+  process.stdout.write(`${JSON.stringify({ fixtureFailure: sanitizeWorkerText(String(error?.stack || error)) })}\n`);
   console.error(error?.stack || error);
   process.exitCode = 1;
 });

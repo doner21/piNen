@@ -7,7 +7,8 @@ const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
 const zlib = require("node:zlib");
-const { spawnSync } = require("node:child_process");
+const vm = require('node:vm');
+let simulatedHost = 'dead';
 
 const ROOT = path.resolve(__dirname, "..");
 const SCRIPT = path.join(ROOT, "tools", "prune-runs-state.cjs");
@@ -54,11 +55,27 @@ function inventory(root) {
 }
 
 function invoke(root, ...args) {
-  return spawnSync(process.execPath, [SCRIPT, "--root", root, ...args], {
-    cwd: ROOT,
-    encoding: "utf8",
-    windowsHide: true,
-  });
+  let stdout = '', stderr = '';
+  const mod = { exports: {} };
+  const scopedFs = { ...fs, writeSync(fd, bytes, ...rest) {
+    if (fd === -10) { stdout += String(bytes); return Buffer.byteLength(bytes); }
+    return fs.writeSync(fd, bytes, ...rest);
+  } };
+  const fakeProcess = { argv: [process.execPath, SCRIPT, '--root', root, ...args],
+    stdout: { fd: -10, write: bytes => { stdout += bytes; } },
+    stderr: { write: bytes => { stderr += bytes; } },
+    kill(pid, signal) {
+      assert.equal(pid, 2147483646, 'only fixture host liveness is modeled');
+      assert.equal(signal, 0);
+      if (simulatedHost === 'alive') return true;
+      throw Object.assign(Error('modeled liveness'), { code: simulatedHost === 'dead' ? 'ESRCH' : 'EPERM' });
+    } };
+  const native = Module.createRequire(SCRIPT);
+  const context = { module: mod, exports: mod.exports, __dirname: path.dirname(SCRIPT), Buffer, console,
+    process: fakeProcess, require: name => name === 'node:fs' ? scopedFs : native(name) };
+  vm.runInNewContext(fs.readFileSync(SCRIPT, 'utf8'), context, { filename: SCRIPT });
+  try { mod.exports.main(); return { status: 0, signal: null, stdout, stderr }; }
+  catch (error) { return { status: 1, signal: null, stdout, stderr: String(error.message) }; }
 }
 
 function run(root, ...args) {
@@ -135,6 +152,14 @@ try {
   setTreeMtime(path.join(fixtureRoot, "notes"), old);
 
   const before = inventory(fixtureRoot);
+  for (const state of ['alive', 'unknown']) {
+    simulatedHost = state;
+    const refused = run(fixtureRoot);
+    assert.equal(refused.some(item => item.type === 'candidate' && item.category !== 'orphan-run-directory'), false,
+      `${state} host cannot authorize terminal-log mutation`);
+    assert.deepEqual(inventory(fixtureRoot), before);
+  }
+  simulatedHost = 'dead';
   const defaultDryRun = run(fixtureRoot);
   assert.deepEqual(inventory(fixtureRoot), before, "default mode must not mutate any directory, file, content, or mtime");
   const defaultConfiguration = event(defaultDryRun, "configuration");
@@ -289,13 +314,17 @@ try {
     substrate.appendSubagentPhaseLog(capped, "stderr", "LATEST-TAIL");
     const cappedBytes = fs.readFileSync(capped);
     assert.ok(cappedBytes.length <= 32, "configured stream cap bounds the file in bytes");
-    assert.match(cappedBytes.toString("utf8"), /\[stderr\] LATEST-TAIL\n$/, "stream cap keeps the newest tail");
+    assert.match(cappedBytes.toString('utf8'), /\[worker stderr withheld\]\n$/, 'current production withholds raw worker stderr before tail capping');
+    assert.doesNotMatch(cappedBytes.toString('utf8'), /LATEST-TAIL/, 'raw stderr cannot escape via cap');
+    substrate.appendSubagentPhaseLog(capped, 'host', 'LATEST-TAIL');
+    assert.ok(fs.statSync(capped).size <= 32);
+    assert.match(fs.readFileSync(capped, 'utf8'), /\[host\] LATEST-TAIL\n$/, 'cap keeps the newest safe host tail');
   } finally {
     delete process.env.PI_ORCHESTRATOR_PHASE_LOG_MAX_BYTES;
-    fs.rmSync(liveRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
+    fs.rmSync(liveRoot, { recursive: true, force: true });
   }
 
   console.log("runs-state prune/retention regression: ok");
 } finally {
-  fs.rmSync(fixtureRoot, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
+  fs.rmSync(fixtureRoot, { recursive: true, force: true });
 }

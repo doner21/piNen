@@ -1,18 +1,10 @@
 #!/usr/bin/env node
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const Module = require("node:module");
-
-const PROJECT_ROOT = path.resolve(__dirname, "..");
-const PI_NODE_MODULES = path.join(PROJECT_ROOT, "node_modules");
-process.env.NODE_PATH = [PI_NODE_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
-Module._initPaths();
-const createJiti = require(path.join(PI_NODE_MODULES, "@earendil-works", "pi-coding-agent", "node_modules", "jiti", "lib", "jiti.cjs"));
-const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-const mission = jiti(path.join(PROJECT_ROOT, "src", "mission", "index.ts"));
+const boundaries = require('./fixtures/round10-mission-boundaries.cjs');
+const { mission } = boundaries;
 
 function baseContract(cwd) {
   return {
@@ -70,7 +62,7 @@ function append(store, type, data = {}, generation = 1) {
 async function testContract(root) {
   const workspace = path.join(root, "contract-workspace");
   fs.mkdirSync(workspace);
-  fs.writeFileSync(path.join(workspace, "validate.cjs"), "process.exit(0);\n");
+  fs.writeFileSync(path.join(workspace, "validate.cjs"), "process.exitCode = 0;\n");
   const first = mission.compileMissionContract(baseContract(workspace));
   const second = mission.compileMissionContract({ ...baseContract(workspace), cwd: path.join(workspace, ".") });
   assert.equal(first.missionHash, second.missionHash);
@@ -298,29 +290,29 @@ async function testProcessInspectionFailsClosed() {
 }
 
 async function testConcurrentStaleClaimRecovery(root) {
-  const contender = path.join(__dirname, "fixtures", "durable-mission-lock-contender.cjs");
-
+  const { contender } = require('./fixtures/durable-mission-lock-contender.cjs');
   const runPair = async (mode, targetRoot, workspace, runId, label) => {
-    const barrier = path.join(root, `${label}.go`);
-    const resultFiles = [path.join(root, `${label}-a.json`), path.join(root, `${label}-b.json`)];
-    const children = resultFiles.map((resultFile) => spawn(process.execPath, [contender, mode, targetRoot, workspace, runId, barrier, resultFile], {
-      stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
-    }));
-    const deadline = Date.now() + 15_000;
-    while (!resultFiles.every((file) => fs.existsSync(`${file}.ready`)) && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    // Independent module scopes preserve each contender's process identity and
+    // cached lock state. Both schedules hold the winner until its peer blocks.
+    for (const publicationRace of [false, true]) for (const order of [[0, 1], [1, 0]]) {
+      const contenders = [73001, 73002].map(pid => contender({ mission: boundaries.createMission(pid),
+        mode, targetRoot, workspace, runId, pid }));
+      assert.deepEqual(contenders.map(item => item.state), ['ready', 'ready']);
+      let peerResult;
+      if (publicationRace) boundaries.beforeClaimPublication = () => { peerResult = contenders[order[1]].acquire(); };
+      const firstResult = contenders[order[0]].acquire();
+      boundaries.beforeClaimPublication = undefined;
+      const results = [firstResult, peerResult ?? contenders[order[1]].acquire()];
+      if (publicationRace) assert.ok(peerResult, 'peer must contend at the immutable claim publication boundary');
+      try {
+        assert.equal(results.filter(item => item.result === 'acquired').length, 1, `${label} must grant exactly one live claim`);
+        assert.equal(results.filter(item => item.result === 'blocked').length, 1, `${label} must block the competing claimant`);
+        assert.ok(['WORKSPACE_SUPERVISOR_ACTIVE', 'MISSION_ALREADY_OPEN'].includes(results.find(item => item.result === 'blocked').code), 'blocked must be live-ownership refusal, not a setup failure');
+      } finally {
+        for (const item of contenders) if (item.state === 'held') item.release();
+      }
+      assert.equal(contenders[publicationRace ? order[1] : order[0]].state, 'released');
     }
-    assert.equal(resultFiles.every((file) => fs.existsSync(`${file}.ready`)), true, `${label} contenders must become ready`);
-    fs.writeFileSync(barrier, "go\n");
-    await Promise.all(children.map((child) => new Promise((resolve, reject) => {
-      let stderr = "";
-      child.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
-      child.once("error", reject);
-      child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`${label} contender exited ${code}: ${stderr}`)));
-    })));
-    const results = resultFiles.map((file) => JSON.parse(fs.readFileSync(file, "utf8")));
-    assert.equal(results.filter((item) => item.result === "acquired").length, 1, `${label} must grant exactly one live claim`);
-    assert.equal(results.filter((item) => item.result === "blocked").length, 1, `${label} must block the competing claimant`);
   };
 
   const workspace = path.join(root, "concurrent-lease-workspace");
@@ -385,12 +377,12 @@ async function testValidator(root) {
   fs.writeFileSync(path.join(workspace, "product.txt"), "ok\n");
   fs.writeFileSync(path.join(workspace, "validate.cjs"), [
     "const fs = require('node:fs');",
-    "if (fs.readFileSync('product.txt', 'utf8') !== 'ok\\n') { console.error('bad product'); process.exit(2); }",
-    "console.log('VALID');",
+    "if (fs.readFileSync('product.txt', 'utf8') !== 'ok\\n') { console.error('bad product'); process.exitCode = 2; }",
+    "else console.log('VALID');",
   ].join("\n"));
   const spec = { kind: "node-workspace-validator", script: "validate.cjs", timeoutMs: 2_000, maxOutputBytes: 4_096 };
   const pinned = mission.pinNodeWorkspaceValidator(workspace, runtime, spec);
-  fs.writeFileSync(path.join(workspace, "validate.cjs"), "process.exit(9);\n", "utf8");
+  fs.writeFileSync(path.join(workspace, "validate.cjs"), "process.exitCode = 9;\n", "utf8");
   const passed = await mission.runPinnedNodeValidator(pinned, workspace);
   assert.equal(passed.status, "pass", "runtime must execute pinned validator bytes rather than drifted workspace source");
   assert.match(passed.stdout, /VALID/);
@@ -406,15 +398,17 @@ async function testValidator(root) {
   const timeoutRuntime = path.join(root, "validator-timeout-runtime");
   fs.mkdirSync(timeoutWorkspace);
   fs.mkdirSync(timeoutRuntime);
-  fs.writeFileSync(path.join(timeoutWorkspace, "validate.cjs"), "setInterval(() => {}, 1000);\n");
+  fs.writeFileSync(path.join(timeoutWorkspace, "validate.cjs"), boundaries.PENDING_VALIDATOR);
   const timeoutPinned = mission.pinNodeWorkspaceValidator(timeoutWorkspace, timeoutRuntime, { ...spec, timeoutMs: 100 });
   const timed = await mission.runPinnedNodeValidator(timeoutPinned, timeoutWorkspace);
   assert.equal(timed.status, "error");
   assert.equal(timed.timedOut, true);
-  assert.ok(timed.durationMs < 5_000);
+  assert.equal(timed.durationMs, 100, 'manual clock must drive the actual timeout boundary');
+  assert.equal(boundaries.model.operations.at(-1).operation, 'simulated-tree-termination');
+  boundaries.assertSettled();
 }
 
-(async () => {
+async function run() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "durable-mission-foundations-"));
   const started = performance.now();
   try {
@@ -427,9 +421,12 @@ async function testValidator(root) {
     await testValidator(root);
     console.log(`PASS durable-mission foundations: contract, journal/projection, race-safe lease fencing, snapshots, pinned validator (${(performance.now() - started).toFixed(1)}ms)`);
   } finally {
+    boundaries.assertSettled();
     fs.rmSync(root, { recursive: true, force: true });
   }
-})().catch((error) => {
+}
+module.exports = { run };
+if (require.main === module) run().catch((error) => {
   console.error(error?.stack || error);
   process.exitCode = 1;
 });

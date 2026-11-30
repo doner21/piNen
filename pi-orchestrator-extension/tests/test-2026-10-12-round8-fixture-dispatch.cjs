@@ -1,9 +1,10 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
-const {spawnSync}=require('node:child_process');
+const { fakePiBoundary } = require('./fixtures/round10-fake-pi-boundary.cjs');
+async function run() {
 const temp=require('./fixtures/round8-owned-temp.cjs')('fixture-dispatch');
 try {
- const fake=path.join(__dirname,'fake-pi.cjs');
- const invoke=(prompt,env)=>{const r=spawnSync(process.execPath,[fake],{cwd:temp,input:prompt,encoding:'utf8',env:{...process.env,...env}});assert.equal(r.status,0,r.stderr);return r.stdout.trim().split('\n').map(JSON.parse)};
+ const filesystem = { ...fs, readFileSync: (file, ...args) => fs.readFileSync(path.resolve(temp, file), ...args), statSync: file => fs.statSync(path.resolve(temp, file)) };
+ const invoke=(prompt,env)=>{const r=fakePiBoundary({cwd:temp,prompt,env:{...process.env,...env},filesystem});assert.equal(r.process.exitCode,0,r.errors.join(''));return r.output.join('').trim().split('\n').map(JSON.parse)};
  for(const style of ['round8-missing','round8-outside','round8-protected']) {
   const events=invoke('Plan the following task',{FAKE_PI_PLAN_STYLE:style});
   assert.ok(events.some(e=>e.type==='message_end'),'fixture must deliver planner response, not a transport exception');
@@ -22,3 +23,6 @@ try {
  assert.equal(fs.existsSync(path.join(temp,'also-wrong.txt')),false);
  console.log('PASS refusal response protocol and assigned phase writes');
 } finally {fs.rmSync(temp,{recursive:true,force:true})}
+}
+module.exports = { run };
+if (require.main === module) { process.exitCode=1; run().then(()=>{process.exitCode=0}).catch(console.error); }

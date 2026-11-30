@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { createIntegrationBoundary } = require('./fixtures/round10-integration-boundary.cjs');
+const { GitBoundary } = require('./fixtures/round10-git-boundary.cjs');
+let fixtureGit;
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -16,9 +18,7 @@ function installJiti() {
 }
 
 function git(cwd, ...args) {
-  const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", windowsHide: true });
-  assert.equal(result.status, 0, `git ${args.join(" ")} failed: ${result.stderr}`);
-  return result.stdout.trim();
+  return fixtureGit.run(cwd, ...args).trim();
 }
 
 function initWorkspace(root) {
@@ -104,7 +104,8 @@ function createLegacyFixture(supervision, writeSet, options) {
     criteria: criterionIds,
     effectChanges: [],
     outcome: "plan_ready",
-  }, { fullPlan: tasks, effectsBaseline: initialBaseline });
+  }, { fullPlan: tasks, effectsBaseline: initialBaseline,
+    plan: { tasks, notes: `Frozen ${options.boundary} plan.`, predictedWriteSet: options.predictedWriteSet, protectedAreasNeeded: [] } });
 
   const completedTaskIds = [];
   const executorOutputs = [];
@@ -160,6 +161,7 @@ function createLegacyFixture(supervision, writeSet, options) {
   state.completedCriteria = criterionIds.filter((criterionId) =>
     tasks.filter((task) => task.criteria.includes(criterionId)).every((task) => completedSet.has(task.id))
   );
+  const ownerPid = ++hostSequence;
   state.runtime = {
     // Deliberately no `kind`: this is the pre-generic schema-v1 PEV payload.
     params: {
@@ -181,18 +183,19 @@ function createLegacyFixture(supervision, writeSet, options) {
       predictedWriteSet: options.predictedWriteSet,
     },
     intake: intake(originalTask),
-    plan: { tasks, notes: `Frozen ${options.boundary} plan.`, predictedWriteSet: options.predictedWriteSet },
+    plan: { tasks, notes: `Frozen ${options.boundary} plan.`, predictedWriteSet: options.predictedWriteSet, protectedAreasNeeded: [] },
     completedTaskIds,
     executorOutputs,
     contentBaseline: currentBaseline,
     repairCount: options.repairCount || 0,
-    hostInstanceId: "historical-host-before-generic-runtime",
+    hostInstanceId: `${ownerPid}:${Math.round(performance.timeOrigin)}`,
   };
   store.save(state);
 
   return {
     runId,
     oldToken: issued.token,
+    ownerPid,
     workspace,
     boundary: options.boundary,
     expectedMode: options.expectedMode || "exact-continuation",
@@ -219,12 +222,30 @@ function readCalls(log) {
   return fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
 }
 
-async function childMain() {
+async function assertHistoricalTokenRefused(call, fixture, stateFile) {
+  const beforeCalls = readCalls(process.env.FAKE_PI_LOG).length;
+  const before = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  let response, error;
+  try { response = await call({ action: 'continue', runId: fixture.runId, approvalToken: fixture.oldToken }); }
+  catch (caught) { error = caught; }
+  if (error) assert.match(error.message, /invalid|stale|consumed|ownership or settlement changed/i);
+  else {
+    assert.equal(response.details.status, 'paused', JSON.stringify(response.details));
+    assert.equal(response.details.protectedAreaDecision?.approved, false, 'structured refusal must actually deny dispatch');
+    assert.match(JSON.stringify(response.details.protectedAreaDecision), /missing|forecast|needed/i);
+    assert.equal(response.details.approvalToken, undefined, 'refusal grants no replacement authority');
+    console.log('LEGACY_TOKEN_STRUCTURED_REFUSAL ' + JSON.stringify(response.details.protectedAreaDecision));
+  }
+  assert.equal(readCalls(process.env.FAKE_PI_LOG).length, beforeCalls, 'historical token refusal dispatches zero workers');
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')).currentApproval, before.currentApproval, 'refusal neither consumes nor renews authority');
+}
+
+async function childMain(boundary) {
   const createJiti = installJiti();
   const fixture = JSON.parse(process.env.LEGACY_FIXTURE);
   const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
   let tool;
-  jiti(path.join(ROOT, "src", "index.ts")).default({
+  boundary.load(path.join(ROOT, "src", "index.ts")).default({
     registerTool(value) { if (value.name === "orchestrate") tool = value; },
     registerCommand() {},
   });
@@ -233,20 +254,72 @@ async function childMain() {
   const stateFile = path.join(process.env.PI_ORCHESTRATOR_RUNS_ROOT, fixture.runId, "supervision.json");
 
   const beforeInspect = fs.readFileSync(stateFile);
+  const runBytes = () => new Map(fs.readdirSync(path.dirname(stateFile)).filter(name => fs.statSync(path.join(path.dirname(stateFile), name)).isFile()).map(name => [name, fs.readFileSync(path.join(path.dirname(stateFile), name))]));
+  const original = JSON.parse(beforeInspect);
+  const checkpointBytes = new Map(original.checkpoints.map(cp => [cp.payloadFile, fs.readFileSync(cp.payloadFile)]));
+  if (fixture.boundary === 'plan') {
+    const { SupervisionStateStore } = boundary.load(path.join(ROOT, 'src/supervision.ts'));
+    for (const forecast of [undefined, ['native-code'], 'malformed', [42]]) {
+      const refused = structuredClone(original);
+      if (forecast === undefined) delete refused.runtime.plan.protectedAreasNeeded;
+      else refused.runtime.plan.protectedAreasNeeded = forecast;
+      fs.writeFileSync(stateFile, JSON.stringify(refused));
+      if (Array.isArray(forecast) && forecast.every(item => typeof item === 'string') || forecast === undefined) {
+        const projected = new SupervisionStateStore(fixture.runId).loadGenericCompatibleReadOnly().state;
+        assert.deepEqual(projected.runtime.plan.protectedAreasNeeded, forecast, 'never invent an absent forecast or grant');
+        const blocked = await call({ action: 'continue', runId: fixture.runId });
+        assert.equal(blocked.details.protectedAreaDecision.approved, false);
+        assert.equal(blocked.details.approvalToken, undefined);
+      } else {
+        const malformedBytes = fs.readFileSync(stateFile);
+        await assert.rejects(() => call({ action: 'inspect', runId: fixture.runId }), /malformed plan protectedAreasNeeded/);
+        assert.deepEqual(fs.readFileSync(stateFile), malformedBytes);
+      }
+      assert.equal(readCalls(process.env.FAKE_PI_LOG).length, 0, 'missing/malformed authority never dispatches');
+      fs.writeFileSync(stateFile, beforeInspect);
+    }
+    const invalidGrant = structuredClone(original);
+    invalidGrant.mission.protectedAreaGrants = [{ malformed: true }];
+    const invalidBytes = Buffer.from(JSON.stringify(invalidGrant));
+    fs.writeFileSync(stateFile, invalidBytes);
+    await assert.rejects(() => call({ action: 'inspect', runId: fixture.runId }), /mission|grant/i);
+    assert.deepEqual(fs.readFileSync(stateFile), invalidBytes, 'malformed grant rejection is read-only');
+    assert.equal(readCalls(process.env.FAKE_PI_LOG).length, 0);
+    fs.writeFileSync(stateFile, beforeInspect);
+    const enriched = structuredClone(original);
+    Object.assign(enriched.runtime.plan, { externalEvidenceRoots: [], acceptanceCriteria: ['preserved authority'] });
+    const enrichedBytes = Buffer.from(JSON.stringify(enriched));
+    fs.writeFileSync(stateFile, enrichedBytes);
+    const beforeAll = runBytes();
+    await call({ action: 'inspect', runId: fixture.runId });
+    assert.deepEqual(runBytes(), beforeAll, 'inspect does not publish live status, migrate state, or rewrite any checkpoint');
+    const projection = new SupervisionStateStore(fixture.runId).loadGenericCompatibleReadOnly().state.runtime.plan;
+    for (const key of ['externalEvidenceRoots', 'acceptanceCriteria', 'protectedAreasNeeded', 'predictedWriteSet']) assert.deepEqual(projection[key], enriched.runtime.plan[key]);
+    assert.deepEqual(fs.readFileSync(stateFile), enrichedBytes, 'public inspection remains physically read-only');
+    fs.writeFileSync(stateFile, beforeInspect);
+  }
+  const inspectInventory = runBytes();
   const inspected = await call({ action: "inspect", runId: fixture.runId });
+  assert.deepEqual(runBytes(), inspectInventory, 'public inspect is physically read-only across the whole run directory');
   assert.equal(inspected.details.status, "paused", `${fixture.boundary}: restart enters/retains pause`);
   assert.deepEqual(fs.readFileSync(stateFile), beforeInspect, `${fixture.boundary}: inspect is byte-immutable`);
   assert.equal(inspected.details.legacyCompatibility.mode, fixture.expectedMode);
   assert.equal(inspected.details.legacyCompatibility.executorRespawnAllowed, fixture.expectedMode === "exact-continuation");
   assert.equal(path.resolve(inspected.details.cwd), path.resolve(fixture.mission.cwd));
   assert.equal(inspected.details.missionHash, fixture.mission.missionHash);
+  if (fixture.boundary === 'paused') {
+    const active = JSON.parse(beforeInspect); active.currentTaskId = 'task-2';
+    fs.writeFileSync(stateFile, JSON.stringify(active));
+    await assert.rejects(() => call({ action: 'continue', runId: fixture.runId }), /active, detached or unsettled worker evidence/);
+    assert.equal(readCalls(process.env.FAKE_PI_LOG).length, 0, 'ambiguous active history cannot authorize even a verifier');
+    fs.writeFileSync(stateFile, beforeInspect);
+  }
 
-  await assert.rejects(
-    () => call({ action: "continue", runId: fixture.runId, approvalToken: fixture.oldToken }),
-    /invalid|stale|consumed/i,
-    `${fixture.boundary}: pre-restart one-use approval is invalidated`,
-  );
+  await assertHistoricalTokenRefused(call, fixture, stateFile);
+  assert.equal(readCalls(process.env.FAKE_PI_LOG).length, 0, 'migration never authorizes a historical token');
+  await assertHistoricalTokenRefused(call, fixture, stateFile);
   const migrated = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  assert.deepEqual(migrated.runtime.plan.protectedAreasNeeded, [], 'migration must retain the historical explicit no-protected-area forecast; missing evidence cannot authorize dispatch');
   assert.equal(migrated.runtime.kind, "generic-shape");
   assert.deepEqual(migrated.mission.routes, fixture.mission.routes);
   assert.equal(migrated.lane, fixture.mission.lane);
@@ -262,6 +335,7 @@ async function childMain() {
     )), `${fixture.boundary}: historical effect ${expectedEffect.kind}:${expectedEffect.path} survives migration`);
   }
 
+  for (const [file, bytes] of checkpointBytes) assert.deepEqual(fs.readFileSync(file), bytes, 'migration never rewrites historical checkpoint evidence');
   const renewed = await call({ action: "continue", runId: fixture.runId });
   assert.ok(renewed.details.approvalToken, `${fixture.boundary}: fresh visible-main approval issued`);
   let result = await call({ action: "continue", runId: fixture.runId, approvalToken: renewed.details.approvalToken });
@@ -306,45 +380,63 @@ async function childMain() {
     assert.deepEqual(payload.verificationBatch, batch);
   }
 
-  process.stdout.write(`${JSON.stringify({ boundary: fixture.boundary, status: result.details.status })}\n`);
+  return { boundary: fixture.boundary, status: result.details.status };
 }
 
-async function driftChildMain() {
+async function driftChildMain(boundary) {
   const createJiti = installJiti();
   const fixture = JSON.parse(process.env.LEGACY_FIXTURE);
   const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
   let tool;
-  jiti(path.join(ROOT, "src", "index.ts")).default({ registerTool(value) { if (value.name === "orchestrate") tool = value; }, registerCommand() {} });
+  boundary.register({ registerTool(value) { if (value.name === "orchestrate") tool = value; }, registerCommand() {} });
   const call = (params) => tool.execute("legacy-drift", params, undefined, () => {}, { cwd: process.env.COORDINATOR_WORKSPACE });
   await call({ action: "inspect", runId: fixture.runId });
-  await assert.rejects(() => call({ action: "continue", runId: fixture.runId, approvalToken: fixture.oldToken }), /invalid|stale|consumed/i);
+  await assertHistoricalTokenRefused(call, fixture, path.join(process.env.PI_ORCHESTRATOR_RUNS_ROOT, fixture.runId, 'supervision.json'));
   const renewed = await call({ action: "continue", runId: fixture.runId });
   const blocked = await call({ action: "continue", runId: fixture.runId, approvalToken: renewed.details.approvalToken });
   assert.equal(blocked.details.status, "blocked_infrastructure");
   const codes = new Set(blocked.details.drift.map((flag) => flag.code));
   for (const code of ["worktree_real_root_changed", "branch_changed", "baseline_changed"]) assert.ok(codes.has(code), code);
   assert.equal(readCalls(process.env.FAKE_PI_LOG).length, 0, "identity drift blocks before any worker spawn");
-  process.stdout.write(`${JSON.stringify({ boundary: "drift", status: blocked.details.status })}\n`);
+  return { boundary: 'drift', status: blocked.details.status };
 }
 
-function runChild(mode, fixture, env) {
-  const result = spawnSync(process.execPath, [__filename], {
-    cwd: ROOT,
-    env: { ...process.env, ...env, LEGACY_CHILD_MODE: mode, LEGACY_FIXTURE: JSON.stringify(fixture) },
-    encoding: "utf8",
-    timeout: 120_000,
-    windowsHide: true,
-  });
-  assert.equal(result.status, 0, `${mode}/${fixture.boundary} failed\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
-  return JSON.parse(result.stdout.trim().split("\n").filter(Boolean).at(-1));
+let hostSequence = 83000;
+async function runChild(mode, fixture, env) {
+  const previous = { ...process.env };
+  Object.assign(process.env, env, { LEGACY_FIXTURE: JSON.stringify(fixture) });
+  const boundary = createIntegrationBoundary({ pid: fixture.ownerPid, git: fixtureGit });
+  try {
+    // Current lifecycle admission requires durable settlement, not just old
+    // textual outputs. Seed that prefix through the unchanged recorder/model.
+    boundary.seedSettledPhase(path.join(env.PI_ORCHESTRATOR_RUNS_ROOT, fixture.runId), 'planner', 'modeled legacy settled prefix');
+    const foreign = createIntegrationBoundary({ pid: fixture.ownerPid + 100000, git: fixtureGit });
+    const probe = foreign.loader.process.kill;
+    foreign.loader.process.kill = (pid, signal) => pid === fixture.ownerPid && signal === 0 ? true : probe(pid, signal);
+    let foreignTool;
+    foreign.register({ registerTool(tool) { if (tool.name === 'orchestrate') foreignTool = tool; }, registerCommand() {} });
+    const stateFile = path.join(env.PI_ORCHESTRATOR_RUNS_ROOT, fixture.runId, 'supervision.json');
+    const before = fs.readFileSync(stateFile);
+    await assert.rejects(() => foreignTool.execute('legacy-foreign', { action: 'continue', runId: fixture.runId }, undefined, () => {}, { cwd: env.COORDINATOR_WORKSPACE }), /foreign owning host.*takeover.*deferred/i);
+    assert.deepEqual(fs.readFileSync(stateFile), before, 'foreign-host refusal preserves legacy state');
+    const { SupervisionStateStore } = boundary.load(path.join(ROOT, 'src/supervision.ts'));
+    new SupervisionStateStore(fixture.runId, env.PI_ORCHESTRATOR_RUNS_ROOT).loadAfterRestart();
+    const result = await boundary.settle(mode === 'drift' ? driftChildMain(boundary) : childMain(boundary));
+    boundary.model.assertSettled(); return result;
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+  }
 }
 
-function parentMain() {
+async function parentMain() {
+  fixtureGit = new GitBoundary();
   installJiti();
   const createJiti = require(path.join(PI_MODULES, "jiti", "lib", "jiti.cjs"));
   const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-  const supervision = jiti(path.join(ROOT, "src", "supervision.ts"));
-  const writeSet = jiti(path.join(ROOT, "src", "write-set.ts"));
+  const setup = createIntegrationBoundary({ git: fixtureGit });
+  const supervision = setup.load(path.join(ROOT, "src", "supervision.ts"));
+  const writeSet = setup.load(path.join(ROOT, "src", "write-set.ts"));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-pev-migration-"));
   const runRoot = path.join(temp, "runs");
   const coordinator = path.join(temp, "coordinator");
@@ -406,7 +498,10 @@ function parentMain() {
         completedFiles: ["out-1.txt"],
         status: "paused",
         pauseReason: "historical_operator_pause",
-        currentTaskId: "task-2",
+        // A settled paused prefix with a malformed legacy repair count permits
+        // verification-only migration, never a writer. Active history is a
+        // separate strict refusal control above.
+        repairCount: -1,
         verifierCount: 2,
         predictedWriteSet: ["out-1.txt", "must-not-replay.txt"],
         expectedMode: "verification-only",
@@ -433,7 +528,7 @@ function parentMain() {
         FAKE_PI_LOG: log,
         ...(definition.boundary === "paused" ? { FAKE_PI_VISIBLE_VERIFY_SEQUENCE: "pass,fail" } : {}),
       };
-      assert.deepEqual(runChild("lifecycle", fixture, env), { boundary: definition.boundary, status: "terminal" });
+      assert.deepEqual(await runChild("lifecycle", fixture, env), { boundary: definition.boundary, status: "terminal" });
     }
 
     const driftWorkspace = path.join(temp, "workspace-drift");
@@ -457,7 +552,7 @@ function parentMain() {
       expectedCompleted: [],
     });
     assert.deepEqual(
-      runChild("drift", driftFixture, { ...commonEnv, FAKE_PI_LOG: path.join(temp, "drift.jsonl") }),
+      await runChild("drift", driftFixture, { ...commonEnv, FAKE_PI_LOG: path.join(temp, "drift.jsonl") }),
       { boundary: "drift", status: "blocked_infrastructure" },
     );
 
@@ -467,10 +562,5 @@ function parentMain() {
   }
 }
 
-if (process.env.LEGACY_CHILD_MODE === "lifecycle") {
-  childMain().catch((error) => { console.error(error); process.exit(1); });
-} else if (process.env.LEGACY_CHILD_MODE === "drift") {
-  driftChildMain().catch((error) => { console.error(error); process.exit(1); });
-} else {
-  try { parentMain(); } catch (error) { console.error(error); process.exit(1); }
-}
+module.exports = { run: parentMain };
+if (require.main === module) { process.exitCode = 1; parentMain().then(() => { process.exitCode = 0; }).catch(console.error); }

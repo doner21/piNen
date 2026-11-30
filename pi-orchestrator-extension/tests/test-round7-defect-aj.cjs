@@ -7,6 +7,10 @@ const path = require("node:path");
 const Module = require("node:module");
 
 const ROOT = path.resolve(__dirname, "..");
+// Known offline SDK catalogue route; no provider invocation or capacity override.
+const route = { provider: "openai-codex", model: "gpt-5.5" };
+const routes = Object.fromEntries(["planner", "executor", "verifier"].flatMap(role =>
+  [[`${role}Provider`, route.provider], [`${role}Model`, route.model]]));
 const PI_MODULES = path.join(ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "node_modules");
 process.env.NODE_PATH = [PI_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
 Module._initPaths();
@@ -92,9 +96,16 @@ async function dispatchThrough(hook, toolName, input, spy) {
   process.env.FAKE_PI_PLAN_STYLE = "impl-1-ws";
   process.env.FAKE_PI_EXECUTOR_STYLE = "write-summary-table";
 
+  let completed = false;
   try {
     const substrate = jiti(path.join(ROOT, "src", "substrate.ts"));
-    const agents = new Map([["probe", { name: "probe", tools: ["bash"] }]]);
+    for (const negativeRoute of [{}, { provider: route.provider, model: "nonexistent-route-fixture-model" }]) {
+      await assert.rejects(() => substrate.spawnSubagent("probe", "must not dispatch", {
+        agents: new Map([["probe", { name: "probe", tools: ["bash"], ...negativeRoute }]]), cwd: workspace, allowLocalModel: false,
+      }), /BINDING_PROMPT_CAPACITY_UNRESOLVED/);
+      assert.equal(fs.existsSync(log), false, "missing/unknown routes refuse before fake-worker dispatch");
+    }
+    const agents = new Map([["probe", { name: "probe", tools: ["bash"], ...route }]]);
     await substrate.spawnSubagent("probe", "ordinary mission", {
       agents, cwd: workspace, allowLocalModel: false,
     });
@@ -103,11 +114,14 @@ async function dispatchThrough(hook, toolName, input, spy) {
       workerExecutionConstraints: { noForceKill: true },
     });
     let calls = fs.readFileSync(log, "utf8").trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
-    assert.deepEqual(calls[0].explicitExtensions, [], "ordinary subprocess behavior remains unchanged");
+    const mandatoryExtensions = ["worker-monitor-bootstrap.ts", "worker-no-output-monitor.ts"].map(file => path.join(ROOT, "src", file));
+    const guardedExtensions = [...mandatoryExtensions, path.join(ROOT, "src", "worker-execution-constraints.ts")];
+    assert.deepEqual(calls.map(({ provider, model }) => ({ provider, model })), [route, route], "both probe launches use the exact offline agent-profile route");
+    assert.deepEqual(calls[0].explicitExtensions, mandatoryExtensions, "ordinary workers load exactly the mandatory monitor pair, without the opt-in guard");
     assert.equal(calls[0].noExtensions, true);
     assert.equal(calls[1].noExtensions, true, "unrelated extension discovery remains disabled");
-    assert.deepEqual(calls[1].explicitExtensions, [path.join(ROOT, "src", "worker-execution-constraints.ts")],
-      "the narrowly scoped guard is the sole explicitly loaded worker extension");
+    assert.deepEqual(calls[1].explicitExtensions, guardedExtensions,
+      "the opt-in adds exactly one narrowly scoped guard to the mandatory monitor pair");
 
     let tool;
     const orchestrator = jiti(path.join(ROOT, "src", "index.ts"));
@@ -128,22 +142,34 @@ async function dispatchThrough(hook, toolName, input, spy) {
     assert.ok(tool);
     const call = (params) => tool.execute("round7-aj", params, undefined, () => {}, { cwd: workspace });
     const planned = await call({
-      action: "run", supervision: "visible-main", preflight: false, noForceKill: true,
-      cwd: workspace, predictedWriteSet: "out.txt", task: "CREATE file out.txt with fixture content.",
+      action: "run", supervision: "visible-main", preflight: false, noForceKill: true, ...routes,
+      cwd: workspace, predictedWriteSet: "out-1.txt", task: "CREATE file out-1.txt with fixture content.",
     });
+    assert.equal(planned.details.status, "awaiting_supervisor", JSON.stringify(planned.details.error || planned.details.protectedAreaDecision));
     const stateFile = path.join(runsRoot, planned.details.runId, "supervision.json");
     let state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    assert.deepEqual(state.mission.workerExecutionConstraints, { noForceKill: true },
-      "the opt-in is frozen into mission identity");
+    const { testAuthorization, ...executionConstraints } = state.mission.workerExecutionConstraints;
+    assert.deepEqual(executionConstraints, { noForceKill: true }, "the opt-in is frozen alongside the mandatory test authorization policy");
+    assert.equal(testAuthorization.schemaVersion, 1);
+    assert.equal(testAuthorization.authority, "run-admission-owner-task");
+    const frozenConstraints = structuredClone(state.mission.workerExecutionConstraints);
     assert.equal(state.runtime.params.noForceKill, true, "resume parameters retain the frozen opt-in");
+    assert.deepEqual(state.mission.routes.map(({ provider, model }) => ({ provider, model })), [route, route, route], "all mission roles retain exact offline routes");
 
-    await call({ action: "continue", runId: planned.details.runId, approvalToken: planned.details.approvalToken });
+    const executed = await call({ action: "continue", runId: planned.details.runId, approvalToken: planned.details.approvalToken });
+    assert.equal(executed.details.status, "awaiting_supervisor", JSON.stringify(executed.details.error));
+    assert.equal(executed.details.checkpoint.kind, "executor", "guarded continuation reaches a successful executor checkpoint, not merely a dispatch");
+    assert.deepEqual(executed.details.checkpoint.effectChanges.map(change => change.path), ["out-1.txt"], "guarded executor effects stay within the frozen artifact scope");
+    assert.ok(fs.existsSync(path.join(workspace, "out-1.txt")), "guarded executor creates the requested artifact within its frozen write scope");
+    state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.deepEqual(state.mission.workerExecutionConstraints, frozenConstraints, "continuation preserves both execution constraint and test authority exactly");
     calls = fs.readFileSync(log, "utf8").trim().split(/\r?\n/).filter(Boolean).map(JSON.parse);
     const missionCalls = calls.slice(2);
     assert.ok(missionCalls.length >= 2, "planner and executor were observed");
     for (const observed of missionCalls) {
+      assert.deepEqual({ provider: observed.provider, model: observed.model }, route, "each guarded mission launch retains its explicit offline route");
       assert.equal(observed.noExtensions, true);
-      assert.deepEqual(observed.explicitExtensions, [path.join(ROOT, "src", "worker-execution-constraints.ts")]);
+      assert.deepEqual(observed.explicitExtensions, guardedExtensions);
     }
 
     await assert.rejects(
@@ -155,21 +181,27 @@ async function dispatchThrough(hook, toolName, input, spy) {
     const ordinaryWorkspace = path.join(home, "ordinary-workspace");
     fs.mkdirSync(ordinaryWorkspace);
     const ordinaryPlan = await tool.execute("round7-aj-ordinary", {
-      action: "run", supervision: "visible-main", preflight: false,
-      cwd: ordinaryWorkspace, predictedWriteSet: "out.txt", task: "CREATE file out.txt with fixture content.",
+      action: "run", supervision: "visible-main", preflight: false, ...routes,
+      cwd: ordinaryWorkspace, predictedWriteSet: "out-1.txt", task: "CREATE file out-1.txt with fixture content.",
     }, undefined, () => {}, { cwd: ordinaryWorkspace });
+    assert.equal(ordinaryPlan.details.status, "awaiting_supervisor", JSON.stringify(ordinaryPlan.details.error));
     state = JSON.parse(fs.readFileSync(path.join(runsRoot, ordinaryPlan.details.runId, "supervision.json"), "utf8"));
-    assert.deepEqual(state.mission.workerExecutionConstraints, { noForceKill: false },
-      "ordinary missions freeze the existing default behavior explicitly");
+    const { testAuthorization: ordinaryAuthorization, ...ordinaryConstraints } = state.mission.workerExecutionConstraints;
+    assert.deepEqual(ordinaryConstraints, { noForceKill: false }, "ordinary missions freeze the default behavior alongside test authority");
+    assert.equal(ordinaryAuthorization.schemaVersion, 1);
+    assert.equal(ordinaryAuthorization.authority, "run-admission-owner-task");
     const lastCall = fs.readFileSync(log, "utf8").trim().split(/\r?\n/).filter(Boolean).map(JSON.parse).at(-1);
-    assert.deepEqual(lastCall.explicitExtensions, [], "ordinary mission workers do not load the guard");
+    assert.deepEqual(lastCall.explicitExtensions, mandatoryExtensions, "ordinary mission workers load only the monitor pair, not the guard");
 
     console.log("PASS round7 AJ: frozen opt-in no-force-kill missions explicitly load one bash pre-dispatch guard, reject every owned timeout key except null before dispatch, retain --no-extensions isolation, and leave ordinary missions unchanged");
+    completed = true;
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    // A failed launch/assertion must retain its diagnostic and files until the
+    // isolated runner has naturally settled the complete containing job.
+    if (completed) fs.rmSync(home, { recursive: true, force: true });
   }
-})().catch((error) => { console.error(error?.stack || error); process.exit(1); });
+})().catch((error) => { console.error(error?.stack || error); process.exitCode = 1; });

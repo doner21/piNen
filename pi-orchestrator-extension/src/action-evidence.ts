@@ -75,9 +75,24 @@ export interface ActionEvidenceEntry {
   noOutput?: NoOutputActionEvidence;
 }
 
+export interface ReplacementSafetyFacts {
+  schemaVersion: 1;
+  launchId?: string;
+  targetBinding?: string;
+  started: number;
+  completed: number;
+  safeReads: number;
+  confinedChecks: number;
+  unsafe: boolean;
+  unknown: boolean;
+  digest: string;
+}
+
 export interface ActionEvidenceLedger {
   schemaVersion: 1;
   source: "host-jsonl-tool-events";
+  /** Complete monotonic host facts, independent of the bounded display index. */
+  replacementSafety?: ReplacementSafetyFacts;
   totalEntries: number;
   totalCompletedEntries: number;
   incompleteEntries: number;
@@ -366,6 +381,7 @@ function compactCancellationRecord(toolCallId: string, evidence: NoOutputCancell
 }
 
 function buildBoundedLedger(input: {
+  replacementSafety?: ReplacementSafetyFacts;
   entries: ActionEvidenceEntry[];
   totalEntries: number;
   totalCompletedEntries: number;
@@ -408,6 +424,7 @@ function buildBoundedLedger(input: {
     return {
       schemaVersion: 1,
       source: "host-jsonl-tool-events",
+      ...(input.replacementSafety ? { replacementSafety: input.replacementSafety } : {}),
       totalEntries: input.totalEntries,
       totalCompletedEntries: input.totalCompletedEntries,
       incompleteEntries: input.totalEntries - input.totalCompletedEntries,
@@ -452,13 +469,20 @@ function buildBoundedLedger(input: {
 
 export interface ActionEvidenceCollectorOptions {
   cancellationJournalFile?: string;
+  launchId?: string;
+  /** Reads an attempt-bound authenticated receipt; never a tool-result field. */
+  targetBinding?: string;
+  proveConfinedCheck?: (toolCallId: string, command: string) => string | undefined;
 }
 
 /** Incremental collector: retains sanitized projections and journals cancellations immediately. */
 export class ActionEvidenceCollector {
+  private readonly safety: ReplacementSafetyFacts;
+  private readonly options: ActionEvidenceCollectorOptions;
   private eventSequence = 0;
   private entrySequence = 0;
   private readonly pending = new Map<string, PendingAction>();
+  private readonly observedCallIds = new Set<string>();
   private readonly entries: ActionEvidenceEntry[] = [];
   private completedEntryCount = 0;
   private readonly sealedReceiptDigests = new Map<string, string>();
@@ -476,6 +500,8 @@ export class ActionEvidenceCollector {
   private finalizedLedger: ActionEvidenceLedger | undefined;
 
   constructor(options: ActionEvidenceCollectorOptions = {}) {
+    this.options = options;
+    this.safety = { schemaVersion: 1, launchId: options.launchId, targetBinding: options.targetBinding, started: 0, completed: 0, safeReads: 0, confinedChecks: 0, unsafe: false, unknown: false, digest: "0".repeat(64) };
     this.cancellationJournalFile = options.cancellationJournalFile;
     if (this.cancellationJournalFile) {
       mkdirSync(path.dirname(this.cancellationJournalFile), { recursive: true });
@@ -570,6 +596,7 @@ export class ActionEvidenceCollector {
   }
 
   observe(event: unknown): void {
+    if (this.finalizedLedger) throw new Error("ACTION_EVIDENCE_AFTER_FINALIZATION");
     const raw = record(event);
     if (!raw) return;
     const kind = text(raw.type);
@@ -605,6 +632,10 @@ export class ActionEvidenceCollector {
     const fallbackId = `${toolName}-${eventSequence}`;
     const id = callId(raw, fallbackId);
     if (kind === "tool_execution_start") {
+      this.safety.started++;
+      if (this.observedCallIds.has(id) || id === fallbackId) this.safety.unknown = true;
+      this.observedCallIds.add(id);
+      if (!["read", "grep", "find", "ls", "bash"].includes(toolName)) this.safety.unsafe = true;
       const safe = safeActionFields(toolName, eventInput(raw));
       const pending: PendingAction = {
         sequence: ++this.entrySequence,
@@ -618,6 +649,15 @@ export class ActionEvidenceCollector {
     }
 
     let started = this.pending.get(id);
+    if (!started || started.toolName !== toolName) this.safety.unknown = true;
+    this.safety.completed++;
+    let effectProof: string | undefined;
+    if (started && ["read", "grep", "find", "ls"].includes(toolName)) this.safety.safeReads++;
+    else if (started && toolName === "bash") {
+      try { effectProof = started.command ? this.options.proveConfinedCheck?.(id, started.command) : undefined; } catch { /* unknown is unsafe */ }
+      if (effectProof && /^[a-f0-9]{64}$/.test(effectProof)) this.safety.confinedChecks++; else this.safety.unsafe = true;
+    } else this.safety.unsafe = true;
+    this.safety.digest = createHash("sha256").update(JSON.stringify([this.safety.digest, id, toolName, started?.command ?? started?.target, effectProof])).digest("hex");
     if (!started) started = [...this.pending.values()].find((candidate) => candidate.toolName === toolName);
     if (started) this.pending.delete(started.toolCallId);
     const base: PendingAction = started ?? {
@@ -700,7 +740,17 @@ export class ActionEvidenceCollector {
     }
   }
 
+  /** Detached provisional view. Inspection cannot close the journal or make
+   * an unfinished tool permanently poison the final replacement-safety facts. */
+  snapshot(): ActionEvidenceLedger {
+    return this.collect(false);
+  }
+
   finalize(): ActionEvidenceLedger {
+    return this.collect(true);
+  }
+
+  private collect(terminal: boolean): ActionEvidenceLedger {
     if (this.finalizedLedger) return this.finalizedLedger;
     try { this.verifyJournalContent(); }
     catch (error) { this.closeJournalOnFailure(error); }
@@ -713,9 +763,11 @@ export class ActionEvidenceCollector {
     }));
     const all = [...this.entries, ...incomplete].sort((a, b) => a.sequence - b.sequence);
     const totalCompletedEntries = this.completedEntryCount;
+    const unknown = this.safety.unknown || this.pending.size > 0 || this.safety.started !== this.safety.completed;
     let ledger: ActionEvidenceLedger;
     try {
       ledger = buildBoundedLedger({
+        replacementSafety: { ...this.safety, unknown },
         entries: all,
         totalEntries: this.completedEntryCount + incomplete.length,
         totalCompletedEntries,
@@ -729,11 +781,13 @@ export class ActionEvidenceCollector {
           : [],
       });
     } catch (error) { this.closeJournalOnFailure(error); }
-    if (this.cancellationJournalFd !== undefined) {
-      closeSync(this.cancellationJournalFd);
-      this.cancellationJournalFd = undefined;
+    if (terminal) {
+      if (this.cancellationJournalFd !== undefined) {
+        closeSync(this.cancellationJournalFd);
+        this.cancellationJournalFd = undefined;
+      }
+      this.finalizedLedger = ledger;
     }
-    this.finalizedLedger = ledger;
     return ledger;
   }
 }

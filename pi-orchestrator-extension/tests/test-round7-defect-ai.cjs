@@ -228,4 +228,4 @@ function fingerprint(token) {
     }
     fs.rmSync(home, { recursive: true, force: true });
   }
-})().catch((error) => { console.error(error?.stack || error); process.exit(1); });
+})().catch((error) => { console.error(error?.stack || error); process.exitCode = 1; });

@@ -5,8 +5,11 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
-const { spawnSync } = require("node:child_process");
 
+
+async function run() {
+const boundary = require('./fixtures/round10-integration-boundary.cjs').createIntegrationBoundary();
+const { spawnSync } = boundary;
 const ROOT = path.resolve(__dirname, "..");
 const fixture = JSON.parse(fs.readFileSync(path.join(
   __dirname,
@@ -41,20 +44,21 @@ const path = require("node:path");
 const args = process.argv.slice(2);
 const modelIndex = args.indexOf("--model");
 const last = args.at(-1) || "";
-const prompt = last && last !== args[modelIndex + 1] && !last.startsWith("--")
-  ? last
-  : (() => { try { return fs.readFileSync(0, "utf8"); } catch { return ""; } })();
+const piped = fs.readFileSync(0, 'utf8');
+const prompt = piped.trim() ? piped : last && last !== args[modelIndex + 1] && !last.startsWith('--') ? last : '';
 const promptFile = args[args.indexOf("--append-system-prompt") + 1] || "unknown-system-prompt.txt";
 const agentName = path.basename(promptFile).replace(/-system-prompt\\.txt$/, "");
 fs.appendFileSync(process.env.G_CALLS_FILE, JSON.stringify({ agentName, prompt: prompt.slice(0, 120) }) + "\\n");
 const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+emit({ type: 'agent_start' });
 if (prompt.includes("Plan the following task")) {
   emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: JSON.stringify({
     tasks: [{ id: "task-1", description: "CREATE out.txt with the fixture content.", dependsOn: [] }],
     notes: "G streamed transport fixture",
     predicted_write_set: ["out.txt"],
+    protected_areas_needed: [],
   }) }], stopReason: "stop" } });
-  process.exit(0);
+  return;
 }
 if (prompt.includes("You are executing one task from a deterministic orchestration")) {
   fs.writeFileSync(path.join(process.cwd(), "out.txt"), "mutated before transport loss\\n");
@@ -68,7 +72,7 @@ if (prompt.includes("You are executing one task from a deterministic orchestrati
     errorMessage: "fetch failed",
   });
   emit({ type: "agent_end" });
-  process.exit(0);
+  return;
 }
 throw new Error("unexpected fixture phase");
 `);
@@ -94,12 +98,12 @@ fs.writeFileSync(path.join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON
     },
   },
 }));
-fs.writeFileSync(path.join(process.env.PI_CODING_AGENT_DIR, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "round3-g-model" }));
+require('./fixtures/round10-ordinary-safety.cjs').privateSettings(process.env.PI_CODING_AGENT_DIR, { defaultProvider: "fixture", defaultModel: "round3-g-model" });
 
 const piModules = path.join(ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "node_modules");
 process.env.NODE_PATH = [piModules, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
 Module._initPaths();
-const jiti = require(path.join(piModules, "jiti", "lib", "jiti.cjs"))(__filename, { interopDefault: true, moduleCache: false, fsCache: false });
+const jiti = boundary.load;
 const extension = jiti(path.join(ROOT, "src", "index.ts")).default;
 let tool;
 extension({ registerTool(value) { if (value.name === "orchestrate") tool = value; }, registerCommand() {} });
@@ -107,7 +111,7 @@ assert.ok(tool);
 
 const calls = () => fs.readFileSync(callsFile, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
 
-(async () => {
+return (async () => {
   try {
     const result = await tool.execute("G-test", {
       task: "CREATE out.txt with fixture content.",
@@ -122,7 +126,7 @@ const calls = () => fs.readFileSync(callsFile, "utf8").trim().split("\n").filter
       predictedWriteSet: "out.txt",
     }, undefined, () => {}, { cwd });
     assert.equal(result.details.status, "fail", JSON.stringify(result.details));
-    assert.equal(result.details.code, "RESULT_LOST_AFTER_MUTATION");
+    assert.equal(result.details.code, "RESULT_LOST_AFTER_MUTATION", JSON.stringify(result.details));
     assert.equal(result.details.retryAllowed, false);
     assert.equal(result.details.verifierSpawned, false);
     assert.equal(result.details.terminalNoRetry.resultLost, true);
@@ -137,8 +141,9 @@ const calls = () => fs.readFileSync(callsFile, "utf8").trim().split("\n").filter
     const executorLog = fs.readFileSync(path.join(runDir, executorLogName), "utf8");
     assert.match(executorLog, /\[stdout\].*tool_execution_start.*write/);
     assert.match(executorLog, /\[stdout\].*mutation completed before socket loss/);
-    assert.match(executorLog, /\[stdout\].*fetch failed/);
-    assert.match(executorLog, /\[stderr\] G_STDERR transport diagnostic before fetch failed/);
+    assert.match(executorLog, /\[stdout\].*stopReason.*error.*\[WITHHELD_PROVIDER_DIAGNOSTIC\]/, 'streamed safe terminal event is retained');
+    assert.match(executorLog, /\[stderr\] \[worker stderr withheld\]/, 'stderr arrival is recorded without raw provider text');
+    assert.doesNotMatch(executorLog, /fetch failed|G_STDERR transport diagnostic/, 'safe logs never persist raw provider diagnostics');
     const beforeResumeLog = fs.readFileSync(path.join(runDir, executorLogName));
     const beforeResumeCalls = calls().length;
 
@@ -157,6 +162,10 @@ const calls = () => fs.readFileSync(callsFile, "utf8").trim().split("\n").filter
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    fs.rmSync(home, { recursive: true, force: true });
+    try { boundary.model.assertSettled(); }
+    finally { fs.rmSync(home, { recursive: true, force: true }); }
   }
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+})();
+}
+module.exports = { run };
+if (require.main === module) { process.exitCode = 1; run().then(() => { process.exitCode = 0; }).catch(console.error); }

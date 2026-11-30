@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 /**
  * Shape: dual-plan-synthesis-execute-verify
  * =========================================
@@ -21,7 +22,7 @@ import {
   type SpawnSubagentOptions,
   type SubagentResult,
 } from "../substrate";
-import { RunStateStore, collectSurvivorResult } from "../run-state";
+import { RunStateStore, collectSurvivorResult, assertLegacyWriterResumeSafety } from "../run-state";
 import { resolveRouteWithFallback, type ResolvedRoute } from "../routes";
 
 import { GENERIC_EXECUTOR_SHAPE_EXECUTION } from "../supervision";
@@ -196,7 +197,7 @@ async function runDualPlanSynthesisExecuteVerify(
 ): Promise<OrchestrationShapeResult> {
   const { params, signal, onUpdate, inheritedModel, agents } = context;
   const emit = (text: string) => onUpdate?.({ content: [{ type: "text", text }] });
-  const spawnGuard = new SpawnGuard(params.maxSubagents);
+  const spawnGuard = new SpawnGuard(context.admission, params.maxSubagents);
   const maxRetries = resolveMaxRetries(params);
   const maxAttempts = clampIterations(maxRetries + 1);
   const routes = resolveRoutes(params);
@@ -231,6 +232,7 @@ async function runDualPlanSynthesisExecuteVerify(
   const stageNames = ["planA", "planB", "synthesis"];
   for (let k = 1; k <= maxAttempts; k++) stageNames.push(`executor-${k}`, `verifier-${k}`);
   const resume = context.resumeState;
+  if (resume) assertLegacyWriterResumeSafety(resume);
   const store = resume
     ? RunStateStore.open(resume.state.runId)
     : context.runId
@@ -319,6 +321,7 @@ async function runDualPlanSynthesisExecuteVerify(
     emit("Phase 2: synthesizing planner outputs into one implementation plan.");
     synthesis = await spawnChecked(
       spawnGuard,
+      "synthesis",
       params,
       effectiveAgents,
       params.verifierAgent,
@@ -372,6 +375,7 @@ async function runDualPlanSynthesisExecuteVerify(
       try {
         executor = await spawnChecked(
           spawnGuard,
+          `executor-${attempt}`,
           params,
           agents,
           params.executorAgent,
@@ -380,7 +384,7 @@ async function runDualPlanSynthesisExecuteVerify(
           emit,
           inheritedModel,
           routes.executor,
-          survivalFor(executorIndex),
+          { ...survivalFor(executorIndex), phaseMutates: true }, attempt,
         );
       } catch (error) {
         detachGuard(executorIndex, error);
@@ -398,6 +402,7 @@ async function runDualPlanSynthesisExecuteVerify(
       try {
         verifier = await spawnChecked(
           spawnGuard,
+          `verifier-${attempt}`,
           params,
           agents,
           params.verifierAgent,
@@ -406,7 +411,7 @@ async function runDualPlanSynthesisExecuteVerify(
           emit,
           inheritedModel,
           routes.verifier,
-          survivalFor(verifierIndex),
+          survivalFor(verifierIndex), attempt,
         );
       } catch (error) {
         detachGuard(verifierIndex, error);
@@ -463,6 +468,7 @@ async function runPlannerPhase(
     emit(`${job.label}: starting ${job.route.provider}/${job.route.model}.`);
     const result = await spawnChecked(
       spawnGuard,
+      "planners",
       params,
       agents,
       params.plannerAgent,
@@ -691,6 +697,7 @@ function stringArray(value: unknown): string[] | undefined {
 
 async function spawnChecked(
   spawnGuard: SpawnGuard,
+  batchKey: string,
   params: NormalizedParams,
   agents: Map<string, AgentProfile>,
   agentName: string,
@@ -699,11 +706,13 @@ async function spawnChecked(
   onProgress: ((text: string) => void) | undefined,
   inheritedModel: { provider?: string; model?: string } | undefined,
   modelOverride: { model?: string; provider?: string } | undefined,
-  extraOptions?: Pick<SpawnSubagentOptions, "abortSurvival"> | Record<string, never>,
+  extraOptions?: Pick<SpawnSubagentOptions, "abortSurvival" | "phaseMutates"> | Record<string, never>,
+  semanticAttempt = 1,
 ): Promise<SubagentResult> {
-  const spawned = spawnGuard.reserve();
+  const spawned = spawnGuard.spawned;
   onProgress?.(`Spawning subagent ${agentName} (${spawned}/${spawnGuard.cap}) in ${params.cwd}`);
-  return spawnSubagent(agentName, task, {
+  return spawnSubagent(agentName, task, { admission: { ...spawnGuard.batch(batchKey), operation: batchKey === "planners" ? `${agentName}:${createHash("sha256").update(task).digest("hex")}` : `${agentName}:${batchKey.replace(/-\d+$/, "")}`,
+    ...(semanticAttempt > 1 ? { entitlement: { kind: "retry" as const, key: agentName, limit: params.maxRetries } } : {}) }, admissionScope: spawnGuard, 
     agents,
     cwd: params.cwd,
     allowLocalModel: params.allowLocalModel,

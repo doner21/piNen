@@ -1,6 +1,6 @@
 # piNen — Full, Sanitized Pi Coding-Agent Harness
 
-piNen packages the current Pi harness as a reusable installation: deterministic multi-agent orchestration, persistent Engram memory, Graphify project knowledge, autonomous scheduling/session continuity, browser and MCP tooling, integrations, safety automation, specialist agents, and 48 skills.
+piNen packages the current Pi harness as a reusable installation: deterministic multi-agent orchestration, persistent Engram memory, Graphify project knowledge, autonomous scheduling/session continuity, browser and MCP tooling, integrations, safety automation, specialist agents, and 53 skills.
 
 This repository contains the **harness and its capabilities**, not the publisher's projects or private runtime data.
 
@@ -75,6 +75,17 @@ cp agent/telegram-pi/config.example.json agent/telegram-pi/config.json
 
 Edit only the copied private files. They are gitignored. Never commit them.
 
+### What each machine supplies itself
+
+Nothing private travels in this repository. On every new PC:
+
+- **Model sign-in:** run `pi`, then `/login` (for example `openai-codex`) and `/model`. Other providers read keys from your own environment (`ANTHROPIC_API_KEY`, `ZAI_API_KEY`, and so on). Do not copy `auth.json` between machines. A tested fallback route is in [agent/docs/NEW-MACHINE-SETUP.md](agent/docs/NEW-MACHINE-SETUP.md).
+- **Telegram (optional):** create or reuse a bot with BotFather, put its token in the `TELEGRAM_BOT_TOKEN` user environment variable (never in a file you commit), make a private forum group with the bot as admin, then copy `agent/telegram-pi/deployment.example.json` to `deployment.json` and fill in the group id, your own Telegram user id(s) and the bot username. With topics mode on, each Pi window gets its own forum topic.
+- **MCP keys:** fill `agent/mcp.json` from `agent/mcp.example.json` (Tavily and any others you use).
+- **Gmail (optional):** `agent/gmail-config.json` from the example, with an app password.
+- **Spotify (optional):** `agent/spotify-mcp/spotify-config.json` from the example, then sign in once.
+- **Engram memory:** starts empty on each machine. The console-hiding Engram build is optional and built locally (see `agent/docs/engram-patched-pair.md`); the default install uses the published `gentle-engram` package.
+
 ## Start and verify
 
 ```bash
@@ -109,7 +120,7 @@ piNen/
 ├── agent/
 │   ├── agents/                 # 51 generic subagent profiles
 │   ├── extensions/             # 39 active extension/test source files
-│   ├── skills/                 # 48 active skills
+│   ├── skills/                 # 53 active skills
 │   ├── prompts/                # stable command templates
 │   ├── orchestration/          # specialist sidecar registry
 │   ├── core-patch/             # optional command-dispatch patch tooling

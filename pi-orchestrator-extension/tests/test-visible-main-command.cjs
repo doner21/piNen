@@ -3,36 +3,26 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { createIntegrationBoundary } = require('./fixtures/round10-integration-boundary.cjs');
 const Module = require("node:module");
 
 const ROOT = path.resolve(__dirname, "..");
+// Offline catalogue metadata only; the existing fake remains the transport.
+const routeArgs = ["planner", "executor", "verifier"].map(role =>
+  `--${role}-provider openai-codex --${role}-model gpt-5.5`).join(" ");
 const PI_MODULES = path.join(os.homedir(), "AppData", "Roaming", "npm", "node_modules", "@earendil-works", "pi-coding-agent", "node_modules");
 process.env.NODE_PATH = [PI_MODULES, process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
 Module._initPaths();
 const createJiti = require(path.join(PI_MODULES, "jiti", "lib", "jiti.cjs"));
-
-function delay(ms = 20) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function readJsonLines(file) {
   if (!fs.existsSync(file)) return [];
   return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
 
-function removeWindowsNulArtifact(workspace) {
-  if (process.platform !== "win32" || !fs.existsSync(workspace) || !fs.readdirSync(workspace).includes("NUL")) return;
-  // Node's Win32 filesystem API cannot unlink a literal reserved basename.
-  // The fixture was created by Git Bash, so remove it through that same
-  // bounded POSIX-shell path before deleting the temporary workspace.
-  const result = spawnSync("bash", ["-lc", "rm -f -- NUL"], { cwd: workspace, encoding: "utf8", windowsHide: true });
-  if (result.status !== 0 || fs.readdirSync(workspace).includes("NUL")) {
-    throw new Error(`failed to clean fixture NUL artifact: ${result.stderr || result.error || "unknown error"}`);
-  }
-}
-
-(async () => {
+async function run() {
+  const boundary = createIntegrationBoundary();
+  const delay = () => boundary.advance(0);
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "visible-main-command-"));
   const secondWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "visible-main-command-controls-"));
   const failWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "visible-main-command-fail-"));
@@ -63,7 +53,7 @@ function removeWindowsNulArtifact(workspace) {
     sendUserMessage(content, options) { followups.push({ content, options, afterHandlerYield: handlerSettled }); },
   };
   const jiti = createJiti(__filename, { interopDefault: true, moduleCache: false });
-  jiti(path.join(ROOT, "src", "index.ts")).default(pi);
+  boundary.register(pi);
   assert.ok(command && tool, "package registers the established command and tool");
 
   function context(cwd) {
@@ -92,8 +82,16 @@ function removeWindowsNulArtifact(workspace) {
   }
 
   try {
-    const plannedMessage = await invoke("--no-preflight --max-retries 0 --write-set out-1.txt -- CREATE file out-1.txt with fixture content.");
-    assert.equal(plannedMessage.details.status, "awaiting_supervisor", "command defaults executor-bearing PEV to visible-main");
+    const substrate = boundary.load(path.join(ROOT, "src", "substrate.ts"));
+    const dispatchesBefore = readJsonLines(log).length;
+    for (const route of [{}, { provider: "openai-codex", model: "nonexistent-route-fixture-model" }]) {
+      await assert.rejects(() => substrate.spawnSubagent("route-negative", "must not dispatch", {
+        agents: new Map([["route-negative", { name: "route-negative", ...route }]]), cwd: workspace, allowLocalModel: false,
+      }), /BINDING_PROMPT_CAPACITY_UNRESOLVED/);
+      assert.equal(readJsonLines(log).length, dispatchesBefore, "missing/unknown routes refuse before fake-worker dispatch");
+    }
+    const plannedMessage = await invoke(`${routeArgs} --no-preflight --max-retries 0 --write-set out-1.txt -- CREATE file out-1.txt with fixture content.`);
+    assert.equal(plannedMessage.details.status, "awaiting_supervisor", JSON.stringify(plannedMessage.details.error || plannedMessage.details.protectedAreaDecision));
     assert.equal(plannedMessage.details.checkpoint.kind, "plan");
     assert.equal(fs.existsSync(path.join(workspace, "out-1.txt")), false, "plan checkpoint precedes executor spawn");
     assert.match(plannedMessage.content, /awaiting_supervisor is not completion/);
@@ -106,6 +104,9 @@ function removeWindowsNulArtifact(workspace) {
 
     const runId = plannedMessage.details.runId;
     const token = plannedMessage.details.approvalToken;
+    const frozen = JSON.parse(fs.readFileSync(path.join(runRoot, runId, "supervision.json"), "utf8"));
+    assert.deepEqual(frozen.mission.routes.map(({ provider, model }) => ({ provider, model })),
+      Array.from({ length: 3 }, () => ({ provider: "openai-codex", model: "gpt-5.5" })), "all admitted roles retain the exact offline route");
     const stateFile = path.join(runRoot, runId, "supervision.json");
     const beforeInspect = fs.readFileSync(stateFile);
     const inspectedMessage = await invoke(`inspect --run-id ${runId}`);
@@ -141,29 +142,27 @@ function removeWindowsNulArtifact(workspace) {
     if (process.platform === "win32") {
       process.env.FAKE_PI_PLAN_STYLE = "impl-1-ws-nul-diagnostic";
       const callCountBeforeRecurrence = readJsonLines(log).length;
-      const nulPlan = await invoke("--no-preflight --max-retries 0 --write-set out-1.txt -- CREATE file out-1.txt with fixture content.", nulWorkspace);
-      assert.equal(nulPlan.details.status, "awaiting_supervisor");
-      assert.equal(nulPlan.details.checkpoint.kind, "plan");
-      assert.ok(fs.readdirSync(nulWorkspace).includes("NUL"), "POSIX-shell planner diagnostic created the literal root NUL recurrence artifact");
-      assert.equal(nulPlan.details.checkpoint.effectChanges.some((change) => /(?:^|\/)NUL(?:\.|$)/i.test(change.path)), false,
-        "NUL is absent from plan-checkpoint effects");
-
-      const nulExec = await invoke(`continue --run-id ${nulPlan.details.runId} --approval-token ${nulPlan.details.approvalToken}`, nulWorkspace);
-      assert.equal(nulExec.details.status, "awaiting_supervisor", "planner-created NUL cannot block continuation");
-      assert.equal(nulExec.details.checkpoint.kind, "executor", "executor spawned and settled after the poisoned-baseline recurrence");
-      assert.deepEqual(nulExec.details.checkpoint.effectChanges.map((change) => change.path), ["out-1.txt"],
-        "NUL cannot appear as an out-of-scope executor effect");
+      const nulPlan = await invoke(`${routeArgs} --no-preflight --max-retries 0 --write-set out-1.txt -- CREATE file out-1.txt with fixture content.`, nulWorkspace);
+      // The exhaustive current read-only gate also fences omission changes.
+      // Reserved-name creation is now refused, not silently adopted as baseline.
+      assert.equal(nulPlan.details.status, 'cancelled');
+      assert.match(nulPlan.details.error.message, /ROLE_RECOVERY_INTEGRITY/);
+      assert.ok(boundary.io.readdirSync(nulWorkspace).includes('NUL'), 'virtual reserved-name diagnostic is present at the same observation boundary');
+      assert.equal(fs.readdirSync(nulWorkspace).includes('NUL'), false, 'no physical reserved-name artifact was created');
+      assert.equal(nulPlan.details.contentChanges.some(change => /(?:^|\/)NUL(?:\.|$)/i.test(change.path)), false, 'reserved diagnostic is not attributed as a product effect');
+      await assert.rejects(() => invoke(`continue --run-id ${nulPlan.details.runId}`, nulWorkspace), /cancelled|irreversible|unavailable/i);
+      assert.equal(fs.existsSync(path.join(nulWorkspace, 'out-1.txt')), false, 'refused planner cannot authorize an executor');
 
       const recurrenceCalls = readJsonLines(log).slice(callCountBeforeRecurrence);
       const plannerCall = recurrenceCalls.find((call) => call.agentName === "planner");
-      const executorCall = recurrenceCalls.find((call) => call.agentName === "coder");
-      assert.ok(plannerCall && executorCall, "both planner and executor subprocesses were observed");
-      assert.equal(plannerCall.promptDirectsPosixDevNull, true, "planner guidance requires /dev/null rather than literal NUL");
-      assert.equal(executorCall.promptDirectsPosixDevNull, true, "executor guidance requires /dev/null rather than literal NUL");
+      assert.ok(plannerCall, 'planner logical transport was observed');
+      assert.equal(recurrenceCalls.filter(call => call.agentName === 'coder').length, 0, 'refusal dispatches zero executors');
+      assert.equal(plannerCall.promptDirectsPosixDevNull, true, 'planner guidance requires /dev/null rather than literal NUL');
+      assert.equal(readJsonLines(log).find(call => call.agentName === 'coder').promptDirectsPosixDevNull, true, 'successful ordinary executor retains /dev/null guidance');
       process.env.FAKE_PI_PLAN_STYLE = "impl-1-ws";
     }
 
-    const failPlan = await invoke("--no-preflight --max-retries 0 --write-set out-1.txt -- CREATE file out-1.txt with fixture content.", failWorkspace);
+    const failPlan = await invoke(`${routeArgs} --no-preflight --max-retries 0 --write-set out-1.txt -- CREATE file out-1.txt with fixture content.`, failWorkspace);
     const failExec = await invoke(`continue --run-id ${failPlan.details.runId} --approval-token ${failPlan.details.approvalToken}`, failWorkspace);
     process.env.FAKE_PI_VISIBLE_VERIFY_FAIL = "1";
     const terminalFail = await invoke(`continue --run-id ${failPlan.details.runId} --approval-token ${failExec.details.approvalToken}`, failWorkspace);
@@ -172,8 +171,7 @@ function removeWindowsNulArtifact(workspace) {
     assert.equal(terminalFail.details.terminalOutcome, "fail");
     assert.ok(notifications.some((entry) => entry.level === "error" && /terminal FAIL/.test(entry.message)), "terminal FAIL is honestly labeled");
 
-    if (process.platform === "win32") process.env.FAKE_PI_PLAN_STYLE = "impl-1-ws-nul-diagnostic";
-    const driftPlan = await invoke("--no-preflight --write-set out-1.txt -- CREATE file out-1.txt with fixture content.", blockedWorkspace);
+    const driftPlan = await invoke(`${routeArgs} --no-preflight --write-set out-1.txt -- CREATE file out-1.txt with fixture content.`, blockedWorkspace);
     fs.writeFileSync(path.join(blockedWorkspace, "external-drift.txt"), "drift\n", "utf8");
     const driftInspection = await invoke(`inspect --run-id ${driftPlan.details.runId}`, blockedWorkspace);
     const driftFlags = driftInspection.details.drift.filter((flag) => flag.code === "content_baseline_changed");
@@ -188,7 +186,7 @@ function removeWindowsNulArtifact(workspace) {
       "acknowledged external drift is not misattributed to the executor");
     process.env.FAKE_PI_PLAN_STYLE = "impl-1-ws";
 
-    const controlPlan = await invoke("run --supervision visible-main --lane product --no-preflight --write-set out-1.txt -- CREATE file out-1.txt with fixture content.", secondWorkspace);
+    const controlPlan = await invoke(`run ${routeArgs} --supervision visible-main --lane product --no-preflight --write-set out-1.txt -- CREATE file out-1.txt with fixture content.`, secondWorkspace);
     const controlRunId = controlPlan.details.runId;
     const paused = await invoke(`pause --run-id ${controlRunId}`, secondWorkspace);
     assert.equal(paused.details.status, "paused");
@@ -208,10 +206,13 @@ function removeWindowsNulArtifact(workspace) {
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(secondWorkspace, { recursive: true, force: true });
     fs.rmSync(failWorkspace, { recursive: true, force: true });
-    removeWindowsNulArtifact(nulWorkspace);
+    boundary.clearReserved(nulWorkspace);
     fs.rmSync(nulWorkspace, { recursive: true, force: true });
-    removeWindowsNulArtifact(blockedWorkspace);
+    boundary.clearReserved(blockedWorkspace);
     fs.rmSync(blockedWorkspace, { recursive: true, force: true });
     fs.rmSync(runRoot, { recursive: true, force: true });
   }
-})().catch((error) => { console.error(error); process.exit(1); });
+  boundary.model.assertSettled();
+}
+module.exports = { run };
+if (require.main === module) { process.exitCode = 1; run().then(() => { process.exitCode = 0; }).catch(error => console.error(error)); }

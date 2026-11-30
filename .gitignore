@@ -125,3 +125,22 @@ agent/git-backup/tmp/
 node_modules/
 */node_modules/
 **/.git/
+
+# Sync 2026-11-30: runtime state from newer features (never publish)
+agent/telegram-pi/deployment.json
+agent/telegram-pi/topics/
+agent/telegram-pi/active-session.json
+agent/window-backups/
+agent/window/native/*.node
+agent/agent-new-session-refreshes/
+agent/agent-new-session-outcomes/
+agent/agent-new-session-diagnostics/
+agent/.scheduler-namespace-v1/
+agent/scheduler-sessions/
+agent/graphify-autonomy/
+agent/nenflow-v3/runs/
+agent/scheduled-email/
+agent/local-setup/
+agent/continuations/
+agent/monitoring/
+**/__pycache__/

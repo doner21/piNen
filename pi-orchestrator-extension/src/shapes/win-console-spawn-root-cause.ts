@@ -85,7 +85,7 @@ async function runWinConsoleSpawnRootCause(
   const { params, signal, onUpdate, inheritedModel, agents } = context;
   const emit = (text: string) => onUpdate?.({ content: [{ type: "text", text }] });
 
-  const spawnGuard = new SpawnGuard(Math.min(params.maxSubagents, 6));
+  const spawnGuard = new SpawnGuard(context.admission, Math.min(params.maxSubagents, 6));
   emit("win-console-spawn-root-cause: starting 3-phase investigation orchestration.");
 
   throwIfAborted(signal);
@@ -127,7 +127,7 @@ async function runWinConsoleSpawnRootCause(
   // ── Phase 1: intake-boundary-plan ─────────────────────────────────────
   {
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     emit(
       `win-console-spawn-root-cause: phase 1/3 intake-boundary-plan ` +
       `spawning planner (${spawned}/${spawnGuard.cap}).`,
@@ -135,7 +135,7 @@ async function runWinConsoleSpawnRootCause(
     const result = await spawnSubagent(
       params.plannerAgent,
       buildPlannerPrompt(params.task),
-      {
+      { admission: spawnGuard.batch("phase-0", "phase-0"), admissionScope: spawnGuard, 
         agents,
         cwd: params.cwd,
         allowLocalModel: params.allowLocalModel,
@@ -156,7 +156,7 @@ async function runWinConsoleSpawnRootCause(
   // ── Phase 2: instrumented-execution-and-candidate-fix ─────────────────
   {
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     const plannerChecklist = phaseOutputs[0]?.text ?? "";
     emit(
       `win-console-spawn-root-cause: phase 2/3 instrumented-execution ` +
@@ -165,7 +165,7 @@ async function runWinConsoleSpawnRootCause(
     const result = await spawnSubagent(
       params.executorAgent,
       buildExecutorPrompt(params.task, plannerChecklist),
-      {
+      { admission: spawnGuard.batch("phase-1", "phase-1"), admissionScope: spawnGuard, 
         agents,
         cwd: params.cwd,
         allowLocalModel: params.allowLocalModel,
@@ -186,7 +186,7 @@ async function runWinConsoleSpawnRootCause(
   // ── Phase 3: falsifiable-verification-and-synthesis ───────────────────
   {
     throwIfAborted(signal);
-    const spawned = spawnGuard.reserve();
+    const spawned = spawnGuard.spawned;
     const executorOutput = phaseOutputs[1]?.text ?? "";
     emit(
       `win-console-spawn-root-cause: phase 3/3 falsifiable-verification ` +
@@ -195,7 +195,7 @@ async function runWinConsoleSpawnRootCause(
     const result = await spawnSubagent(
       params.verifierAgent,
       buildVerifierPrompt(params.task, executorOutput, runnerModel),
-      {
+      { admission: spawnGuard.batch("phase-2", "phase-2"), admissionScope: spawnGuard, 
         agents,
         cwd: params.cwd,
         allowLocalModel: params.allowLocalModel,

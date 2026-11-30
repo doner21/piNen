@@ -166,4 +166,4 @@ async function run() {
   console.log("PASS shape-route-overrides: multi-verify-vote, verify-only, venue-rescue-synthesis, composable-pipeline honor overrides in spawns + Routes line; shared helper parity");
 }
 
-run().catch((error) => { console.error("test-shape-route-overrides: FAIL"); console.error(error); process.exit(1); });
+run().catch((error) => { console.error("test-shape-route-overrides: FAIL"); console.error(error); process.exitCode = 1; });

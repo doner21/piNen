@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { mergeCommandTimes } from "./command-times";
 import type { SubagentResult } from "./substrate";
 import {
   captureContentSignatureSnapshot, diffContentSignatureSnapshots,
-  captureExternalEvidenceSnapshot, diffExternalEvidenceSnapshots,
+  captureExternalEvidenceSnapshot, diffExternalEvidenceSnapshots, sameDirectorySignature,
 } from "./write-set";
 import { HostPublicationObservation, withHostPublicationObservation } from "./host-publications";
 
@@ -229,7 +231,7 @@ function terminalIssues(request: RoleRecoveryRequest, result: SubagentResult): s
  * Host publications are attributed by actual byte transitions, not filenames.
  * Existing outer batch observations keep receiving the same publications. */
 export async function observeRoleReadOnlyLaunch<T>(cwd: string, evidenceRoots: string[], operation: () => Promise<T>, allowBuildOutputs = false): Promise<T> {
-  const exhaustive = { maxFiles: Number.MAX_SAFE_INTEGER, maxTotalBytes: Number.MAX_SAFE_INTEGER, maxFileBytes: Number.MAX_SAFE_INTEGER, excludeDirectories: [] };
+  const exhaustive = { mode: "streaming-complete" as const, excludeDirectories: [] };
   const before = captureContentSignatureSnapshot(cwd, exhaustive), externalBefore = captureExternalEvidenceSnapshot(evidenceRoots);
   const host = new HostPublicationObservation(cwd);
   return withHostPublicationObservation(host, async () => {
@@ -251,6 +253,50 @@ export async function observeRoleReadOnlyLaunch<T>(cwd: string, evidenceRoots: s
       }
     }
   });
+}
+
+/** Attempt-local exhaustive proof used INSIDE infrastructure replacement, not
+ * only by the outer semantic recovery gate. No cache/build exemptions. */
+export function createTransportTargetGuard(cwd: string, evidenceRoots: string[]) {
+  const roots = [cwd, ...evidenceRoots].map(value => path.resolve(value));
+  const identities = () => roots.map(root => {
+    if (!path.isAbsolute(root) || path.resolve(root) !== root || fs.realpathSync.native(root) !== root) throw new Error("TRANSPORT_TARGET_IDENTITY_UNKNOWN");
+    for (let current = root;; current = path.dirname(current)) {
+      if (fs.lstatSync(current).isSymbolicLink()) throw new Error("TRANSPORT_TARGET_LINK_REFUSED");
+      if (current === path.dirname(current)) break;
+    }
+    const stat = fs.lstatSync(root);
+    return JSON.stringify([root, stat.dev, stat.ino, stat.birthtimeMs]);
+  });
+  const initialIdentities = identities();
+  const options = { mode: "streaming-complete" as const, excludeDirectories: [] };
+  const before = captureContentSignatureSnapshot(cwd, options), external = captureExternalEvidenceSnapshot(evidenceRoots);
+  const host = new HostPublicationObservation(cwd, roots);
+  const assertUnchanged = () => {
+    host.assertReplacementUnambiguous();
+    const after = captureContentSignatureSnapshot(cwd, options), externalAfter = captureExternalEvidenceSnapshot(evidenceRoots);
+    // No publication exemptions for replacement eligibility. Ordinary review's
+    // separate attribution gate above retains its literal publication behavior.
+    const admitted = new Set<string>();
+    const unequalDirectories = (a: typeof before.directories, b: typeof before.directories, allow: Set<string>) => {
+      if (!a || !b) return ["UNKNOWN/refused: missing directory/change evidence"];
+      return [...new Set([...Object.keys(a), ...Object.keys(b)])]
+        .filter(directory => !allow.has(directory) && !sameDirectorySignature(a[directory], b[directory]));
+    };
+    const directoryChanges = unequalDirectories(before.directories, after.directories, admitted);
+    const externalDirectoryChanges = unequalDirectories(external.directories, externalAfter.directories, new Set());
+    const unequal = (a: typeof before.files, b: typeof before.files, allow: Set<string>) => [...new Set([...Object.keys(a), ...Object.keys(b)])]
+      .filter(file => !allow.has(file) && (!a[file] || !b[file] || !a[file].identity || a[file].identity !== b[file].identity
+        || a[file].sha256 !== b[file].sha256 || a[file].size !== b[file].size));
+    if (JSON.stringify(initialIdentities) !== JSON.stringify(identities()) || before.truncated || after.truncated
+      || before.omitted.length || after.omitted.length || external.unobservableRoots.length || externalAfter.unobservableRoots.length
+      || directoryChanges.length || externalDirectoryChanges.length
+      || unequal(before.files, after.files, admitted).length || unequal(external.files, externalAfter.files, new Set()).length) {
+      throw new Error(`TRANSPORT_TARGET_CHANGED_OR_UNKNOWN: UNKNOWN/refused replacement; preserve first attempt; workspace=${unequal(before.files, after.files, admitted).join(",")}; external=${unequal(external.files, externalAfter.files, new Set()).join(",")}; directories=${directoryChanges.join(",")}; externalDirectories=${externalDirectoryChanges.join(",")}; unobservable/unsupported=${[...before.omitted, ...after.omitted].map(item => `${item.path}:${item.reason}${item.detail ? ` (${item.detail})` : ""}`).join(",")}; externalUnobservable=${[...external.unobservableRoots, ...externalAfter.unobservableRoots].join(",")}`);
+    }
+  };
+  const binding = createHash("sha256").update(JSON.stringify([initialIdentities, before.files, before.directories, external])).digest("hex");
+  return { binding, assertUnchanged, run: <T>(operation: () => Promise<T>) => withHostPublicationObservation(host, operation) };
 }
 
 /** Shared, bounded role recovery. Launch callbacks remain the real configured
@@ -314,6 +360,7 @@ export async function runRoleWithRecovery(request: RoleRecoveryRequest, callback
     const shardFailed = steps.some(step => step.stage === "shard" && (parseResult(step.result?.text ?? "")?.status === "fail" || parseResult(step.result?.text ?? "")?.overall === "fail"));
     if (shardFailed && (parseResult(result.text)?.status === "pass" || parseResult(result.text)?.overall === "pass")) return fail("terminal PASS contradicts failed shard evidence");
     return { ...result,
+      admissionAttemptIds: steps.flatMap(step => step.result?.admissionAttemptIds ?? []),
       processTrees: steps.flatMap(step => step.result ? step.result.processTrees?.length ? step.result.processTrees : [step.result.processTree!] : []),
       commandTimes: mergeCommandTimes(...steps.filter(step => step.result).map(step => step.result!.commandTimes)), roleRecovery: { role: request.role, terminalValidated: true, sourceOptions: request.sourceOptions, steps: [...steps] } };
   };
