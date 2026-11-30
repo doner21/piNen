@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import { run, assertStockVersion } from './install.mjs';
 
 const stock = assertStockVersion(process.env.PI_STOCK_ROOT);
@@ -10,7 +12,7 @@ const files = ['manifest.json', 'manifest-tui.json'].flatMap(file => JSON.parse(
 const packageFiles = ['package.json', 'node_modules/@earendil-works/pi-ai/package.json', 'node_modules/@earendil-works/pi-tui/package.json'];
 const mirror = 'node_modules/@earendil-works/pi-ai/dist/shared-login/client.mjs';
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(fs.realpathSync(tmpdir()), 'pinen-overlay-test-'));
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(tmpdir()), 'Pi overlay test '));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   for (const file of [...packageFiles, ...files.filter(x => x.before !== null).map(x => x.file)]) {
     const dst = path.join(root, file);
@@ -35,6 +37,36 @@ test('check is read-only; full apply, mirrors, verify, idempotence and undo', t 
   assert.match(run('check', root), /Stock Pi/);
   assert.match(run('apply', root), /originals retained/);
   assert.match(run('undo', root), /all stock hashes/);
+});
+
+test('Windows accepts a real 8.3 path for the package directory', { skip: process.platform !== 'win32' }, t => {
+  const root = fixture(t);
+  const short = spawnSync('cmd.exe', ['/d', '/q', '/c', 'for %I in ("%PI_OVERLAY_TEST_ROOT%") do @echo %~sI'], {
+    env: { ...process.env, PI_OVERLAY_TEST_ROOT: root }, windowsVerbatimArguments: true, windowsHide: true, encoding: 'utf8', timeout: 5000,
+  });
+  assert.ifError(short.error);
+  assert.equal(short.status, 0, short.stderr);
+  const alias = short.stdout.trim();
+  assert.equal(fs.realpathSync.native(alias), root);
+  if (alias.toLowerCase() === root.toLowerCase()) return t.skip('This volume did not assign a short name');
+  assert.equal(assertStockVersion(alias), root);
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('./install.mjs', import.meta.url)), 'check', alias], { windowsHide: true, encoding: 'utf8', timeout: 15000 });
+  assert.ifError(cli.error);
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.match(cli.stdout, /all 94 postimages build/);
+});
+
+test('refuses a linked package or a package reached through a linked ancestor', t => {
+  const stockRoot = fixture(t);
+  const parent = fixture(t);
+  const direct = path.join(parent, 'Stock link');
+  const ancestor = path.join(parent, 'Parent link');
+  const type = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(stockRoot, direct, type);
+  fs.symlinkSync(path.dirname(stockRoot), ancestor, type);
+  for (const alias of [direct, path.join(ancestor, path.basename(stockRoot))]) {
+    assert.throws(() => assertStockVersion(alias), /physical package directory/);
+  }
 });
 
 test('stock and version drift refuse before writes', t => {

@@ -34,10 +34,33 @@ function bytes(root, rel) {
   const filename = locate(root, rel);
   return read(filename) ? fs.readFileSync(filename) : null;
 }
+function physicalPackageRoot(packageRoot) {
+  const supplied = path.resolve(packageRoot);
+  const st = fs.lstatSync(supplied);
+  if (!st.isDirectory() || st.isSymbolicLink()) fail('Use a physical package directory');
+  const root = fs.realpathSync.native(supplied);
+  if (samePath(root, supplied)) return root;
+  if (process.platform !== 'win32') fail('Use a physical package directory');
+
+  // Accept Windows short names, but not a path redirected by a junction or
+  // symlink. Compare spelling component by component before using the native
+  // long path for all manifest reads and writes.
+  const drive = path.parse(supplied).root;
+  const physicalDrive = path.parse(root).root;
+  const shortParts = supplied.slice(drive.length).split(path.sep);
+  const longParts = root.slice(physicalDrive.length).split(path.sep);
+  if (!samePath(drive, physicalDrive) || shortParts.length !== longParts.length) fail('Use a physical package directory');
+  let prefix = drive;
+  for (const [i, part] of shortParts.entries()) {
+    if (!samePath(part, longParts[i]) && !/^[^ .\\/]{1,6}~[0-9]+(?:\.[^ .\\/]{1,3})?$/.test(part)) fail('Use a physical package directory');
+    prefix = path.join(prefix, part);
+    const entry = fs.lstatSync(prefix);
+    if (!entry.isDirectory() || entry.isSymbolicLink()) fail('Use a physical package directory');
+  }
+  return root;
+}
 export function assertStockVersion(packageRoot) {
-  const root = path.resolve(packageRoot);
-  const st = fs.lstatSync(root);
-  if (!st.isDirectory() || st.isSymbolicLink() || !samePath(fs.realpathSync.native(root), root)) fail('Use a physical package directory');
+  const root = physicalPackageRoot(packageRoot);
   for (const [rel, name] of [['package.json', pkg], [`${aiPrefix}package.json`, '@earendil-works/pi-ai'], [`${tuiPrefix}package.json`, '@earendil-works/pi-tui']]) {
     const meta = JSON.parse(bytes(root, rel) ?? 'null');
     if (meta?.name !== name || meta?.version !== ver) fail(`Expected ${name}@${ver}`);
