@@ -10,8 +10,18 @@ $npmPkg = Join-Path $ScriptDir "npm\package.json"
 if (Test-Path $npmPkg) {
     Write-Host "==> Installing Pi npm packages (gentle-engram, pi-mcp-adapter)..." -ForegroundColor Yellow
     Push-Location (Join-Path $ScriptDir "npm")
-    npm install --no-audit --no-fund
-    Pop-Location
+    try {
+        npm install --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) { throw "Pi npm dependencies or their Windows console fix failed." }
+    } finally { Pop-Location }
+}
+
+# Patch the active bundled @ autocomplete on the supported Pi layout. The
+# standalone command backs up the chunk; an unknown release stays untouched.
+if (Get-Command pi -ErrorAction SilentlyContinue) {
+    $consolePatch = Join-Path $ScriptDir "core-patch\reapply-pi-core-patch.mjs"
+    node $consolePatch apply-autocomplete
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Pi bundled autocomplete was not patched. Check installed Pi and the patch diagnostic above." }
 }
 
 $extPkg = Join-Path $ScriptDir "extensions\package.json"

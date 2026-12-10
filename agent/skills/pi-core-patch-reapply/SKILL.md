@@ -1,6 +1,6 @@
 ---
 name: pi-core-patch-reapply
-description: User-invoked maintenance for modular compatibility and active bundled grep/find Windows hiding. Reload/new-session bridges use supported expanded command dispatch, not pi.executeCommand.
+description: Maintenance for modular compatibility and active bundled grep/find and @ autocomplete Windows hiding.
 ---
 
 # Pi Core Patch Maintenance
@@ -24,9 +24,9 @@ dist/bundle/cli.js
 The compatibility edits target `dist/core/*`; they do **not** inject
 `pi.executeCommand` into the active CLI. The 22 October 2026 owner-authorized
 maintenance also follows the real `package.json` `bin.pi` dependency graph and
-patches the CURRENT active bundled grep/rg and find/fd spawns with
-`windowsHide:true`. Fully applied now means **13/13**, including those two
-bundled spawns. The old modular-only **11/11** is not sufficient. `/reload` reloads resources
+patches three bundled spawns with `windowsHide:true`: grep/rg, find/fd, and
+`@` file autocomplete/fd. Fully applied now means **14/14**. The old
+13/13 check did not cover autocomplete; the modular-only 11/11 was not sufficient either. `/reload` reloads resources
 and extensions but cannot rewrite already-imported core modules or inject the
 modular patch into the bundle.
 
@@ -41,7 +41,7 @@ and survive Pi npm updates.
 
 - modular-runtime `pi.executeCommand` compatibility edits
 - modular Windows `windowsHide: true` edits
-- active bundled grep/rg and find/fd hiding, discovered through the real bin graph
+- active bundled grep/rg, find/fd and `@` autocomplete/fd hiding, discovered through the real bin graph
 - backup-before-write (including the bundle), idempotency, static verification,
   uniqueness/semantic spawn assertions, and safe failure on source drift
 
@@ -79,6 +79,7 @@ extension; it does not pretend to hot-load dist/core changes into the bundle.
 ```text
 node agent/core-patch/reapply-pi-core-patch.mjs check
 node agent/core-patch/reapply-pi-core-patch.mjs apply
+node agent/core-patch/reapply-pi-core-patch.mjs apply-autocomplete
 node agent/core-patch/reapply-pi-core-patch.mjs verify
 node agent/core-patch/reapply-pi-core-patch.mjs status
 node agent/core-patch/reapply-pi-core-patch.mjs list-backups
@@ -92,8 +93,9 @@ Exit codes:
 - `2`: safe failure due to source drift or unmatched target
 - `3`: usage error
 
-The standalone script never reloads or restarts Pi. Only the slash-command
-wrapper performs the explicit post-apply extension reload.
+Windows `agent/setup.ps1` calls `apply-autocomplete`, which backs up and verifies
+only the `@` spawn edit. Full `apply` is separate. The standalone script never
+reloads or restarts Pi. The slash-command wrapper performs an explicit extension reload.
 
 ## Recovery workflow
 
@@ -113,8 +115,8 @@ compatibility check/apply and automatically reloads extensions.
 - Safe-fail when anchors drift.
 - Back up before mutation.
 - No general minified rewrites. Owner authorization on 22 October 2026 permits
-  the two narrowly anchored current-bundle rg/fd hiding edits, with backups,
-  semantic/uniqueness checks and drift-safe refusal. This supersedes the former
+  the narrowly anchored current-bundle hiding edits, with backups, semantic/uniqueness
+  checks and drift-safe refusal. This supersedes the former
   blanket bundle prohibition for this maintenance case only.
 - Never omit `expandPromptTemplates: true` from public command dispatch.
 - Dispatch bridge commands only after stable idle; expanded commands execute

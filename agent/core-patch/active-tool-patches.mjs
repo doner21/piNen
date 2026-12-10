@@ -45,5 +45,27 @@ export function activeToolPatches(root) {
     if (!patch) { patch = { file: path.relative(root, file), edits: [] }; patches.push(patch); }
     patch.edits.push({ desc: `active bundle: ${executable} spawn windowsHide:true`, find, replace, sentinel: replace, strict: true });
   }
+  const autocomplete = activeAutocompletePatch(root, graph);
+  const target = patches.find(p => p.file === autocomplete.file);
+  if (target) target.edits.push(...autocomplete.edits);
+  else patches.push(autocomplete);
   return patches;
+}
+
+export function activeAutocompletePatch(root, graph = activeGraph(root)) {
+  const definition = 'async function walkDirectoryWithFd(';
+  const candidates = [...graph].filter(([, text]) => text.includes(definition));
+  if (candidates.length !== 1) throw Error(`ACTIVE_AUTOCOMPLETE_DEFINITION_AMBIGUOUS:${candidates.length}`);
+  const [file, text] = candidates[0];
+  const start = text.indexOf(definition);
+  const end = text.indexOf('var CombinedAutocompleteProvider=class', start);
+  const body = text.slice(start, end);
+  const find = 'spawn(fdPath,args,{stdio:["ignore","pipe","pipe"]})';
+  const replace = 'spawn(fdPath,args,{stdio:["ignore","pipe","pipe"],windowsHide:true})';
+  if (end <= start || text.split(definition).length !== 2 ||
+      [...body.matchAll(/\b\w+\(fdPath,args,/g)].length !== 1 ||
+      !/import\{spawn\}from"(?:node:)?child_process"/.test(text) ||
+      !body.includes('--base-directory') || !body.includes('--max-results') ||
+      !(body.includes(find) || body.includes(replace))) throw Error('ACTIVE_AUTOCOMPLETE_SPAWN_DRIFT');
+  return { file: path.relative(root, file), edits: [{ desc: 'active bundle: @ autocomplete fd spawn windowsHide:true', find, replace, sentinel: replace, strict: true }] };
 }
