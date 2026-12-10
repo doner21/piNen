@@ -753,30 +753,33 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand(NEW_SESSION_COMMAND, {
-		description:
-			"Start a clean Pi session (agent-initiated /new). Terminal handler: " +
-			"calls ctx.newSession() to tear down the old session and create a " +
-			"fresh one. Passes optional kickoff into withSession.",
+		description: "Start a clean Pi session in this window, optionally with a short goal.",
 		handler: async (args, ctx) => {
-			let kickoff: string | undefined;
-			let dispatchRequestId: unknown;
-			let internalDispatch = false;
+			let kickoff = args || undefined;
+			let dispatchRequestId: string | undefined;
 			if (args) {
 				try {
 					const parsed = JSON.parse(args);
-					if (parsed && typeof parsed === "object") {
-						kickoff = typeof parsed.kickoff === "string" ? parsed.kickoff : undefined;
-						internalDispatch = Object.prototype.hasOwnProperty.call(parsed, "requestId");
-						dispatchRequestId = parsed.requestId;
+					if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+						const keys = Object.keys(parsed);
+						// Reserve the deferred bridge's envelope, not every JSON goal with a requestId.
+						if (typeof parsed.requestId === "string" && /^new-\d+-[a-z0-9]{0,6}$/.test(parsed.requestId) &&
+							(keys.length === 1 || (keys.length === 2 && typeof parsed.kickoff === "string"))) {
+							dispatchRequestId = parsed.requestId;
+							kickoff = parsed.kickoff;
+						} else if (keys.length === 1 && typeof parsed.kickoff === "string") {
+							kickoff = parsed.kickoff;
+						}
 					}
 				} catch {
-					kickoff = args;
+					// Not JSON; keep the original goal.
 				}
 			}
 
+			const internalDispatch = dispatchRequestId !== undefined;
 			if (internalDispatch) {
 				// Never adopt the generation that happens to be current at delivery.
-				if (typeof dispatchRequestId !== "string" || dispatchRequestId !== activeRequestId ||
+				if (dispatchRequestId !== activeRequestId ||
 					(phase !== "command-in-flight" && phase !== "verifying") ||
 					commandRequestId === dispatchRequestId || switchingRequest) return;
 			} else if (switchingRequest || phase === "polling" || phase === "command-in-flight" || phase === "verifying") {
