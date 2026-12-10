@@ -1125,6 +1125,7 @@ interface SchedulerGeneration {
 	id: string;
 	file?: string;
 	retiring: boolean;
+	shutdown?: Promise<void>;
 	revision: number;
 	epoch: number;
 	discovery: number;
@@ -1172,7 +1173,6 @@ class SchedulerRuntime {
 	private pendingConfirmations = new Map<string, PendingDeliveryConfirmation>();
 	private leaseId: string | undefined;
 	private participation: SchedulerGeneration | undefined;
-	private closing: Promise<void> | undefined;
 	private leasePath: string | undefined;
 	private leaseCleanup: (() => Promise<void>) | undefined;
 	private generation = 0;
@@ -1214,10 +1214,10 @@ class SchedulerRuntime {
 			}
 		}); } catch { this.failWatchdog(owner, ctx); }
 	}
-	private invalidateWatchdog(suppress = false): void {
+	private invalidateWatchdog(suppress = false, notifyBridge = true): void {
 		this.watchdogRevision++;
 		if (suppress) this.watchdogSuppressed = true;
-		this.pi.events.emit("item15:invalidate", { suppress });
+		if (notifyBridge) this.pi.events.emit("item15:invalidate", { suppress });
 	}
 
 	constructor(
@@ -1265,8 +1265,8 @@ class SchedulerRuntime {
 			g.lease = binding.register({ id: SCHEDULER_PARTICIPANT, observe: () => this.observe(g) }, { startup: "session_start" });
 		}
 		const initialize = (end?: () => void) => this.own(g, end, async owner => {
-			if (this.participation && !this.participation.retiring) await this.onSessionShutdown();
-			if (this.closing) await this.closing;
+			const previous = this.participation;
+			if (previous) await (previous.shutdown ?? this.onSessionShutdown(previous.ctx));
 			this.participation = g;
 			this.leaseId = `${process.pid}-${randomHex(8)}`;
 			await this.initialize(owner, event, ctx);
@@ -1337,20 +1337,21 @@ class SchedulerRuntime {
 	onSessionShutdown(ctx?: ExtensionContext): Promise<void> {
 		if (ctx && this.participation && (ctx.sessionManager !== this.participation.manager
 			|| ctx.sessionManager.getSessionId() !== this.participation.id || sessionFileOf(ctx) !== this.participation.file)) return Promise.resolve();
-		if (this.closing) return this.closing;
 		const g = this.participation;
 		if (!g) return Promise.resolve();
+		if (g.shutdown) return g.shutdown;
 		// Publish the owned join BEFORE disposing a startup registration: its
 		// native/SDK close callback may synchronously reenter session_shutdown.
 		let complete!: () => void, failed!: (error: unknown) => void;
 		const joining = new Promise<void>((resolve, reject) => { complete = resolve; failed = reject; });
-		this.closing = joining;
+		g.shutdown = joining;
 		const errors: unknown[] = [];
 		// Retirement is cleanup, not external activity (which refuses reserved).
 		g.retiring = true; g.known = false; g.revision++;
 		try { g.lease?.dispose(); } catch (error) { errors.push(error); }
 		this.closed = true;
-		try { this.invalidateWatchdog(true); } catch (error) { errors.push(error); }
+		// Native retirement has no live extension invocation; only invalidate local state there.
+		try { this.invalidateWatchdog(true, ctx !== undefined); } catch (error) { errors.push(error); }
 		this.operations.clear();
 		this.generation += 1;
 		this.recoveryGuard = undefined;
@@ -1376,13 +1377,7 @@ class SchedulerRuntime {
 			this.firing = undefined;
 			this.suppressOverdueDueAtOrBefore = undefined;
 			g.revision++;
-		}).then(() => {
-			if (this.closing === joining) this.closing = undefined;
-			complete();
-		}, error => {
-			if (this.closing === joining) this.closing = undefined;
-			failed(error);
-		});
+		}).then(complete, failed);
 		return joining;
 	}
 

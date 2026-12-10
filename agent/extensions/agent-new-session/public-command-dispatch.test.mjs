@@ -26,20 +26,31 @@ try {
   const commands = new Map();
   const tools = new Map();
   const dispatches = [];
+  const kickoffs = [];
+  const parentSession = join(root, "old-session.jsonl");
+  let replacements = 0;
+  let cancelled = false;
   let asyncError;
 
   const commandContext = {
     cwd: root,
-    sessionManager: { getSessionFile: () => join(root, "old-session.jsonl") },
+    sessionManager: { getSessionFile: () => parentSession },
     async newSession(options = {}) {
+      assert.equal(options.parentSession, parentSession);
+      replacements++;
+      if (cancelled) return { cancelled: true };
       for (const handler of handlers.get("session_shutdown") ?? []) {
         await handler({ reason: "new" });
       }
       if (options.withSession) {
-        await options.withSession({
-          sendUserMessage: async () => {},
-          ui: { notify: () => {} },
-        });
+        const freshContext = {
+          sendUserMessage: async (text, options) => {
+            assert.equal(options?.deliverAs, "followUp");
+            kickoffs.push(text);
+          },
+        };
+        await options.withSession(freshContext);
+        await options.withSession(freshContext); // A duplicate callback must not resend the kickoff.
       }
       return { cancelled: false };
     },
@@ -92,7 +103,8 @@ try {
   if (asyncError) throw asyncError;
 
   assert.equal(dispatches.length, 1, "stable-idle poll must dispatch exactly once");
-  assert.equal(dispatches[0].text, "/agent-new-session");
+  const wireArgs = dispatches[0].text.replace(/^\/agent-new-session /, "");
+  assert.deepEqual(JSON.parse(wireArgs), { requestId: result.details.requestId });
   assert.deepEqual(dispatches[0].options, { expandPromptTemplates: true });
 
   const diagnostics = JSON.parse(await readFile(
@@ -104,6 +116,39 @@ try {
   assert.equal(diagnostics.confirmedBy, "session_shutdown:new");
   assert.equal(diagnostics.newSessionSilentlyFailed, false);
   assert.equal(diagnostics.executeCommandRejected, false);
+
+  const manualCommand = commands.get("agent-new-session");
+  await manualCommand.handler(wireArgs, commandContext);
+  await manualCommand.handler('{"requestId":"new-1796895000000-stale0","kickoff":"do not send"}', commandContext);
+  assert.equal(replacements, 1, "duplicate and stale wire dispatches must not switch");
+  assert.deepEqual(kickoffs, [], "agent invocation with no kickoff must not send one");
+
+  for (const [args, expected] of [
+    ["42", "42"],
+    ['{"goal":"review"}', '{"goal":"review"}'],
+    ['["review", 42]', '["review", 42]'],
+    ['"review"', '"review"'],
+    ['{"requestId":"ticket-42"}', '{"requestId":"ticket-42"}'],
+    ['{"requestId":"new-1796895000000-stale0","goal":"review"}', '{"requestId":"new-1796895000000-stale0","goal":"review"}'],
+    ['{"kickoff":"review","priority":42}', '{"kickoff":"review","priority":42}'],
+    ['{"kickoff":"review\\nthis"}', "review\nthis"],
+    ["review this", "review this"],
+    ["", undefined],
+    ['{"kickoff":""}', undefined],
+  ]) {
+    const before = replacements;
+    kickoffs.length = 0;
+    await manualCommand.handler(args, commandContext);
+    assert.equal(replacements, before + 1, `manual replacement for ${JSON.stringify(args)}`);
+    assert.deepEqual(kickoffs, expected === undefined ? [] : [expected], `manual kickoff for ${JSON.stringify(args)}`);
+  }
+
+  cancelled = true;
+  await manualCommand.handler("goal after veto", commandContext);
+  assert.deepEqual(kickoffs, [], "veto must not submit kickoff");
+  const veto = JSON.parse(await readFile(join(root, "agent", "agent-new-session-diagnostics.json"), "utf8"));
+  assert.equal(veto.phase, "cancelled");
+  assert.equal(veto.newSessionCancelled, true);
 
   console.log(JSON.stringify({
     ok: true,
