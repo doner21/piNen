@@ -7,6 +7,15 @@ const pkg = '@earendil-works/pi-coding-agent', ver = '0.87.1';
 const aiPrefix = 'node_modules/@earendil-works/pi-ai/';
 const tuiPrefix = 'node_modules/@earendil-works/pi-tui/';
 const storage = '.pinen-overlay-0.87.1';
+// Follow-up to the PC2 inventory: the bundled editor has its own fd call,
+// separate from the already-hidden modular TUI and the find tool.
+const autocomplete = {
+  file: 'dist/bundle/chunks/chunk-OJP47DM6.js',
+  previous: '46ef6047529c07cd495b35505d075e4338b592d3da7e75df215405ff74bcb39f',
+  after: 'c2760700994ad3c3f1727c90e6dbfb8856b6a423e833faa480a27a86edbc41e1',
+  from: 'spawn(fdPath,args,{stdio:["ignore","pipe","pipe"]})',
+  to: 'spawn(fdPath,args,{stdio:["ignore","pipe","pipe"],windowsHide:true})',
+};
 const sha = value => createHash('sha256').update(value).digest('hex');
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const samePath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -90,7 +99,20 @@ function loadManifest() {
     if (source?.before !== null) fail('Missing shared-login mirror source');
     return { ...source, file: aiPrefix + source.file };
   });
+  const entry = data.files.find(row => row.file === autocomplete.file);
+  if (entry?.after !== autocomplete.previous) fail('Unexpected bundled autocomplete base');
+  entry.previous = entry.after;
+  entry.after = autocomplete.after;
+  // This receipt authenticates the original stock backups; neither their
+  // hashes nor their order changed in the follow-up.
   return { digest: sha(Buffer.concat([raw, Buffer.from('\0'), tuiRaw, Buffer.from('\0' + mirrors.map(x => x.file).join('\0'))])), files: [...data.files, ...tui.files, ...mirrors] };
+}
+function hideAutocomplete(entry, previous) {
+  const text = previous.toString('utf8');
+  if (sha(previous) !== entry.previous || text.split(autocomplete.from).length !== 2) fail(`Autocomplete source mismatch: ${entry.file}`);
+  const result = Buffer.from(text.replace(autocomplete.from, autocomplete.to));
+  if (sha(result) !== entry.after) fail(`Autocomplete patch hash mismatch: ${entry.file}`);
+  return result;
 }
 function postimage(entry, base) {
   const { file, before, after, spans, added } = entry;
@@ -104,15 +126,15 @@ function postimage(entry, base) {
     cursor = at + remove;
   }
   const result = Buffer.from(out + lines.slice(cursor).join(''));
-  if (sha(result) !== after) fail(`Patched hash mismatch: ${file}`);
-  return result;
+  if (sha(result) !== (entry.previous ?? after)) fail(`Patched hash mismatch: ${file}`);
+  return entry.previous ? hideAutocomplete(entry, result) : result;
 }
 function snapshot(root, files) {
   return files.map(entry => {
     const value = bytes(root, entry.file);
     const digest = value === null ? null : sha(value);
-    const state = digest === entry.before ? 'stock' : digest === entry.after ? 'patched' : fail(`Refusing unknown bytes: ${entry.file}`);
-    return { entry, value, state };
+    const state = digest === entry.before ? 'stock' : digest === entry.after ? 'patched' : digest === entry.previous ? 'previous' : fail(`Refusing unknown bytes: ${entry.file}`);
+    return { entry, value, state, digest };
   });
 }
 function saveNew(filename, value) {
@@ -148,17 +170,22 @@ export function run(action, packageRoot) {
   const plan = snapshot(root, files);
   const have = state => plan.every(row => row.state === state);
   const original = have('stock'), applied = have('patched');
+  const upgrade = !applied && plan.every(row => row.state === 'previous' || row.state === 'patched');
   if (action === 'verify') { if (!applied) fail('Overlay is not fully applied'); return 'Verified 94 overlay files (including pi-ai mirrors and pi-tui)'; }
   if (action === 'check') {
-    if (!original && !applied) fail('Mixed state: inspect or undo before applying');
+    if (!original && !applied && !upgrade) fail('Mixed state: inspect or undo before applying');
     if (original) for (const { entry, value } of plan) postimage(entry, value);
+    if (upgrade) {
+      for (const { entry, value, state } of plan) if (state === 'previous') hideAutocomplete(entry, value);
+      return 'Previous overlay verified; bundled autocomplete update available';
+    }
     return original ? 'Stock Pi 0.87.1 verified; all 94 postimages build' : 'All 94 overlay files already applied';
   }
   if (action !== 'apply' && action !== 'undo') fail('Expected check, apply, verify or undo');
   if (action === 'apply' && applied) return 'All 94 overlay files already applied';
   if (action === 'undo' && original) return 'All 94 targets are stock';
-  if (action === 'apply' && !original) fail('Mixed state: inspect or undo before applying');
-  const to = action === 'apply' ? plan.map(({ entry, value }) => postimage(entry, value)) : restoreRows(root, plan, digest);
+  if (action === 'apply' && !original && !upgrade) fail('Mixed state: inspect or undo before applying');
+  const to = action === 'apply' ? plan.map(({ entry, value, state }) => state === 'previous' ? hideAutocomplete(entry, value) : state === 'stock' ? postimage(entry, value) : value) : restoreRows(root, plan, digest);
   const stateDir = locate(root, storage, 'directory');
   fs.mkdirSync(stateDir, { recursive: true });
   const lock = locate(root, `${storage}/lock`, 'directory');
@@ -167,7 +194,7 @@ export function run(action, packageRoot) {
     if (snapshot(root, files).some((row, n) => row.state !== plan[n].state)) fail('Target changed before writing');
     if (action === 'apply') {
       const keep = locate(root, `${storage}/backup`, 'directory');
-      if (!read(keep)) {
+      if (original && !read(keep)) {
         const temp = locate(root, `${storage}/staging-${randomUUID()}`, 'directory');
         fs.mkdirSync(temp);
         for (let n = 0; n < plan.length; n++) if (plan[n].value !== null) saveNew(path.join(temp, `${n}.original`), plan[n].value);
@@ -177,9 +204,9 @@ export function run(action, packageRoot) {
       restoreRows(root, plan, digest);
     }
     for (let n = 0; n < plan.length; n++) {
-      const { entry, state } = plan[n];
-      if (action === 'undo' && state === 'stock') continue;
-      change(root, entry.file, to[n], action === 'apply' ? entry.before : entry.after);
+      const { entry, state, digest: expected } = plan[n];
+      if (state === (action === 'apply' ? 'patched' : 'stock')) continue;
+      change(root, entry.file, to[n], expected);
     }
     if (!snapshot(root, files).every(row => row.state === (action === 'apply' ? 'patched' : 'stock'))) fail('Readback mismatch');
     return action === 'apply' ? 'Applied and verified 94 overlay files; originals retained' : 'Restored and verified all stock hashes; originals retained';

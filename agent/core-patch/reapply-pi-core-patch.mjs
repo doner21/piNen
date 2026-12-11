@@ -75,7 +75,7 @@
  * the bundled Pi 0.84.3+ CLI does not execute the patched dist/core files.
  */
 
-import { activeToolPatches } from "./active-tool-patches.mjs";
+import { activeAutocompletePatch, activeToolPatches } from "./active-tool-patches.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -416,11 +416,11 @@ function readPiVersion(piRoot) {
  *   needed    -> sentinel absent but anchor present (can apply safely)
  *   unmatched -> sentinel absent AND anchor absent (drift; safe failure)
  */
-function evaluate(piRoot) {
+function evaluate(piRoot, select = targetPatches) {
   const results = [];
   let patches;
-  try { patches = targetPatches(piRoot); }
-  catch (error) { return [{ relFile: "active bin graph", desc: "grep/find hidden spawns", state: "unmatched", detail: error.message }]; }
+  try { patches = select(piRoot); }
+  catch (error) { return [{ relFile: "active bin graph", desc: "console hiding", state: "unmatched", detail: error.message }]; }
   for (const patch of patches) {
     const absFile = path.join(piRoot, patch.file);
     let content = null;
@@ -472,6 +472,7 @@ function targetPatches(piRoot) {
     const calls = [...source.matchAll(new RegExp(`\\bspawn\\(${executable}Path,\\s*args,`, "g"))];
     if (calls.length !== 1 || !source.includes(`ensureTool("${executable}")`)) throw Error(`MODULAR_${tool}_SPAWN_DRIFT`);
   }
+  // Keep the legacy maintenance set independent of the optional @ layout.
   return [...PATCHES, ...activeToolPatches(piRoot)];
 }
 
@@ -560,13 +561,32 @@ function cmdCheck() {
   return 0;
 }
 
-function cmdApply() {
+function sharedLoginInstalled(piRoot) {
+  // The shared-login install authenticates exact SDK file hashes. Protect it
+  // even when setup runs outside Pi, where PI_SHARED_LOGIN_DIR may be unset.
+  for (const rel of ['dist/shared-login', 'node_modules/@earendil-works/pi-ai/dist/shared-login']) {
+    try { fs.lstatSync(path.join(piRoot, rel)); return true; }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  return false;
+}
+
+function sharedLoginSelected(piRoot) {
+  return Boolean(process.env.PI_SHARED_LOGIN_DIR?.trim()) || sharedLoginInstalled(piRoot);
+}
+
+function cmdApply(autocompleteOnly = false) {
   const piRoot = resolvePiRoot();
+  if (sharedLoginSelected(piRoot)) {
+    console.log('Shared-login runtime detected; bundled Pi console patch skipped, runtime unchanged.');
+    return autocompleteOnly ? 0 : 2;
+  }
   const version = readPiVersion(piRoot);
-  const results = evaluate(piRoot);
+  const select = autocompleteOnly ? root => [activeAutocompletePatch(root)] : targetPatches;
+  const results = evaluate(piRoot, select);
   const s = summarize(results);
 
-  console.log(`Pi core patch apply`);
+  console.log(autocompleteOnly ? 'Pi bundled autocomplete console fix' : 'Pi core patch apply');
   console.log(`  pi root:    ${piRoot}`);
   console.log(`  pi version: ${version}\n`);
 
@@ -580,13 +600,12 @@ function cmdApply() {
   }
 
   if (s.needed === 0) {
-    console.log("All modular compatibility and active bundled grep/find hiding edits already applied (idempotent).");
-    console.log("agent_new_session and agent_reload_runtime use Pi's public command-dispatch API instead.");
-    writeManifest({ ...readManifest(), appliedTo: [{ piRoot, version, at: new Date().toISOString() }] });
+    console.log("All selected edits already applied (idempotent).");
+    if (!autocompleteOnly) writeManifest({ ...readManifest(), appliedTo: [{ piRoot, version, at: new Date().toISOString() }] });
     return 0;
   }
 
-  const patches = targetPatches(piRoot);
+  const patches = select(piRoot);
   // --- Backup before write ---
   // We back up the full current content of every target file (even edits that
   // are already applied) so rollback restores the exact pre-apply state.
@@ -642,10 +661,10 @@ function cmdApply() {
   }
 
   console.log(`\nApplied ${appliedNow} edit(s); ${skippedAlready} already applied (skipped).`);
-  writeManifest({ appliedTo: [{ piRoot, version, at: new Date().toISOString() }] });
+  if (!autocompleteOnly) writeManifest({ appliedTo: [{ piRoot, version, at: new Date().toISOString() }] });
 
   // --- Post-apply verify ---
-  const post = evaluate(piRoot);
+  const post = evaluate(piRoot, select);
   const ps = summarize(post);
   console.log(`\nPost-apply verify: ${ps.applied}/${ps.total} applied, ${ps.needed} needed, ${ps.unmatched} unmatched.`);
   if (ps.needed > 0 || ps.unmatched > 0) {
@@ -653,8 +672,8 @@ function cmdApply() {
     console.log(`Backup for rollback: ${backupDir}`);
     return 2;
   }
-  console.log("\nLegacy compatibility patch applied successfully and verified statically.");
-  console.log("Active bundled grep/find spawns verified too; modular compatibility is separate.");
+  console.log("\nSelected patch applied and verified statically.");
+  if (!autocompleteOnly) console.log("Active bundled grep/find spawns verified too; modular compatibility is separate.");
   console.log("agent_reload_runtime and agent_new_session use the supported public");
   console.log("command-dispatch API and no longer require pi.executeCommand.");
   console.log("This script did NOT trigger a reload; the companion slash command reloads extensions.");
@@ -702,7 +721,7 @@ function cmdVerify() {
     console.log("\nVerify result: NOT fully patched / structural checks failed.");
     return 1;
   }
-  console.log("\nVerify result: PASS — modular compatibility and active bundled grep/find hiding are present.");
+  console.log("\nVerify result: PASS — all applicable edits are present.");
   console.log("NOTE: Pi 0.84.3+ uses dist/bundle/cli.js; the agent bridges use public command dispatch.");
   return 0;
 }
@@ -752,6 +771,10 @@ function cmdListBackups() {
 
 function cmdRollback(argBackup) {
   const piRoot = resolvePiRoot();
+  if (sharedLoginSelected(piRoot)) {
+    console.log('Shared-login runtime detected; core-patch rollback refused, runtime unchanged.');
+    return 2;
+  }
   const version = readPiVersion(piRoot);
 
   let backupName = argBackup || latestBackup();
@@ -818,6 +841,7 @@ function usage() {
 Commands:
   check          Show patch state. Exit 0=patched, 1=not patched, 2=unmatched.
   apply          Back up targets, apply missing edits, static-verify. Idempotent.
+  apply-autocomplete  Apply just the bundled @ console fix, with backup and verification.
   verify         Static-only verification (no writes, no reload).
   status         Show pi root, version, edit state, manifest, and backups.
   list-backups   List available backup snapshots.
@@ -837,6 +861,7 @@ function main(argv) {
   switch (cmd) {
     case "check":        return cmdCheck();
     case "apply":        return cmdApply();
+    case "apply-autocomplete": return cmdApply(true);
     case "verify":       return cmdVerify();
     case "status":       return cmdStatus();
     case "list-backups": return cmdListBackups();

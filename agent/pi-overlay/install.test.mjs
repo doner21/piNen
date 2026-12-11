@@ -11,6 +11,9 @@ const stock = assertStockVersion(process.env.PI_STOCK_ROOT);
 const files = ['manifest.json', 'manifest-tui.json'].flatMap(file => JSON.parse(fs.readFileSync(new URL(file, import.meta.url))).files);
 const packageFiles = ['package.json', 'node_modules/@earendil-works/pi-ai/package.json', 'node_modules/@earendil-works/pi-tui/package.json'];
 const mirror = 'node_modules/@earendil-works/pi-ai/dist/shared-login/client.mjs';
+const bundle = 'dist/bundle/chunks/chunk-OJP47DM6.js';
+const rawFd = 'spawn(fdPath,args,{stdio:["ignore","pipe","pipe"]})';
+const hiddenFd = 'spawn(fdPath,args,{stdio:["ignore","pipe","pipe"],windowsHide:true})';
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(fs.realpathSync.native(tmpdir()), 'Pi overlay test '));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -29,6 +32,9 @@ test('check is read-only; full apply, mirrors, verify, idempotence and undo', t 
   assert.throws(() => run('verify', root), /not fully/);
   assert.match(run('apply', root), /originals retained/);
   assert.match(run('verify', root), /94 overlay files/);
+  const built = fs.readFileSync(path.join(root, bundle), 'utf8');
+  assert.ok(built.includes(hiddenFd));
+  assert.ok(!built.includes(rawFd));
   assert.ok(fs.existsSync(path.join(root, 'node_modules/@earendil-works/pi-tui/dist/host-ownership.js')));
   assert.deepEqual(fs.readFileSync(path.join(root, mirror)), fs.readFileSync(path.join(root, 'dist/shared-login/client.mjs')));
   assert.match(run('apply', root), /already applied/);
@@ -37,6 +43,33 @@ test('check is read-only; full apply, mirrors, verify, idempotence and undo', t 
   assert.match(run('check', root), /Stock Pi/);
   assert.match(run('apply', root), /originals retained/);
   assert.match(run('undo', root), /all stock hashes/);
+});
+
+test('previous installer bytes upgrade only the CLI chunk and retain exact stock undo', t => {
+  const root = fixture(t);
+  run('apply', root);
+  const target = path.join(root, bundle);
+  const current = fs.readFileSync(target, 'utf8');
+  const previous = current.replace(hiddenFd, rawFd);
+  assert.notEqual(previous, current);
+  fs.writeFileSync(target, previous);
+  const receipt = path.join(root, '.pinen-overlay-0.87.1/backup/manifest.sha256');
+  const oldReceipt = fs.readFileSync(receipt);
+  const sdk = fs.readFileSync(path.join(root, mirror));
+  assert.match(run('check', root), /Previous overlay verified/);
+  assert.throws(() => run('verify', root), /not fully applied/);
+  fs.renameSync(receipt, `${receipt}.held`);
+  assert.throws(() => run('apply', root), /Missing or mismatched original-code receipt/);
+  assert.equal(fs.readFileSync(target, 'utf8'), previous);
+  fs.renameSync(`${receipt}.held`, receipt);
+  assert.match(run('apply', root), /94 overlay files/);
+  assert.equal(fs.readFileSync(target, 'utf8'), current);
+  assert.deepEqual(fs.readFileSync(receipt), oldReceipt);
+  assert.deepEqual(fs.readFileSync(path.join(root, mirror)), sdk);
+  assert.match(run('verify', root), /94 overlay files/);
+  fs.writeFileSync(target, previous);
+  assert.match(run('undo', root), /all stock hashes/);
+  assert.deepEqual(fs.readFileSync(target), fs.readFileSync(path.join(stock, bundle)));
 });
 
 test('Windows accepts a real 8.3 path for the package directory', { skip: process.platform !== 'win32' }, t => {
