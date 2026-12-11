@@ -1,12 +1,16 @@
 # Windows Pi startup and `@` autocomplete
 
-`agent/setup.ps1` installs the pinned gentle-engram 0.1.8 companion and its
-Windows launch fix. It also runs the scoped bundled autocomplete patch for
-the supported stock Pi 0.87.1 layout. Setup skips the bundled patch on a
-shared-login runtime: that runtime verifies its existing bundle hashes. The
-Engram fix still installs, and PC2's Standard modular CLI already hides its
-own autocomplete `fd`. Unrecognized source is left unchanged. The Engram
-executable and data are not upgraded by these fixes.
+For existing Windows installs with the legacy gentle-engram 0.1.8 companion
+in `agent/npm/node_modules`, run `node agent/npm/hide-engram-console.cjs`.
+The helper recognizes only the exact upstream 0.1.8 source and is idempotent.
+Modern piNen installs do not add the gentle-engram companion; this change
+leaves that package selection alone.
+
+`agent/setup.ps1` runs the scoped bundled autocomplete patch on stock Pi
+0.87.1 and skips shared-login runtimes, which verify existing SDK hashes.
+PC2's Standard modular CLI already hides its own autocomplete `fd`.
+Unrecognized source is left unchanged. Neither fix upgrades the Engram binary
+or modifies its data.
 On non-Windows the companion launch is unchanged.
 
 Engram needs a real hidden console so its Git children inherit it. Hiding the

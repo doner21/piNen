@@ -1,0 +1,690 @@
+{
+  "schema": 1,
+  "package": "@earendil-works/pi-coding-agent",
+  "version": "0.87.1",
+  "files": [
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/autocomplete.js",
+      "before": "1b18b10ff6232f95b8fb5c57390e706686de31449a8f3bd45f34af1038b33e23",
+      "after": "5e5835e49bf8389bb79d402af4df988c437fce3589e12f8252ad3fabf38e0186",
+      "spans": [
+        {
+          "at": 139,
+          "remove": 0,
+          "lines": "            windowsHide: true,\n            shell: false,\n"
+        },
+        {
+          "at": 141,
+          "remove": 0,
+          "lines": "        let failed = false;\n"
+        },
+        {
+          "at": 146,
+          "remove": 1,
+          "lines": ""
+        },
+        {
+          "at": 149,
+          "remove": 6,
+          "lines": "        // Cancellation invalidates the result, not the child/stream lifetime.\n        // ChildProcess 'close' follows process exit AND stdio closure. An error\n        // alone is not completion, and both pipes must continue to be consumed.\n"
+        },
+        {
+          "at": 157,
+          "remove": 4,
+          "lines": "            if (!signal.aborted) stdout += chunk;\n"
+        },
+        {
+          "at": 162,
+          "remove": 0,
+          "lines": "        child.stdout.on(\"error\", () => { failed = true; });\n        child.stderr.on(\"error\", () => { failed = true; });\n        child.stderr.resume();\n        child.on(\"error\", () => { failed = true; });\n"
+        },
+        {
+          "at": 163,
+          "remove": 1,
+          "lines": "            if (failed || signal.aborted || code !== 0 || !stdout) {\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/components/editor.d.ts",
+      "before": "937dadbd333c007e5233a21a583a00bea006b7646d1e5d3d8685f96d276eddd0",
+      "after": "e447afad81165bc0e60dc7cddd09e35ac20632f4e40988bf056f738af6d9d5f4",
+      "spans": [
+        {
+          "at": 138,
+          "remove": 0,
+          "lines": "    private submitOwnedValue;\n"
+        },
+        {
+          "at": 246,
+          "remove": 0,
+          "lines": "    private autocompleteDebounceWork;\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/components/editor.js",
+      "before": "e6efdddb40ccf924616d1e61666c394ccd36d1db49e3a0fb11d555d81cf972a8",
+      "after": "c1e2c051a569dee1a24bafaf0a4327527f57cba3c11aaad4d11669e2f5c4a757",
+      "spans": [
+        {
+          "at": 1,
+          "remove": 0,
+          "lines": "import { acquireHostWork, runHostWork } from \"../host-ownership.js\";\n"
+        },
+        {
+          "at": 1136,
+          "remove": 0,
+          "lines": "        // Own acceptance before text expansion, editor clearing, or host preparation.\n        return runHostWork(this.tui.hostOwnership, \"editor-submit\", () => this.submitOwnedValue());\n    }\n    submitOwnedValue() {\n"
+        },
+        {
+          "at": 1148,
+          "remove": 1,
+          "lines": "            return this.onSubmit(result);\n"
+        },
+        {
+          "at": 1910,
+          "remove": 0,
+          "lines": "    autocompleteDebounceWork;\n"
+        },
+        {
+          "at": 1911,
+          "remove": 0,
+          "lines": "        const work = acquireHostWork(this.tui.hostOwnership, \"editor-autocomplete\");\n        let transferred = false;\n        try {\n"
+        },
+        {
+          "at": 1924,
+          "remove": 0,
+          "lines": "            this.autocompleteDebounceWork = work;\n"
+        },
+        {
+          "at": 1926,
+          "remove": 1,
+          "lines": "                this.autocompleteDebounceWork = undefined;\n                void this.startAutocompleteRequest(startToken, options, work).catch(() => {});\n"
+        },
+        {
+          "at": 1928,
+          "remove": 0,
+          "lines": "            transferred = true;\n"
+        },
+        {
+          "at": 1930,
+          "remove": 1,
+          "lines": "        transferred = true;\n        void this.startAutocompleteRequest(startToken, options, work).catch(() => {});\n        } finally { if (!transferred) work?.release(); }\n"
+        },
+        {
+          "at": 1932,
+          "remove": 1,
+          "lines": "    async startAutocompleteRequest(startToken, options, work) {\n"
+        },
+        {
+          "at": 1934,
+          "remove": 3,
+          "lines": "        const request = async () => {\n            // Aborting a predecessor is not settlement. Its original result is\n            // retained by its own record, even if this successor can continue.\n            await previousTask?.catch(() => {});\n            if ((work && !work.current()) || startToken !== this.autocompleteStartToken || !this.autocompleteProvider) {\n"
+        },
+        {
+          "at": 1945,
+          "remove": 3,
+          "lines": "            await this.runAutocompleteRequest(requestId, controller, snapshotText, snapshotLine, snapshotCol, options, work);\n        };\n        try {\n            this.autocompleteRequestTask = work ? work.run(request) : request();\n            await this.autocompleteRequestTask;\n        } finally { work?.release(); }\n"
+        },
+        {
+          "at": 1969,
+          "remove": 1,
+          "lines": "    async runAutocompleteRequest(requestId, controller, snapshotText, snapshotLine, snapshotCol, options, work) {\n"
+        },
+        {
+          "at": 1973,
+          "remove": 1,
+          "lines": "        if ((work && !work.current()) || !this.isAutocompleteRequestCurrent(requestId, controller, snapshotText, snapshotLine, snapshotCol)) {\n"
+        },
+        {
+          "at": 2019,
+          "remove": 0,
+          "lines": "            const work = this.autocompleteDebounceWork;\n            this.autocompleteDebounceWork = undefined;\n            work?.release(); // Only the cancelled debounce, never the running task.\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/host-ownership.d.ts",
+      "before": null,
+      "after": "3beab5c66f2abf6f33df7f274da812cfdaaf9b9a6713f1d1578f6a312c11751a",
+      "added": "/** A single admitted producer lifetime. release joins every run result, including rejection. */\nexport interface TuiHostWork {\n    /** Actual record settlement when supplied; release/abort alone is not closure. */\n    readonly completion?: Promise<void>;\n    /** Captured host/session/UI identity, not an idle or stopped flag. */\n    current(): boolean;\n    /** Invoke synchronously and retain the actual returned promise without rewriting its outcome. */\n    run<T>(callback: () => T): T;\n    /** End admission for this lifetime; pending callbacks/results remain owned. Idempotent. */\n    release(): void;\n}\n/** Optional host-only cooperation. acquire must refuse synchronously before producer effects. */\nexport interface TuiHostOwnership {\n    acquire(kind: string): TuiHostWork;\n    /** @internal Host-bound raw ingress, before parser/editor effects. */\n    retainInput?(data: string | Buffer, deliver: (retained: string | Buffer) => unknown): boolean;\n}\nexport declare function acquireHostWork(owner: TuiHostOwnership | undefined, kind: string): TuiHostWork | undefined;\nexport declare function runHostWork<T>(owner: TuiHostOwnership | undefined, kind: string, callback: () => T): T;\n"
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/host-ownership.js",
+      "before": null,
+      "after": "3de38d8f6b7ba47663cee7ad9cb909bc44ea97e0efc7c806fd5e4b992b6cc988",
+      "added": "/** Optional owning-host cooperation. No scheduler, ambient authority, or idle heuristic. */\nexport function acquireHostWork(owner, kind) {\n    if (!owner) return undefined;\n    const work = owner.acquire(kind);\n    if (!work || typeof work.run !== \"function\" || typeof work.release !== \"function\" || typeof work.current !== \"function\")\n        throw new Error(\"Invalid TUI host ownership\");\n    return work;\n}\nexport function runHostWork(owner, kind, callback) {\n    const work = acquireHostWork(owner, kind);\n    try { return work ? work.run(callback) : callback(); }\n    finally { work?.release(); }\n}\n"
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/index.d.ts",
+      "before": "b497f1aa684e507ca849f506ef0b20c54e0d604ffa63b94aaf6cbd5798ebee6c",
+      "after": "f55f6891a5450902cfc6b320e84ed4c496f1a78fae228d1c525bcf158cde2a3d",
+      "spans": [
+        {
+          "at": 19,
+          "remove": 0,
+          "lines": "export type { TuiHostOwnership, TuiHostWork } from \"./host-ownership.js\";\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/stdin-buffer.d.ts",
+      "before": "2882e49213be790542686d8a389e9fe1f6f5774866b675d71f6ea24fc527c406",
+      "after": "004c02b9e6e65450774c2e15b27edb93f00f73effee76239273255a447cad30b",
+      "spans": [
+        {
+          "at": 19,
+          "remove": 0,
+          "lines": "import type { TuiHostOwnership } from \"./host-ownership.js\";\n"
+        },
+        {
+          "at": 20,
+          "remove": 0,
+          "lines": "    hostOwnership?: TuiHostOwnership;\n"
+        },
+        {
+          "at": 41,
+          "remove": 0,
+          "lines": "    private hostOwnership;\n    private bufferWork;\n    private bufferDepth;\n    private settleBufferWork;\n    private processOwned;\n    private flushOwned;\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/stdin-buffer.js",
+      "before": "37bcd9c0115f205ec05b7ed1ef44b9de96c6746612e263bd71fd32ba9457feb5",
+      "after": "a516da116987004b6959699b16d99b91b1e3bee46ea046829890db6176eb9606",
+      "spans": [
+        {
+          "at": 19,
+          "remove": 0,
+          "lines": "import { acquireHostWork, runHostWork } from \"./host-ownership.js\";\n"
+        },
+        {
+          "at": 229,
+          "remove": 0,
+          "lines": "    hostOwnership;\n    bufferWork;\n    bufferDepth = 0;\n    settleBufferWork() {\n        if (this.bufferDepth || this.buffer.length || this.pasteMode || this.pasteBuffer.length) return;\n        const work = this.bufferWork;\n        this.bufferWork = undefined;\n        work?.release();\n    }\n"
+        },
+        {
+          "at": 237,
+          "remove": 0,
+          "lines": "        this.hostOwnership = options.hostOwnership;\n"
+        },
+        {
+          "at": 241,
+          "remove": 0,
+          "lines": "        if (this.hostOwnership?.retainInput?.(data, retained => this.process(retained))) return;\n        return runHostWork(this.hostOwnership, \"stdin-process\", () => {\n            this.bufferWork ??= acquireHostWork(this.hostOwnership, \"stdin-fragment-or-paste\");\n            this.bufferDepth++;\n            try { return this.processOwned(data); }\n            finally { this.bufferDepth--; this.settleBufferWork(); }\n        });\n    }\n    processOwned(data) {\n"
+        },
+        {
+          "at": 318,
+          "remove": 0,
+          "lines": "            const work = this.bufferWork;\n"
+        },
+        {
+          "at": 319,
+          "remove": 4,
+          "lines": "                if (work && !work.current()) { this.clear(); return; }\n                this.bufferDepth++;\n                const dispatch = () => {\n                    const flushed = this.flushOwned();\n                    for (const sequence of flushed) this.emitDataSequence(sequence);\n                };\n                try { return work ? work.run(dispatch) : dispatch(); }\n                finally { this.bufferDepth--; this.settleBufferWork(); }\n"
+        },
+        {
+          "at": 336,
+          "remove": 0,
+          "lines": "        return runHostWork(this.hostOwnership, \"stdin-flush\", () => {\n            try { return this.flushOwned(); }\n            finally { this.settleBufferWork(); }\n        });\n    }\n    flushOwned() {\n"
+        },
+        {
+          "at": 357,
+          "remove": 0,
+          "lines": "        this.settleBufferWork();\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/terminal-replies.d.ts",
+      "before": null,
+      "after": "008865f369c66642d9dc5466ca61e57a6dc1cacde0e5e245f37519266ad15850",
+      "added": "/** @internal Exact query/terminal-start identity only; no public renderer ingress authority. */\nexport declare function registerTerminalReply(terminal: { startEpoch: object }, accept: (sequence: string) => boolean): () => void;\nexport declare function consumeTerminalReply(terminal: { startEpoch: object }, data: string | Buffer): boolean;\n"
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/terminal-replies.js",
+      "before": null,
+      "after": "126bc2f1a89f23df6b0df6eb334496ac5cd154ede616f368c0554c522e2d21ca",
+      "added": "// Private query-owned protocol ingress. Not re-exported by the TUI package.\n// The exact pending query consumes only its reply; ordinary raw input still\n// enters StdinBuffer and the existing ordered host delivery.\nconst pending = new WeakMap();\nexport function registerTerminalReply(terminal, accept) {\n    const epoch = terminal.startEpoch;\n    const records = pending.get(terminal) ?? new Set();\n    pending.set(terminal, records);\n    const record = { epoch, accept };\n    records.add(record);\n    return () => { records.delete(record); if (!records.size) pending.delete(terminal); };\n}\nexport function consumeTerminalReply(terminal, data) {\n    const records = pending.get(terminal);\n    if (!records) return false;\n    const sequence = Buffer.isBuffer(data) ? data.toString() : data;\n    for (const record of [...records]) {\n        if (record.epoch !== terminal.startEpoch) { records.delete(record); continue; }\n        if (record.accept(sequence)) return true;\n    }\n    return false;\n}\n"
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/terminal.d.ts",
+      "before": "2741d8538f9edcc65456b38fd1921017a1119f5dbc91b9f202faf45d5dfe6cdf",
+      "after": "0d8c60e35d27e5ed66f858bea6baf53101910a8e36185d23a6a264ba27ff1df2",
+      "spans": [
+        {
+          "at": 0,
+          "remove": 0,
+          "lines": "import type { TuiHostOwnership } from \"./host-ownership.js\";\n"
+        },
+        {
+          "at": 20,
+          "remove": 0,
+          "lines": "    setHostOwnership?(owner: TuiHostOwnership): void;\n"
+        },
+        {
+          "at": 52,
+          "remove": 0,
+          "lines": "    private hostOwnership;\n    private keyboardProtocolBufferWork;\n    private progressWork;\n    private startOwned;\n    private stopOwned;\n    /** @internal Stop only this terminal start's physical ingress before failed retirement. */\n    stopIngress(): void;\n    private writeOutput;\n    setHostOwnership(owner: TuiHostOwnership): void;\n    private startEpoch;\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/terminal.js",
+      "before": "d9636fd679aed23830be7c8d248d9725883efd43469392228275dac6a85fcc68",
+      "after": "90d980245dd69388668cb449e4a32afea7b9b118a1c6a4ffe852c598957b12e8",
+      "spans": [
+        {
+          "at": 1,
+          "remove": 0,
+          "lines": "import { acquireHostWork, runHostWork } from \"./host-ownership.js\";\n"
+        },
+        {
+          "at": 6,
+          "remove": 0,
+          "lines": "import { consumeTerminalReply } from \"./terminal-replies.js\";\n"
+        },
+        {
+          "at": 73,
+          "remove": 0,
+          "lines": "    hostOwnership;\n    keyboardProtocolBufferWork;\n    progressWork;\n    setHostOwnership(owner) {\n        if (this.hostOwnership === owner) return;\n        if (this.hostOwnership) throw new Error(\"Terminal host ownership already bound\");\n        if (this.stdinBuffer || this.inputHandler) throw new Error(\"Bind terminal ownership before input starts\");\n        this.hostOwnership = owner;\n    }\n    startEpoch = {};\n"
+        },
+        {
+          "at": 107,
+          "remove": 0,
+          "lines": "        return runHostWork(this.hostOwnership, \"terminal-start\", () => this.startOwned(onInput, onResize));\n    }\n    startOwned(onInput, onResize) {\n        const epoch = this.startEpoch = {};\n"
+        },
+        {
+          "at": 108,
+          "remove": 1,
+          "lines": "        this.resizeHandler = () => {\n            if (this.startEpoch !== epoch) return;\n            return runHostWork(this.hostOwnership, \"terminal-resize\", onResize);\n        };\n"
+        },
+        {
+          "at": 117,
+          "remove": 1,
+          "lines": "        this.writeOutput(\"\\x1b[?2004h\");\n"
+        },
+        {
+          "at": 141,
+          "remove": 3,
+          "lines": "        const epoch = this.startEpoch;\n        const buffer = this.stdinBuffer = new StdinBuffer({ escapeTimeout: resolveEscapeTimeoutMs(), hostOwnership: this.hostOwnership });\n        // A removed listener may already have been captured by EventEmitter.\n        // Never let an old start's callback read the successor's mutable handler.\n        buffer.on(\"data\", (sequence) => {\n            if (this.startEpoch !== epoch) return;\n"
+        },
+        {
+          "at": 155,
+          "remove": 1,
+          "lines": "        buffer.on(\"paste\", (content) => {\n            if (this.startEpoch !== epoch) return;\n"
+        },
+        {
+          "at": 157,
+          "remove": 1,
+          "lines": "                runHostWork(this.hostOwnership, \"terminal-paste-dispatch\", () => this.inputHandler(`\\x1b[200~${content}\\x1b[201~`));\n"
+        },
+        {
+          "at": 162,
+          "remove": 1,
+          "lines": "            if (this.startEpoch !== epoch) return;\n            if (consumeTerminalReply(this, data)) return;\n            buffer.process(data);\n"
+        },
+        {
+          "at": 183,
+          "remove": 1,
+          "lines": "        this.writeOutput(KITTY_KEYBOARD_PROTOCOL_QUERY);\n"
+        },
+        {
+          "at": 231,
+          "remove": 0,
+          "lines": "        const work = this.keyboardProtocolBufferWork ?? acquireHostWork(this.hostOwnership, \"terminal-protocol-fragment\");\n"
+        },
+        {
+          "at": 232,
+          "remove": 0,
+          "lines": "        this.keyboardProtocolBufferWork = work;\n"
+        },
+        {
+          "at": 237,
+          "remove": 0,
+          "lines": "        const work = this.keyboardProtocolBufferWork;\n        this.keyboardProtocolBufferWork = undefined;\n        work?.release();\n"
+        },
+        {
+          "at": 242,
+          "remove": 2,
+          "lines": "        const work = this.keyboardProtocolBufferWork;\n        this.keyboardProtocolBufferWork = undefined;\n        try {\n            this.clearKeyboardProtocolNegotiationBuffer();\n            if (!work || work.current()) {\n                if (work) work.run(() => this.forwardInputSequence(sequence));\n                else this.forwardInputSequence(sequence);\n            }\n        } finally { work?.release(); }\n"
+        },
+        {
+          "at": 264,
+          "remove": 1,
+          "lines": "        return runHostWork(this.hostOwnership, \"terminal-input-dispatch\", () => this.inputHandler(input));\n"
+        },
+        {
+          "at": 269,
+          "remove": 1,
+          "lines": "        this.writeOutput(\"\\x1b[>4;2m\");\n"
+        },
+        {
+          "at": 275,
+          "remove": 1,
+          "lines": "        this.writeOutput(\"\\x1b[>4;0m\");\n"
+        },
+        {
+          "at": 300,
+          "remove": 1,
+          "lines": "            this.writeOutput(\"\\x1b[<u\");\n"
+        },
+        {
+          "at": 330,
+          "remove": 0,
+          "lines": "    /** @internal Source-owned failed-generation retirement stops ingress first. */\n    stopIngress() {\n        if (this.stdinDataHandler) process.stdin.removeListener(\"data\", this.stdinDataHandler);\n        this.inputHandler = undefined;\n    }\n"
+        },
+        {
+          "at": 331,
+          "remove": 5,
+          "lines": "        return runHostWork(this.hostOwnership, \"terminal-stop\", () => this.stopOwned());\n    }\n    stopOwned() {\n        this.startEpoch = {};\n        const failures = [];\n        const attempt = close => { try { return close(); } catch (error) { failures.push(error); } };\n        attempt(() => this.stopIngress());\n        attempt(() => { if (this.clearProgressInterval()) this.writeOutput(TERMINAL_PROGRESS_CLEAR_SEQUENCE); });\n        // Output failure cannot strand a sibling timer, parser, listener or raw mode.\n        attempt(() => this.writeOutput(\"\\x1b[?2004l\"));\n"
+        },
+        {
+          "at": 337,
+          "remove": 2,
+          "lines": "        attempt(() => this.clearKeyboardProtocolNegotiationBuffer());\n"
+        },
+        {
+          "at": 340,
+          "remove": 1,
+          "lines": "            attempt(() => this.writeOutput(\"\\x1b[<u\"));\n"
+        },
+        {
+          "at": 343,
+          "remove": 1,
+          "lines": "            attempt(() => setKittyProtocolActive(false));\n"
+        },
+        {
+          "at": 345,
+          "remove": 2,
+          "lines": "        attempt(() => this.disableModifyOtherKeys());\n"
+        },
+        {
+          "at": 348,
+          "remove": 1,
+          "lines": "            attempt(() => this.stdinBuffer.destroy());\n"
+        },
+        {
+          "at": 351,
+          "remove": 6,
+          "lines": "        this.stdinDataHandler = undefined;\n"
+        },
+        {
+          "at": 358,
+          "remove": 1,
+          "lines": "            attempt(() => process.stdout.removeListener(\"resize\", this.resizeHandler));\n"
+        },
+        {
+          "at": 361,
+          "remove": 8,
+          "lines": "        // Prevent buffered input being reinterpreted after cooked mode returns.\n        attempt(() => process.stdin.pause());\n        attempt(() => { if (process.stdin.setRawMode) process.stdin.setRawMode(this.wasRaw); });\n        if (failures.length === 1) throw failures[0];\n        if (failures.length) throw new AggregateError(failures, \"Terminal stop failed\");\n    }\n    writeOutput(data) {\n        if (!this.hostOwnership) { process.stdout.write(data); return; }\n        const work = acquireHostWork(this.hostOwnership, \"terminal-output\");\n        try {\n            let resolve, reject;\n            const completed = new Promise((yes, no) => { resolve = yes; reject = no; });\n            work.run(() => {\n                // Keep a synchronous stream throw synchronous. The callback is\n                // settlement, not durability, and backpressure is not completion.\n                process.stdout.write(data, error => error ? reject(error) : resolve());\n                return completed;\n            });\n        } finally { work.release(); }\n"
+        },
+        {
+          "at": 371,
+          "remove": 1,
+          "lines": "        this.writeOutput(data);\n"
+        },
+        {
+          "at": 390,
+          "remove": 1,
+          "lines": "            this.writeOutput(`\\x1b[${lines}B`);\n"
+        },
+        {
+          "at": 394,
+          "remove": 1,
+          "lines": "            this.writeOutput(`\\x1b[${-lines}A`);\n"
+        },
+        {
+          "at": 399,
+          "remove": 1,
+          "lines": "        this.writeOutput(\"\\x1b[?25l\");\n"
+        },
+        {
+          "at": 402,
+          "remove": 1,
+          "lines": "        this.writeOutput(\"\\x1b[?25h\");\n"
+        },
+        {
+          "at": 405,
+          "remove": 1,
+          "lines": "        this.writeOutput(\"\\x1b[K\");\n"
+        },
+        {
+          "at": 408,
+          "remove": 1,
+          "lines": "        this.writeOutput(\"\\x1b[J\");\n"
+        },
+        {
+          "at": 411,
+          "remove": 1,
+          "lines": "        this.writeOutput(\"\\x1b[2J\\x1b[H\"); // Clear screen and move to home (1,1)\n"
+        },
+        {
+          "at": 415,
+          "remove": 1,
+          "lines": "        this.writeOutput(`\\x1b]0;${title}\\x07`);\n"
+        },
+        {
+          "at": 419,
+          "remove": 6,
+          "lines": "            // Admission owns the existing cadence until its genuine cancellation.\n            if (!this.progressInterval) this.progressWork = acquireHostWork(this.hostOwnership, \"terminal-progress-cadence\");\n            try {\n                this.writeOutput(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);\n                if (!this.progressInterval) {\n                    this.progressInterval = setInterval(() => {\n                        if (!this.progressWork || this.progressWork.current()) this.writeOutput(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);\n                    }, TERMINAL_PROGRESS_KEEPALIVE_MS);\n                }\n            } catch (error) {\n                if (!this.progressInterval) { this.progressWork?.release(); this.progressWork = undefined; }\n                throw error;\n"
+        },
+        {
+          "at": 430,
+          "remove": 1,
+          "lines": "            this.writeOutput(TERMINAL_PROGRESS_CLEAR_SEQUENCE);\n"
+        },
+        {
+          "at": 438,
+          "remove": 0,
+          "lines": "        const work = this.progressWork;\n        this.progressWork = undefined;\n        work?.release();\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/tui-alt-screen.d.ts",
+      "before": "d750ceebc5abf4e1c65602dca545a810104bd446d83532d655890d18773cc241",
+      "after": "c65f27f6b789b4480f10b1a40dcf918ea856a4142531438c3d42dcbd4f16f438",
+      "spans": [
+        {
+          "at": 150,
+          "remove": 0,
+          "lines": "    private copyOwnedTextToClipboard;\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/tui-alt-screen.js",
+      "before": "152dc39efc213f6b41dfa413ae754f036d24c33a007fb3b9617c5d7c6a02c89c",
+      "after": "3120bc1fc34ee01e8db1af8e7aaf192577f98306c5c6cf9f2d313cf3b522647a",
+      "spans": [
+        {
+          "at": 0,
+          "remove": 0,
+          "lines": "import { acquireHostWork, runHostWork } from \"./host-ownership.js\";\n"
+        },
+        {
+          "at": 822,
+          "remove": 1,
+          "lines": "            runHostWork(this.hostOwnership, \"fullscreen-paste\", () => this.onRightClickPaste());\n"
+        },
+        {
+          "at": 1103,
+          "remove": 1,
+          "lines": "                    runHostWork(this.hostOwnership, \"fullscreen-open-url\", () => this.openUrl(clickedUrl));\n"
+        },
+        {
+          "at": 1217,
+          "remove": 1,
+          "lines": "    copyTextToClipboard(text) {\n        const work = acquireHostWork(this.hostOwnership, \"fullscreen-clipboard\");\n        try { return work ? work.run(() => this.copyOwnedTextToClipboard(text, work)) : this.copyOwnedTextToClipboard(text); }\n        finally { work?.release(); }\n    }\n    async copyOwnedTextToClipboard(text, work) {\n"
+        },
+        {
+          "at": 1224,
+          "remove": 0,
+          "lines": "            if (work && !work.current()) return false;\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/tui.d.ts",
+      "before": "e46bd9ce667597e9de765f50c90d620ca822f1d8bd6cc52e24da81ff497a1730",
+      "after": "6955cb72305a022d5360244f913e4c1c9c020407741feab32f897f0079254c62",
+      "spans": [
+        {
+          "at": 4,
+          "remove": 0,
+          "lines": "import type { TuiHostOwnership } from \"./host-ownership.js\";\n"
+        },
+        {
+          "at": 229,
+          "remove": 0,
+          "lines": "    readonly hostOwnership?: TuiHostOwnership;\n    setHostOwnership(owner: TuiHostOwnership, terminalOwner?: TuiHostOwnership): void;\n"
+        },
+        {
+          "at": 260,
+          "remove": 0,
+          "lines": "    private renderTimerWork;\n    private startOwned;\n    private stopOwned;\n    private dispatchTerminalInput;\n    hostOwnership?: TuiHostOwnership;\n    setHostOwnership(owner: TuiHostOwnership, terminalOwner?: TuiHostOwnership): void;\n"
+        }
+      ]
+    },
+    {
+      "file": "node_modules/@earendil-works/pi-tui/dist/tui.js",
+      "before": "358ae5250934153e4edcf57dd72a029ff85cc97d0958d5a6a6743ad101724961",
+      "after": "57350cc8a1ecdfa6253d7ea8f34fa5fa8b47542abc9c2b87487e552f1d0a0d19",
+      "spans": [
+        {
+          "at": 4,
+          "remove": 0,
+          "lines": "import { acquireHostWork, runHostWork } from \"./host-ownership.js\";\nimport { registerTerminalReply } from \"./terminal-replies.js\";\n"
+        },
+        {
+          "at": 167,
+          "remove": 0,
+          "lines": "    renderTimerWork;\n    hostOwnership;\n    /** Bind once, before starting producers. Omission retains ordinary behavior. */\n    setHostOwnership(owner, terminalOwner = owner) {\n        if (this.hostOwnership && this.hostOwnership !== owner) throw new Error(\"TUI host ownership already bound\");\n        this.terminal.setHostOwnership?.(terminalOwner);\n        this.hostOwnership = owner;\n    }\n"
+        },
+        {
+          "at": 190,
+          "remove": 0,
+          "lines": "        Object.defineProperty(this, \"protocolTerminal\", { value: terminal });\n"
+        },
+        {
+          "at": 537,
+          "remove": 0,
+          "lines": "        return runHostWork(this.hostOwnership, \"tui-start\", () => this.startOwned());\n    }\n    startOwned() {\n"
+        },
+        {
+          "at": 582,
+          "remove": 0,
+          "lines": "        return runHostWork(this.hostOwnership, \"tui-stop\", () => this.stopOwned(options));\n    }\n    stopOwned(options) {\n"
+        },
+        {
+          "at": 583,
+          "remove": 8,
+          "lines": "        const failures = [];\n        const attempt = close => { try { close(); } catch (error) { failures.push(error); } };\n        attempt(() => this.cancelRenderTimer());\n        attempt(() => { if (this.terminalColorSchemeNotificationsEnabled) this.terminal.write(\"\\x1b[?2031l\"); });\n        attempt(() => this.beforeTerminalStop(options));\n        attempt(() => this.terminal.showCursor());\n        attempt(() => this.terminal.stop());\n        attempt(() => this.afterTerminalStop(options));\n        if (failures.length === 1) throw failures[0];\n        if (failures.length) throw new AggregateError(failures, \"TUI stop failed\");\n"
+        },
+        {
+          "at": 593,
+          "remove": 6,
+          "lines": "        return runHostWork(this.hostOwnership, \"render-now\", () => {\n            if (force) this.resetRenderState();\n            this.renderRequested = false;\n            this.cancelRenderTimer();\n            this.lastRenderAt = performance.now();\n            return this.doRender();\n        });\n"
+        },
+        {
+          "at": 601,
+          "remove": 9,
+          "lines": "        const work = acquireHostWork(this.hostOwnership, \"render-nextTick\");\n        let queued = false;\n        try {\n            if (force) {\n                this.resetRenderState();\n                this.requestImmediateRender();\n                return;\n            }\n            if (this.renderRequested) return;\n            this.renderRequested = true;\n            process.nextTick(() => {\n                try {\n                    if (work && !work.current()) return;\n                    if (work) work.run(() => this.scheduleRender());\n                    else this.scheduleRender();\n                } finally { work?.release(); }\n            });\n            queued = true;\n        } finally { if (!queued) work?.release(); }\n"
+        },
+        {
+          "at": 612,
+          "remove": 11,
+          "lines": "        const work = acquireHostWork(this.hostOwnership, \"render-immediate-nextTick\");\n        let queued = false;\n        try {\n"
+        },
+        {
+          "at": 624,
+          "remove": 4,
+          "lines": "            this.renderRequested = true;\n            if (this.immediateRenderScheduled) return;\n            this.immediateRenderScheduled = true;\n            process.nextTick(() => {\n                try {\n                    this.immediateRenderScheduled = false;\n                    if ((work && !work.current()) || this.stopped || !this.renderRequested) return;\n                    const render = () => {\n                        // Preserve input's preemption of an existing throttled frame.\n                        this.cancelRenderTimer();\n                        this.renderRequested = false;\n                        this.lastRenderAt = performance.now();\n                        return this.doRender();\n                    };\n                    return work ? work.run(render) : render();\n                } finally { work?.release(); }\n            });\n            queued = true;\n        } finally { if (!queued) work?.release(); }\n"
+        },
+        {
+          "at": 630,
+          "remove": 2,
+          "lines": "        if (!this.renderTimer) return;\n"
+        },
+        {
+          "at": 634,
+          "remove": 0,
+          "lines": "        const work = this.renderTimerWork;\n        this.renderTimerWork = undefined;\n        work?.release();\n"
+        },
+        {
+          "at": 636,
+          "remove": 17,
+          "lines": "        if (this.stopped || this.renderTimer || !this.renderRequested) return;\n        const work = acquireHostWork(this.hostOwnership, \"render-timer\");\n        try {\n            const elapsed = performance.now() - this.lastRenderAt;\n            const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed);\n            this.renderTimerWork = work;\n            this.renderTimer = setTimeout(() => {\n                this.renderTimer = undefined;\n                this.renderTimerWork = undefined;\n                try {\n                    if ((work && !work.current()) || this.stopped || !this.renderRequested) return;\n                    const render = () => {\n                        this.renderRequested = false;\n                        this.lastRenderAt = performance.now();\n                        const result = this.doRender();\n                        if (this.renderRequested) this.scheduleRender();\n                        return result;\n                    };\n                    return work ? work.run(render) : render();\n                } finally { work?.release(); }\n            }, delay);\n        } catch (error) { work?.release(); throw error; }\n"
+        },
+        {
+          "at": 655,
+          "remove": 0,
+          "lines": "        return runHostWork(this.hostOwnership, \"tui-input\", () => this.dispatchTerminalInput(data));\n    }\n    dispatchTerminalInput(data) {\n"
+        },
+        {
+          "at": 664,
+          "remove": 1,
+          "lines": "                const result = runHostWork(this.hostOwnership, \"tui-input-listener\", () => listener(current));\n"
+        },
+        {
+          "at": 722,
+          "remove": 1,
+          "lines": "            runHostWork(this.hostOwnership, \"tui-component-input\", () => this.focusedComponent.handleInput(data));\n"
+        },
+        {
+          "at": 755,
+          "remove": 1,
+          "lines": "            runHostWork(this.hostOwnership, \"tui-color-listener\", () => listener(scheme));\n"
+        },
+        {
+          "at": 1007,
+          "remove": 1,
+          "lines": "        const work = acquireHostWork(this.hostOwnership, \"terminal-background-query\");\n        const queryResult = () => new Promise((resolve) => {\n            let unregister = () => {};\n"
+        },
+        {
+          "at": 1010,
+          "remove": 1,
+          "lines": "                resolve(value) { unregister(); resolve(value); },\n"
+        },
+        {
+          "at": 1013,
+          "remove": 0,
+          "lines": "            unregister = registerTerminalReply(this.protocolTerminal, data => {\n                if (query.settled || work && !work.current() || this.pendingOsc11BackgroundQueries[0] !== query || !isOsc11BackgroundColorResponse(data)) return false;\n                return work ? work.run(() => this.consumeOsc11BackgroundResponse(data)) : this.consumeOsc11BackgroundResponse(data);\n            });\n"
+        },
+        {
+          "at": 1026,
+          "remove": 0,
+          "lines": "        try { return (work ? work.run(queryResult) : queryResult()).finally(() => work?.release()); }\n        catch (error) { work?.release(); throw error; }\n"
+        },
+        {
+          "at": 1033,
+          "remove": 1,
+          "lines": "        const work = acquireHostWork(this.hostOwnership, \"terminal-color-query\");\n        const queryResult = () => new Promise((resolve) => {\n"
+        },
+        {
+          "at": 1036,
+          "remove": 1,
+          "lines": "            let unsubscribe = () => { }, unregister = () => {}; \n"
+        },
+        {
+          "at": 1045,
+          "remove": 1,
+          "lines": "                unsubscribe(); unregister();\n"
+        },
+        {
+          "at": 1048,
+          "remove": 0,
+          "lines": "            unregister = registerTerminalReply(this.protocolTerminal, data => {\n                const scheme = parseTerminalColorSchemeReport(data);\n                if (settled || !scheme || work && !work.current()) return false;\n                if (work) work.run(() => settle(scheme)); else settle(scheme);\n                return true;\n            });\n"
+        },
+        {
+          "at": 1052,
+          "remove": 0,
+          "lines": "        try { return (work ? work.run(queryResult) : queryResult()).finally(() => work?.release()); }\n        catch (error) { work?.release(); throw error; }\n"
+        }
+      ]
+    }
+  ]
+}

@@ -98,6 +98,7 @@ const backupsBeforeSkip = fs.readdirSync(backups);
 for (const marker of [null, 'dist/shared-login', 'node_modules/@earendil-works/pi-ai/dist/shared-login']) {
   if (marker) fs.mkdirSync(path.join(target,marker),{recursive:true});
   else env.PI_SHARED_LOGIN_DIR = path.join(scratch,'not-used');
+  assert.match(run('check',1), marker ? /0\/13 applied, 13 needed/ : /0\/14 applied, 14 needed/);
   assert.match(run('apply-autocomplete',0), /Shared-login runtime detected.*skipped/);
   assert.match(run('apply',2), /Shared-login runtime detected/);
   assert.match(run('rollback',2,scopedBackup[0]), /Shared-login runtime detected.*refused/);

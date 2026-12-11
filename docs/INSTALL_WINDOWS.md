@@ -8,13 +8,15 @@ manual clone+bootstrap.
 Open **PowerShell** (not PowerShell ISE) and run:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$u='https://raw.githubusercontent.com/doner21/piNen/main/install.ps1'; $f=Join-Path $env:TEMP 'pinen-install.ps1'; Invoke-WebRequest -UseBasicParsing $u -OutFile $f; powershell -NoProfile -ExecutionPolicy Bypass -File $f"
+$f = Join-Path $env:TEMP 'pinen-install.ps1'
+Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/doner21/piNen/main/install.ps1 -OutFile $f
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f
 ```
 
 **This command:**
 1. Downloads `install.ps1` to a temp file (not `Invoke-Expression` — auditable)
 2. Executes the downloaded script
-3. The script handles everything: prerequisites, cloning, npm installs, Engram setup
+3. The script checks prerequisites, clones piNen, installs locked npm dependencies, checks/applies/verifies the [Pi 0.87.1 overlay](../agent/pi-overlay/README.md) and sets up Engram unless skipped
 
 ### Install Options
 
@@ -22,7 +24,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$u='https://raw.githubus
 |------|-------------|
 | `-InstallDir <path>` | Install to a custom directory (default: `$HOME\.pi`) |
 | `-Force` | Overwrite an existing install (creates timestamped backup) |
-| `-ApplyCorePatch` | Apply the Pi core patch after install |
+| `-SourceDir <path>` | Install from a local Git checkout instead of cloning main. Use a different destination. |
+| `-ApplyCorePatch` | Run the legacy core checks before and after the full overlay, which already includes the core patch |
 | `-SkipEngram` | Skip Engram download and setup |
 | `-PersistEnv` | Opt in to persisting `ENGRAM_BIN` in the user environment |
 | `-DryRun` | Show what would happen without making changes |
@@ -38,57 +41,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $f -ApplyCorePatch
 
 ## Manual Install
 
-If you prefer to clone and bootstrap manually:
+Clone to a separate source directory. To test an unmerged branch, check it out there and use a fresh destination (for example `$HOME\piNen-test`):
 
 ```powershell
-git clone https://github.com/doner21/piNen.git $HOME\.pi
-cd $HOME\.pi
-.\agent\setup.ps1
-```
-
-With core patch:
-
-```powershell
-.\agent\setup.ps1 -ApplyCorePatch
+git clone https://github.com/doner21/piNen.git "$HOME\piNen-source"
+Set-Location "$HOME\piNen-source"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -SourceDir "$PWD" -InstallDir "$HOME\piNen-test" -ApplyCorePatch
 ```
 
 ## Prerequisites
 
-The installer checks for these and attempts to install missing ones via `winget`:
-- **Node.js** (required) — https://nodejs.org/
-- **npm** (bundled with Node.js)
-- **Git** (recommended) — https://git-scm.com/
-- **winget** (optional, used for automatic prerequisite installation)
+Install these prerequisites first:
+- **Node.js 22.19.0 or later** with bundled npm — https://nodejs.org/
+- **Git for Windows** — https://git-scm.com/
+- **Windows Terminal** for `/window open`
 
 ## After Install
 
 ### 1. API Keys
 
-Copy the example configs and add your own keys:
+Edit the generated `agent/auth.json` and `agent/mcp.json`. A new Telegram window also needs that PC's topic Router configured and running; the installer doesn't set up the Router or shared-login service.
+
+### 2. Start the installed Pi
+
+Use the commands printed by the installer. For the default directory:
 
 ```powershell
-Copy-Item $HOME\.pi\agent\auth.example.json $HOME\.pi\agent\auth.json
-Copy-Item $HOME\.pi\agent\mcp.example.json $HOME\.pi\agent\mcp.json
-# Edit the files with your text editor
+$env:PI_CODING_AGENT_DIR = Join-Path $HOME '.pi\agent'
+& (Join-Path $env:PI_CODING_AGENT_DIR 'runtime\node_modules\.bin\pi.cmd')
 ```
 
-### 2. Core Patch (orchestration support)
-
-```powershell
-node $HOME\.pi\agent\core-patch\reapply-pi-core-patch.mjs
-node $HOME\.pi\agent\core-patch\verify-patch-command-registration.mjs
-```
-
-Or:
-```powershell
-$HOME\.pi\agent\setup.ps1 -ApplyCorePatch
-```
-
-### 3. Start Pi
-
-```powershell
-pi
-```
+The bare `pi` command on PATH might be a different global install. The [overlay instructions](../agent/pi-overlay/README.md) cover checks and undo.
 
 ## Engram Memory
 
