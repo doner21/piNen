@@ -42,19 +42,13 @@ The Windows installer pins Pi 0.87.1, applies and verifies the [runtime overlay]
 
 ## Quick install — Linux/macOS
 
-```bash
-git clone https://github.com/doner21/piNen.git "$HOME/.pi"
-cd "$HOME/.pi"
-./agent/setup.sh
-```
-
-Optional:
+From a separate source checkout, run:
 
 ```bash
-./agent/setup.sh --persist-env
-./agent/setup.sh --apply-core-patch
-./agent/setup.sh --dry-run
+bash install.sh
 ```
+
+The destination (`PI_HOME`, default `$HOME/.pi`) must be absent or empty, with an existing parent. Both root installers stage and validate the shipped skills before changing the destination. For an update on Linux/macOS use a separate, empty destination and switch over after validation; do not run `git pull` on the live copy as a preflight. Direct `agent/setup.sh` or `agent/setup.ps1` validates the checkout it is run from before setup writes, not before a checkout that already happened. See [Lean checks](agent/docs/lean-checks.md).
 
 ## Configure private credentials
 

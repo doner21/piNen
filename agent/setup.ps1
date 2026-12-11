@@ -1,7 +1,12 @@
-# Pi-config bootstrap — run once after cloning
+# Pi-config bootstrap — validate this checkout before setup writes
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PiHome = Split-Path -Parent $ScriptDir
+
+$npmShim = (Get-Command npm.cmd -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$npmCli = Join-Path (Split-Path -Parent $npmShim) 'node_modules/npm/bin/npm-cli.js'
+node (Join-Path $ScriptDir 'scripts/skill-preflight.cjs') $npmCli
+if ($LASTEXITCODE -ne 0) { throw 'Skill admission failed; setup not started.' }
 
 Write-Host "==> Bootstrapping Pi-config from $PiHome" -ForegroundColor Cyan
 

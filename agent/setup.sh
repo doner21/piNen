@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Pi-config bootstrap — run once after cloning
+# Pi-config bootstrap — validate this checkout before setup writes
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PI_HOME="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+node "${SCRIPT_DIR}/scripts/skill-preflight.cjs"
 echo "==> Bootstrapping Pi-config from ${PI_HOME}"
 
 # --- npm dependencies ---
