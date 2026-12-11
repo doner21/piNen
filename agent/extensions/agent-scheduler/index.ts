@@ -66,7 +66,7 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { randomBytes } from "node:crypto";
-import { promises as rawFsp, realpathSync } from "node:fs";
+import { lstatSync, promises as rawFsp, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve, relative, isAbsolute, dirname } from "node:path";
 const nativeRequire = createRequire(__filename);
@@ -1189,6 +1189,9 @@ class SchedulerRuntime {
 	private watchdogSuppressed = false;
 	private watchdogResponse = false;
 	private watchdogFailed = false;
+	private noWakeWarning?: string;
+	private resumeSizeWarning?: number;
+	private settledStopRequested = false;
 	private operations = new Map<string, { sessionKey: string; sessionId: string; workId: string; route: string; anchor: string }>();
 
 	private bridge(action: string, data: any = {}): Promise<any> {
@@ -1286,6 +1289,9 @@ class SchedulerRuntime {
 			&& (e.data as any)?.sessionId === ctx.sessionManager.getSessionId());
 		this.watchdogSuppressed = this.watchdogFailed;
 		this.watchdogResponse = false;
+		this.noWakeWarning = undefined;
+		this.resumeSizeWarning = undefined;
+		this.settledStopRequested = false;
 		this.closed = false;
 		this.clearTimer();
 		if (this.drainTimer) clearTimeout(this.drainTimer);
@@ -1406,6 +1412,7 @@ class SchedulerRuntime {
 			);
 		if (ownWake) return;
 		const stopping = /^(?:\/?stop|\/?pause|\/?done)[.!]?$/i.test(event.text?.trim() ?? "");
+		this.settledStopRequested = stopping;
 		this.invalidateWatchdog(stopping);
 		if (stopping) void this.nested(owner, () => this.stopWatchdog(owner, ctx));
 		this.inputRevision += 1;
@@ -1444,7 +1451,82 @@ class SchedulerRuntime {
 			if (!this.current(generation, ctx) || inputRevision !== this.inputRevision) return;
 			await this.drainOverdue(owner, ctx, Date.now());
 			if (this.current(generation, ctx)) await this.armTimer(owner, ctx);
+			await this.warnMissingWake(owner, ctx, generation, inputRevision);
 		}, ctx);
+	}
+
+	private settledTui(ctx: ExtensionContext, generation: number, inputRevision: number): boolean {
+		try {
+			return !!this.participation?.file && this.current(generation, ctx)
+				&& ctx.cwd === this.participation.cwd && inputRevision === this.inputRevision && ctx.mode === "tui" && ctx.hasUI && !ctx.signal?.aborted
+				&& !this.closed && !this.switchHeld && this.contextIsIdle(ctx) && ctx.hasPendingMessages() === false;
+		} catch { return false; }
+	}
+
+	private async warnMissingWake(owner: SchedulerOwner, ctx: ExtensionContext, generation: number, inputRevision: number): Promise<void> {
+		const g = owner.generation;
+		const healthy = () => !!g.binding && this.capability !== undefined && !this.boundaryBlocked && this.settledTui(ctx, generation, inputRevision)
+			&& !this.settledStopRequested && this.finalAssistant?.stopReason !== "aborted" && !this.recoveryUnavailable
+			&& !this.watchdogFailed && g.known && !g.uncertain && !g.reads && g.owned.size === 1
+			&& !this.firing && !this.pendingConfirmations.size;
+		try {
+			if (!healthy()) return;
+			const revision = g.revision;
+			const recovery = { available: false };
+			const store = await readStoreRaw(true, recovery);
+			this.check(owner);
+			if (revision !== g.revision || !healthy() || !recovery.available || store.recovery?.blocked) return;
+			const identity = this.identity(ctx);
+			const work = identity && store.recovery?.works[identity.sessionKey];
+			if (!identity || identity.branch.some(entry => entry.type === "custom" && entry.customType === "scheduler-recovery-unavailable"
+				&& (entry.data as any)?.sessionKey === identity.sessionKey && (entry.data as any)?.sessionId === identity.sessionId)) return;
+			if (!work || work.state !== "active" || !(work.remainingObligation?.task.trim() || work.nextTask.trim())) {
+				this.noWakeWarning = undefined;
+				return;
+			}
+			if (!this.eligible(work, ctx) || work.worker !== "none" || work.mutation !== "clear" || work.progressDisabled || work.watchdogDisabled) return;
+			const schedules = Object.values(store.schedules);
+			// A same-session claim can still feed this window, even if it was
+			// claimed for older work. That unresolved boundary is not idle proof.
+			if (schedules.some(rec => rec.status === "delivering" && this.matchesCurrentSession(rec))) return;
+			const covered = schedules.some(rec => {
+				if (rec.status !== "pending" || !this.matchesCurrentSession(rec) || this.isSuppressed(rec.dueAt)) return false;
+				if (rec.kind === "watchdog-v1") return work.watchdog?.enabled && !work.watchdog.suppressed && !this.watchdogSuppressed
+					&& rec.watchdogOwner?.sessionKey === work.sessionKey && rec.watchdogOwner.sessionId === work.sessionId
+					&& rec.watchdogOwner.workId === work.workId && work.watchdog.slots.length < 2
+					&& (work.watchdog.slots.length === 0 || work.watchdog.slots[0].outcome === "delivered");
+				return !rec.recoveryOwner || (!work.consumed && rec.recoveryOwner.sessionKey === work.sessionKey
+					&& rec.recoveryOwner.workId === work.workId);
+			});
+			if (covered) { this.noWakeWarning = undefined; return; }
+			const key = JSON.stringify([work.workId, work.remainingObligation?.id ?? work.nextTask]);
+			if (key === this.noWakeWarning) return;
+			ctx.ui.notify("Active work has no pending wake for this session. Continue it, schedule a wake for this session, or record that the work is paused or done.", "warning");
+			this.noWakeWarning = key;
+		} catch { /* Missing/stale evidence is not evidence of a missing wake. */ }
+	}
+
+	async settledEvent(ctx: ExtensionContext): Promise<void> {
+		const generation = this.generation, inputRevision = this.inputRevision;
+		// Measure while this TUI is settled, before a successful wake consumes
+		// the boundary. Work and store availability do not own this warning.
+		if (this.settledTui(ctx, generation, inputRevision)) this.warnResumeSize(ctx);
+		await this.track(ctx, owner => this.onAgentSettled(owner, ctx));
+	}
+
+	private warnResumeSize(ctx: ExtensionContext): void {
+		try {
+			const cwd = resolve(ctx.cwd);
+			const file = join(cwd, "RESUME.md");
+			if (normalizeCwdKey(realpathSync.native(cwd)) !== normalizeCwdKey(cwd)
+				|| normalizeCwdKey(realpathSync.native(file)) !== normalizeCwdKey(file)) return;
+			const stat = lstatSync(file);
+			if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return;
+			if (stat.size <= 3072) { this.resumeSizeWarning = undefined; return; }
+			if (stat.size === this.resumeSizeWarning) return;
+			ctx.ui.notify(`Project RESUME.md is ${stat.size} bytes; trim it to 3072 bytes or less.`, "warning");
+			this.resumeSizeWarning = stat.size;
+		} catch { /* Absent or unobservable physical project copy. Never read its contents. */ }
 	}
 
 	/** `context` runs after the user message_end has been persisted and before
@@ -3019,7 +3101,7 @@ function registerAgentScheduler(
 	});
 	pi.on("turn_end", (_event, ctx) => runtime.track(ctx, owner => runtime.rearm(owner, ctx)));
 	pi.on("context", (_event, ctx) => runtime.track(ctx, owner => runtime.onContext(owner, ctx)));
-	pi.on("agent_settled", (_event, ctx) => runtime.track(ctx, owner => runtime.onAgentSettled(owner, ctx)));
+	pi.on("agent_settled", (_event, ctx) => runtime.settledEvent(ctx));
 
 	// LLM-callable tool.
 	pi.registerTool({

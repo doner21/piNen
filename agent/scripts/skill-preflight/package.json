@@ -1,0 +1,6 @@
+{
+  "name": "pinen-skill-preflight",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "ignore": "7.0.8", "yaml": "2.9.0" }
+}

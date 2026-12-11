@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # piNen One-Click Installer (Unix/macOS convenience wrapper)
-# For full functionality, use git clone + agent/setup.sh
+# Stages and admits a candidate before publishing it to PI_HOME.
 set -euo pipefail
 
 INSTALL_DIR="${PI_HOME:-$HOME/.pi}"
@@ -18,10 +18,17 @@ if [ -d "${INSTALL_DIR}" ] && [ "$(ls -A "${INSTALL_DIR}" 2>/dev/null)" ]; then
   exit 1
 fi
 
-# Clone repository
-echo "==> Cloning piNen repository..."
-git clone --depth 1 "${REPO_URL}" "${INSTALL_DIR}"
-
+# Stage beside the destination so publication renames the admitted checkout
+# rather than cloning (or copying from a changing source) a second time.
+parent="$(cd "$(dirname -- "$INSTALL_DIR")" && pwd -P)"
+INSTALL_DIR="$parent/$(basename -- "$INSTALL_DIR")"
+[[ "$(basename -- "$INSTALL_DIR")" != . && "$(basename -- "$INSTALL_DIR")" != .. && ! -L "$INSTALL_DIR" ]]
+stage="$(mktemp -d "$parent/.pinen-candidate-XXXXXXXX")"
+trap 'if [ -n "$stage" ]; then rm -rf -- "$stage"; fi' EXIT
+echo "==> Staging piNen repository..."
+git clone --depth 1 "${REPO_URL}" "$stage"
+node "$stage/agent/scripts/skill-preflight.cjs" --publish "$INSTALL_DIR"
+stage=''
 cd "${INSTALL_DIR}"
 
 # Install npm dependencies

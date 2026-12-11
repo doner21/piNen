@@ -35,7 +35,9 @@ $requiredFiles = @(
     'agent/runtime-package/package.json', 'agent/runtime-package/package-lock.json',
     'agent/spotify-mcp/package.json', 'agent/spotify-mcp/package-lock.json',
     'agent/pi-overlay/install.mjs', 'agent/pi-overlay/manifest.json', 'agent/pi-overlay/manifest-tui.json',
-    'agent/auth.example.json', 'agent/mcp.example.json'
+    'agent/auth.example.json', 'agent/mcp.example.json',
+    'agent/scripts/skill-preflight.cjs', 'agent/scripts/skill-lint.cjs',
+    'agent/scripts/skill-preflight/package.json', 'agent/scripts/skill-preflight/package-lock.json'
 )
 $legacyRelativePath = 'agent/core-patch/reapply-pi-core-patch.mjs'
 if ($ApplyCorePatch) { $requiredFiles += $legacyRelativePath }
@@ -141,8 +143,9 @@ if ($DryRun) {
         Write-Host '    BLOCKED: destination is non-empty; a real install requires -Force or a different destination.'
     }
     if ($hasExistingInstall -and $Force) { Write-Host '    Would move the existing install to a timestamped sibling backup.' }
-    if ($SourceDir) { Write-Host "    Would copy source files from Git checkout: $SourceDir" }
-    else { Write-Host "    Would clone main from $repoUrl" }
+    if ($SourceDir) { Write-Host "    Would stage source files from Git checkout: $SourceDir" }
+    else { Write-Host "    Would stage a clone of main from $repoUrl" }
+    Write-Host '    Would validate staged skills before changing the destination, then publish that same candidate.'
     Write-Host "    Would run locked npm ci --install-strategy=nested for Pi 0.87.1 in $runtimeDir"
     if ($ApplyCorePatch) { Write-Host "    Would run legacy check with PI_CORE_ROOT=$packageRoot (accept exit 0 or 1)." }
     Write-Host "    Would run the full, unfiltered overlay (including bundled autocomplete console hiding): check, apply, then verify against $packageRoot"
@@ -193,26 +196,48 @@ if ($SourceDir) {
     }
 }
 
-if ($hasExistingInstall) {
-    $backupDir = "$InstallDir-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-    if (Test-Path -LiteralPath $backupDir) { throw "Backup path already exists: $backupDir" }
-    Move-Item -LiteralPath $InstallDir -Destination $backupDir
-    Write-Host "==> Previous install (including configs) moved to $backupDir"
-}
-
-if ($SourceDir) {
-    Write-Host "==> Copying checkout files from $SourceDir to $InstallDir"
-    foreach ($relative in $sourceFiles) {
-        $dest = Join-Path $InstallDir $relative
-        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
-        [IO.File]::Copy((Join-Path $SourceDir $relative), $dest)
+$installParent = Split-Path -Parent $InstallDir
+Assert-PhysicalPath $installParent
+if (-not (Test-Path -LiteralPath $installParent -PathType Container)) { throw 'The install parent directory must already exist.' }
+$stage = Join-Path $installParent ('.pinen-candidate-' + [guid]::NewGuid().ToString('N'))
+New-Item -Path $stage -ItemType Directory | Out-Null
+try {
+    if ($SourceDir) {
+        Write-Host "==> Staging checkout files from $SourceDir"
+        foreach ($relative in $sourceFiles) {
+            $source = Join-Path $SourceDir $relative
+            Assert-PhysicalPath $source
+            $dest = Join-Path $stage $relative
+            [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
+            [IO.File]::Copy($source, $dest)
+        }
     }
+    else {
+        Write-Host "==> Staging a clone of $repoUrl"
+        Invoke-Native $git @('clone', '--depth', '1', '--branch', 'main', '--', $repoUrl, $stage)
+    }
+    Assert-SourceFiles $stage
+    Invoke-Native $node @((Join-Path $stage 'agent/scripts/skill-preflight.cjs'), $npmCli)
+
+    Assert-PhysicalPath $InstallDir
+    if ($hasExistingInstall) {
+        $backupDir = "$InstallDir-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        [IO.Directory]::Move($InstallDir, $backupDir)
+        Write-Host "==> Previous install (including configs) moved to $backupDir"
+    } elseif (Test-Path -LiteralPath $InstallDir) {
+        # Do not remove a destination that became nonempty during preflight.
+        [IO.Directory]::Delete($InstallDir, $false)
+    }
+    try { [IO.Directory]::Move($stage, $InstallDir) }
+    catch {
+        if ($hasExistingInstall -and -not (Test-Path -LiteralPath $InstallDir)) {
+            [IO.Directory]::Move($backupDir, $InstallDir)
+        }
+        throw
+    }
+} finally {
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 }
-else {
-    Write-Host "==> Cloning $repoUrl to $InstallDir"
-    Invoke-Native $git @('clone', '--depth', '1', '--branch', 'main', '--', $repoUrl, $InstallDir)
-}
-Assert-SourceFiles $InstallDir
 
 [IO.Directory]::CreateDirectory($runtimeDir) | Out-Null
 foreach ($manifest in @('package.json', 'package-lock.json')) {

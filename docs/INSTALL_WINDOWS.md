@@ -16,7 +16,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f
 **This command:**
 1. Downloads `install.ps1` to a temp file (not `Invoke-Expression` — auditable)
 2. Executes the downloaded script
-3. The script checks prerequisites, clones piNen, installs locked npm dependencies, checks/applies/verifies the [Pi 0.87.1 overlay](../agent/pi-overlay/README.md) and sets up Engram unless skipped
+3. The script checks prerequisites, stages piNen under the install directory's existing parent, validates shipped skill frontmatter in the candidate, and publishes that same candidate. It then installs locked npm dependencies, checks/applies/verifies the [Pi 0.87.1 overlay](../agent/pi-overlay/README.md) and sets up Engram unless skipped.
 
 ### Install Options
 
@@ -122,13 +122,9 @@ $env:ENGRAM_BIN = $ENGRAM_PATH
 
 ## Updating piNen
 
-To update the harness to the latest version:
+Run the root installer again from outside the live install, normally into a new directory. To replace the old directory, use the root installer's `-Force` option with the installed launcher stopped; the old install (including local configuration) is moved to a sibling backup only after the staged candidate passes skill admission. Review and migrate local settings separately.
 
-```powershell
-cd $HOME\.pi
-git pull origin main
-.\agent\setup.ps1
-```
+For a manual checkout, validate in a separate candidate. `agent/setup.ps1` checks its current tree before setup writes; running it after a live `git pull` does not check the candidate before publication. See [Lean checks](../agent/docs/lean-checks.md).
 
 ## Uninstalling
 

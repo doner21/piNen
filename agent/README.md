@@ -100,37 +100,13 @@ Browser-backed web search is included by default via `browser_web_search` (DuckD
 
 ## Installation on a New Machine
 
-### 1. Clone into the Pi agent directory
+### 1. Install from a staged piNen candidate
 
-Pi stores its configuration in `~/.pi/agent/` (or `%USERPROFILE%\.pi\agent\` on Windows).
+Use the root piNen [Windows](../README.md#quick-install--windows) or [Linux/macOS](../README.md#quick-install--linuxmacos) instructions. The root installers check the candidate skill inventory before publishing that same directory. A direct `git clone` or `git pull` into the active installation does not provide that check; `agent/setup.ps1` and `agent/setup.sh` check the current checkout before setup writes, not before a preceding Git update.
 
-```bash
-# Back up any existing config first (optional)
-mv ~/.pi/agent ~/.pi/agent.backup.$(date +%Y%m%d) 2>/dev/null
+### 2. Let the installer restore extension dependencies
 
-# Create the directory and clone
-mkdir -p ~/.pi/agent
-git clone https://github.com/doner21/pi-config.git ~/.pi/agent
-```
-
-On **Windows PowerShell**:
-```powershell
-# Backup
-Rename-Item "$env:USERPROFILE\.pi\agent" ".pi\agent.backup.$(Get-Date -Format yyyyMMdd)" -ErrorAction SilentlyContinue
-
-# Clone
-New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.pi\agent"
-git clone https://github.com/doner21/pi-config.git "$env:USERPROFILE\.pi\agent"
-```
-
-### 2. Install extension dependencies
-
-The extensions use TypeScript and have npm dependencies that are gitignored. Restore them:
-
-```bash
-cd ~/.pi/agent/extensions
-npm install
-```
+Keep the existing installation and user state until the staged candidate is accepted. See [Lean checks](docs/lean-checks.md) for the boundary of skill admission.
 
 ### 3. Configure your API keys
 
@@ -464,13 +440,7 @@ git commit -m "Update Pi config: <description>"
 git push
 ```
 
-On other machines, pull to sync:
-
-```bash
-cd ~/.pi
-git pull
-bash ~/.pi/agent/setup.sh  # re-runs npm install if package.json changed
-```
+On other machines, use the root installer from a separate source checkout to stage and admit the new copy before making it live. The POSIX installer requires a fresh or empty destination; on Windows, `-Force` keeps the old install in a sibling backup. Migrate machine-local configuration separately. Direct `agent/setup.sh` and `agent/setup.ps1` refuse invalid shipped skills before setup writes, but cannot protect a live `git pull` or checkout that happened first. See [Lean checks](docs/lean-checks.md).
 
 ## Cross-Platform Notes
 
