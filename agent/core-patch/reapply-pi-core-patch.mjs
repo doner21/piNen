@@ -472,7 +472,8 @@ function targetPatches(piRoot) {
     const calls = [...source.matchAll(new RegExp(`\\bspawn\\(${executable}Path,\\s*args,`, "g"))];
     if (calls.length !== 1 || !source.includes(`ensureTool("${executable}")`)) throw Error(`MODULAR_${tool}_SPAWN_DRIFT`);
   }
-  return [...PATCHES, ...activeToolPatches(piRoot, { includeAutocomplete: !sharedLoginInstalled(piRoot) })];
+  // Keep the legacy maintenance set independent of the optional @ layout.
+  return [...PATCHES, ...activeToolPatches(piRoot)];
 }
 
 function summarize(results) {
@@ -672,7 +673,7 @@ function cmdApply(autocompleteOnly = false) {
     return 2;
   }
   console.log("\nSelected patch applied and verified statically.");
-  console.log("Active bundled grep/find spawns verified too; modular compatibility is separate.");
+  if (!autocompleteOnly) console.log("Active bundled grep/find spawns verified too; modular compatibility is separate.");
   console.log("agent_reload_runtime and agent_new_session use the supported public");
   console.log("command-dispatch API and no longer require pi.executeCommand.");
   console.log("This script did NOT trigger a reload; the companion slash command reloads extensions.");

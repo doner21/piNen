@@ -145,7 +145,7 @@ if ($DryRun) {
     else { Write-Host "    Would clone main from $repoUrl" }
     Write-Host "    Would run locked npm ci --install-strategy=nested for Pi 0.87.1 in $runtimeDir"
     if ($ApplyCorePatch) { Write-Host "    Would run legacy check with PI_CORE_ROOT=$packageRoot (accept exit 0 or 1)." }
-    Write-Host "    Would run the full, unfiltered overlay check, apply, then verify against $packageRoot"
+    Write-Host "    Would run the full, unfiltered overlay (including bundled autocomplete console hiding): check, apply, then verify against $packageRoot"
     if ($ApplyCorePatch) { Write-Host '    Would run legacy static verify after the overlay (require exit 0; no legacy apply).' }
     Write-Host '    Would run locked npm ci in root, agent/npm, agent/extensions and agent/spotify-mcp; build Spotify only after its CI succeeds.'
     if ($SkipEngram) { Write-Host '    Would skip Engram setup.' }
@@ -227,6 +227,8 @@ try {
         $env:PI_CORE_ROOT = $packageRoot
         Invoke-Native $node @($legacy, 'check') @(0, 1)
     }
+    # The verified overlay includes the active bundled @ console fix. Do not
+    # run the standalone patcher against the now-managed runtime.
     Invoke-Native $node @($overlay, 'check', $packageRoot)
     Invoke-Native $node @($overlay, 'apply', $packageRoot)
     Invoke-Native $node @($overlay, 'verify', $packageRoot)

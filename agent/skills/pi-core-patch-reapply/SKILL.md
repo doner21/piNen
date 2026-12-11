@@ -24,9 +24,10 @@ dist/bundle/cli.js
 The compatibility edits target `dist/core/*`; they do **not** inject
 `pi.executeCommand` into the active CLI. The 22 October 2026 owner-authorized
 maintenance also follows the real `package.json` `bin.pi` dependency graph and
-patches three bundled spawns with `windowsHide:true`: grep/rg, find/fd, and
-`@` file autocomplete/fd. Fully applied now means **14/14**. The old
-13/13 check did not cover autocomplete; the modular-only 11/11 was not sufficient either. `/reload` reloads resources
+patches the bundled grep/rg and find/fd spawns with `windowsHide:true`.
+Full legacy maintenance means **13/13**, not the modular-only 11/11.
+The `@` file autocomplete spawn is separate: its layout does not affect full
+`check`, `apply`, or `verify`. `/reload` reloads resources
 and extensions but cannot rewrite already-imported core modules or inject the
 modular patch into the bundle.
 
@@ -41,7 +42,8 @@ and survive Pi npm updates.
 
 - modular-runtime `pi.executeCommand` compatibility edits
 - modular Windows `windowsHide: true` edits
-- active bundled grep/rg, find/fd and `@` autocomplete/fd hiding, discovered through the real bin graph
+- active bundled grep/rg and find/fd hiding, discovered through the real bin graph
+- separate `apply-autocomplete` action for stock bundled `@` autocomplete/fd
 - backup-before-write (including the bundle), idempotency, static verification,
   uniqueness/semantic spawn assertions, and safe failure on source drift
 
@@ -95,7 +97,9 @@ Exit codes:
 
 Windows `agent/setup.ps1` calls `apply-autocomplete`, which backs up and verifies
 only the `@` spawn edit on stock Pi. Shared-login runtimes are skipped to
-preserve their pinned SDK hashes. Full `apply` is separate. The standalone script
+preserve their pinned SDK hashes; full `apply` and `rollback` refuse writes
+there. Fresh one-click installs get the `@` edit from the verified runtime
+overlay, not the standalone maintenance patcher. The standalone script
 never reloads or restarts Pi. The slash-command wrapper performs an explicit extension reload.
 
 ## Recovery workflow

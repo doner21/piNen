@@ -22,7 +22,7 @@ export function activeGraph(root) {
   return seen;
 }
 
-export function activeToolPatches(root, { includeAutocomplete = true } = {}) {
+export function activeToolPatches(root) {
   const graph = activeGraph(root);
   const patches = [];
   for (const [tool, executable, alias] of [['Grep', 'rg', 'spawn6'], ['Find', 'fd', 'spawn5']]) {
@@ -44,12 +44,6 @@ export function activeToolPatches(root, { includeAutocomplete = true } = {}) {
     let patch = patches.find(p => p.file === path.relative(root, file));
     if (!patch) { patch = { file: path.relative(root, file), edits: [] }; patches.push(patch); }
     patch.edits.push({ desc: `active bundle: ${executable} spawn windowsHide:true`, find, replace, sentinel: replace, strict: true });
-  }
-  if (includeAutocomplete) {
-    const autocomplete = activeAutocompletePatch(root, graph);
-    const target = patches.find(p => p.file === autocomplete.file);
-    if (target) target.edits.push(...autocomplete.edits);
-    else patches.push(autocomplete);
   }
   return patches;
 }

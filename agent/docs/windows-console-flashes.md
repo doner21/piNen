@@ -1,22 +1,23 @@
 # Windows Pi startup and `@` autocomplete
 
-For existing Windows installs with the legacy gentle-engram 0.1.8 companion
-in `agent/npm/node_modules`, run `node agent/npm/hide-engram-console.cjs`.
-The helper recognizes only the exact upstream 0.1.8 source and is idempotent.
-Modern piNen installs do not add the gentle-engram companion; this change
-leaves that package selection alone.
+The Windows one-click installer includes the bundled `@` autocomplete fix
+in its hash-verified `agent/runtime` overlay. The default Engram MCP launcher
+already runs hidden; fresh installs do not add the legacy gentle-engram companion.
 
-`agent/setup.ps1` runs the scoped bundled autocomplete patch on stock Pi
-0.87.1 and skips shared-login runtimes, which verify existing SDK hashes.
-PC2's Standard modular CLI already hides its own autocomplete `fd`.
-Unrecognized source is left unchanged. Neither fix upgrades the Engram binary
-or modifies its data.
+`agent/setup.ps1` runs the scoped autocomplete patch on stock Pi 0.87.1 and
+skips managed shared-login runtimes. For legacy setups where the successful
+npm install leaves gentle-engram in `agent/npm/node_modules`, setup also runs
+`hide-engram-console.cjs`. The helper accepts only the exact upstream 0.1.8
+source and is idempotent. PC2's Standard modular CLI already hides its own
+autocomplete `fd`. Unrecognized source is left unchanged. Neither console fix
+upgrades the Engram binary or modifies its data.
 On non-Windows the companion launch is unchanged.
 
 Engram needs a real hidden console so its Git children inherit it. Hiding the
 Node launch alone does not cover an already detached, console-less server.
-The companion uses a hidden PowerShell helper to start Engram with
-`-WindowStyle Hidden`. It preserves the caller's `PATHEXT` and supplies normal
+The legacy companion uses a hidden PowerShell helper to start Engram with
+`-WindowStyle Hidden`. Like upstream, the helper confirms launch, not command
+completion (including `sync --import`). It preserves the caller's `PATHEXT` and supplies normal
 lookup defaults if missing, so Git-backed project resolution still works.
 The bundled Pi autocomplete change hides its separate `fd` subprocess; it does
 not change completion results.

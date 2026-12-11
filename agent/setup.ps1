@@ -8,12 +8,21 @@ Write-Host "==> Bootstrapping Pi-config from $PiHome" -ForegroundColor Cyan
 # --- npm dependencies ---
 $npmPkg = Join-Path $ScriptDir "npm\package.json"
 if (Test-Path $npmPkg) {
-    Write-Host "==> Installing Pi npm packages (gentle-engram, pi-mcp-adapter)..." -ForegroundColor Yellow
+    Write-Host "==> Installing Pi npm packages..." -ForegroundColor Yellow
     Push-Location (Join-Path $ScriptDir "npm")
     try {
         npm install --no-audit --no-fund
-        if ($LASTEXITCODE -ne 0) { throw "Pi npm dependencies or their Windows console fix failed." }
+        $npmExit = $LASTEXITCODE
     } finally { Pop-Location }
+    if ($npmExit -ne 0) {
+        Write-Warning "Pi npm dependency install failed (exit $npmExit); skipping gentle-engram console maintenance. Continuing setup."
+    } else {
+        $legacyEngram = Join-Path $ScriptDir "npm\node_modules\gentle-engram"
+        if (Test-Path -LiteralPath $legacyEngram -PathType Container) {
+            node (Join-Path $ScriptDir "npm\hide-engram-console.cjs")
+            if ($LASTEXITCODE -ne 0) { Write-Warning "Legacy gentle-engram console patch did not complete. See the diagnostic above." }
+        }
+    }
 }
 
 # Patch the active bundled @ autocomplete on the supported Pi layout. The
