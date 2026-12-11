@@ -560,8 +560,23 @@ function cmdCheck() {
   return 0;
 }
 
+function sharedLoginSelected(piRoot) {
+  // The shared-login install authenticates exact SDK file hashes. Protect it
+  // even when setup runs outside Pi, where PI_SHARED_LOGIN_DIR may be unset.
+  if (process.env.PI_SHARED_LOGIN_DIR?.trim()) return true;
+  for (const rel of ['dist/shared-login', 'node_modules/@earendil-works/pi-ai/dist/shared-login']) {
+    try { fs.lstatSync(path.join(piRoot, rel)); return true; }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  return false;
+}
+
 function cmdApply(autocompleteOnly = false) {
   const piRoot = resolvePiRoot();
+  if (sharedLoginSelected(piRoot)) {
+    console.log('Shared-login runtime detected; bundled Pi console patch skipped, runtime unchanged.');
+    return autocompleteOnly ? 0 : 2;
+  }
   const version = readPiVersion(piRoot);
   const select = autocompleteOnly ? root => [activeAutocompletePatch(root)] : targetPatches;
   const results = evaluate(piRoot, select);
@@ -752,6 +767,10 @@ function cmdListBackups() {
 
 function cmdRollback(argBackup) {
   const piRoot = resolvePiRoot();
+  if (sharedLoginSelected(piRoot)) {
+    console.log('Shared-login runtime detected; core-patch rollback refused, runtime unchanged.');
+    return 2;
+  }
   const version = readPiVersion(piRoot);
 
   let backupName = argBackup || latestBackup();

@@ -2,8 +2,11 @@
 
 `agent/setup.ps1` installs the pinned gentle-engram 0.1.8 companion and its
 Windows launch fix. It also runs the scoped bundled autocomplete patch for
-the supported Pi 0.87.1 layout. The patch refuses unrecognized source instead
-of editing it. The Engram executable and data are not upgraded by these fixes.
+the supported stock Pi 0.87.1 layout. Setup skips the bundled patch on a
+shared-login runtime: that runtime verifies its existing bundle hashes. The
+Engram fix still installs, and PC2's Standard modular CLI already hides its
+own autocomplete `fd`. Unrecognized source is left unchanged. The Engram
+executable and data are not upgraded by these fixes.
 On non-Windows the companion launch is unchanged.
 
 Engram needs a real hidden console so its Git children inherit it. Hiding the

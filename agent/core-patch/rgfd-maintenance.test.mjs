@@ -20,8 +20,10 @@ for (const file of activeGraph(baseline).keys()) copy(path.relative(baseline, fi
 const patches = [...PATCHES, ...activeToolPatches(target)];
 const originals = new Map(patches.map(p => [p.file, fs.readFileSync(path.join(target, p.file))]));
 function same(saved) { for (const [file, bytes] of saved) assert.deepEqual(fs.readFileSync(path.join(target, file)), bytes, file); }
+const env = {...process.env, PI_CORE_ROOT:target};
+for (const key of Object.keys(env)) if (key.toUpperCase()==='PI_SHARED_LOGIN_DIR') delete env[key];
 function run(action, expected, ...args) {
-  const r = spawnSync(process.execPath, [path.join(scriptDir, 'reapply-pi-core-patch.mjs'), action, ...args], { env:{...process.env, PI_CORE_ROOT:target}, windowsHide:true, encoding:'utf8' });
+  const r = spawnSync(process.execPath, [path.join(scriptDir, 'reapply-pi-core-patch.mjs'), action, ...args], { env, windowsHide:true, encoding:'utf8' });
   assert.equal(r.error, undefined); assert.equal(r.signal, null); assert.equal(r.status, expected, r.stdout+r.stderr);
   return r.stdout;
 }
@@ -90,6 +92,21 @@ assert.deepEqual(JSON.parse(fs.readFileSync(path.join(backups,scopedBackup[0],'t
 assert.match(run('apply-autocomplete',0), /already applied/);
 run('rollback',0,scopedBackup[0]); same(originals);
 console.log('PASS setup scope: one bundled autocomplete edit, exact rollback');
+// A selected or installed shared-login runtime is intentionally out of scope.
+// Synthetic markers are sufficient; no credential or policy file is read.
+const backupsBeforeSkip = fs.readdirSync(backups);
+for (const marker of [null, 'dist/shared-login', 'node_modules/@earendil-works/pi-ai/dist/shared-login']) {
+  if (marker) fs.mkdirSync(path.join(target,marker),{recursive:true});
+  else env.PI_SHARED_LOGIN_DIR = path.join(scratch,'not-used');
+  assert.match(run('apply-autocomplete',0), /Shared-login runtime detected.*skipped/);
+  assert.match(run('apply',2), /Shared-login runtime detected/);
+  assert.match(run('rollback',2,scopedBackup[0]), /Shared-login runtime detected.*refused/);
+  same(originals);
+  assert.deepEqual(fs.readdirSync(backups), backupsBeforeSkip);
+  if (marker) fs.rmdirSync(path.join(target,marker));
+  else delete env.PI_SHARED_LOGIN_DIR;
+}
+console.log('PASS selected and installed shared-login targets remain byte-exact');
 // Deliberately leave this PRIVATE target green for a reviewer/real-tool test.
 run('apply',0);
 console.log(JSON.stringify({scratch,target,before:before.match(/edits:.*/)[0],after:'14/14 applied',rollbackExact:true,snapshotRestoreExact:true,ownedSyncChildrenClosed:true}));

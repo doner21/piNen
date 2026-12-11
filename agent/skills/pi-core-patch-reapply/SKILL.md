@@ -94,8 +94,9 @@ Exit codes:
 - `3`: usage error
 
 Windows `agent/setup.ps1` calls `apply-autocomplete`, which backs up and verifies
-only the `@` spawn edit. Full `apply` is separate. The standalone script never
-reloads or restarts Pi. The slash-command wrapper performs an explicit extension reload.
+only the `@` spawn edit on stock Pi. Shared-login runtimes are skipped to
+preserve their pinned SDK hashes. Full `apply` is separate. The standalone script
+never reloads or restarts Pi. The slash-command wrapper performs an explicit extension reload.
 
 ## Recovery workflow
 
