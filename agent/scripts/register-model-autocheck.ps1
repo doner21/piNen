@@ -31,7 +31,8 @@ if ($Role -eq 'pc1') {
 $time = if ($Role -eq 'pc1') { '02:20' } else { '03:10' }
 $at = [datetime]::Today.Add([timespan]::ParseExact($time, 'hh\:mm', [Globalization.CultureInfo]::InvariantCulture))
 if ($at -le [datetime]::Now) { $at = $at.AddDays(1) }
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$user = $identity.Name
 $arguments = '"' + $hostFile + '" --nightly ' + $Role.ToLowerInvariant()
 $action = New-ScheduledTaskAction -Execute $node -Argument $arguments -WorkingDirectory $workDir
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
@@ -66,10 +67,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Binding check failed; task not registered.' }
 $task = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description $description
 [void](Register-ScheduledTask -TaskName $taskName -TaskPath '\' -InputObject $task)
 $current = Get-ScheduledTask -TaskName $taskName -TaskPath '\'
+# The cmdlet may strip the machine qualifier from UserId. Compare the authoritative SID in exported XML.
+[xml]$xml = Export-ScheduledTask -TaskName $taskName -TaskPath '\'
 if ($current.Actions.Count -ne 1 -or $current.Actions[0].Execute -ne $node -or $current.Actions[0].Arguments -cne $arguments -or
-    $current.Actions[0].WorkingDirectory -ne $workDir -or $current.Principal.UserId -ne $user -or
-    [string]$current.Principal.LogonType -ne [string]$principal.LogonType -or
-    [string]$current.Settings.MultipleInstances -ne [string]$settings.MultipleInstances -or $current.Triggers.Count -ne 1 -or
+    $current.Actions[0].WorkingDirectory -ne $workDir -or $xml.Task.Principals.Principal.UserId -cne $identity.User.Value -or
+    [string]$current.Principal.LogonType -ne 'Interactive' -or [string]$current.Principal.RunLevel -ne 'Limited' -or
+    [string]$current.Settings.MultipleInstances -ne 'IgnoreNew' -or $current.Triggers.Count -ne 1 -or
+    $xml.Task.Triggers.CalendarTrigger.ScheduleByDay.DaysInterval -ne '1' -or
     ([datetime]$current.Triggers[0].StartBoundary).ToString('HH:mm') -ne $time) {
     throw 'Task registration readback disagreed. Inspect before taking any further action.'
 }
