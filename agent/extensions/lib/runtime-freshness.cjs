@@ -6,7 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { createHash } = require('node:crypto');
 const { createRequire } = require('node:module');
-const { PUBLIC_IDS, metadataIds } = require('./model-routes.cjs');
+const { PUBLIC_IDS, PREVIOUS_IDS, metadataIds } = require('./model-routes.cjs');
 const { sanitizeWorkerValue, inspectPublication } = require('../../../pi-orchestrator-extension/src/streaming-redactor.cjs');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 function physical(file) {
@@ -360,7 +360,7 @@ function publicModelDefinition(model, id) {
         }
       }
     }
-    if (!PUBLIC_IDS.includes(id) || model?.id !== id || model?.provider !== 'openai-codex') throw Error('NAMED_PUBLIC_MODEL_METADATA_REQUIRED');
+    if (!(PUBLIC_IDS.includes(id) || PREVIOUS_IDS.includes(id)) || model?.id !== id || model?.provider !== 'openai-codex') throw Error('NAMED_PUBLIC_MODEL_METADATA_REQUIRED');
     if (!model || model.api !== 'openai-codex-responses' || model.reasoning !== true || (model.thinkingLevelMap?.high !== undefined && model.thinkingLevelMap.high !== 'high')
       || typeof model.name !== 'string' || !model.name.length || model.name.length > 160
       || model.type !== undefined && (typeof model.type !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(model.type))

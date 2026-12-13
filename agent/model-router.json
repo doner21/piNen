@@ -3,7 +3,7 @@
   "routes": {
     "planner": {
       "provider": "openai-codex",
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "thinkingLevel": "high",
       "description": "Current default planner"
     },
@@ -19,21 +19,15 @@
       "thinkingLevel": "high",
       "description": "Current default executor"
     },
-    "executor-fast": {
-      "provider": "openai-codex",
-      "model": "gpt-5.5-fast",
-      "thinkingLevel": "high",
-      "description": "Faster implementation pass (GPT 5.5 Fast)"
-    },
     "verifier": {
       "provider": "openai-codex",
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "thinkingLevel": "high",
       "description": "Current default verifier"
     },
     "orchestrator": {
       "provider": "openai-codex",
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "thinkingLevel": "high",
       "description": "Current default orchestrator"
     },
@@ -45,7 +39,7 @@
     },
     "reviewer": {
       "provider": "openai-codex",
-      "model": "gpt-6.2-astra",
+      "model": "gpt-6.3-astra",
       "thinkingLevel": "high",
       "description": "Current default reviewer"
     },

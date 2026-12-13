@@ -9,7 +9,7 @@
  * run orc-mr43a2em-dvzs). This test proves:
  *  (1) prose decoys ("uses today", "runs tomorrow") cause NO route change;
  *  (2) explicit params always win over prose decoys;
- *  (3) legitimate NL routing ("use GPT 5.5 for the planner") still works.
+ *  (3) legitimate NL routing ("use GPT-6.3 Astra for the planner") still works.
  */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -99,11 +99,11 @@ async function testExplicitParamsWinOverDecoys() {
 // A prose clause that DOES resolve to a known alias for the executor role.
 // With the pre-fix bug, buildRoutingRequirements re-ran NL inference and could
 // recombine this NL model with an explicit provider-only override, yielding a
-// false routing requirement (executor=anthropic/gpt-5.5) that never matched the
+// false routing requirement (executor=anthropic/gpt-6.3-astra) that never matched the
 // real spawn. The suppression must drop the NL executor route entirely once ANY
 // explicit executor param is present.
 const KNOWN_EXECUTOR_DECOY_TASK =
-  "Use GPT 5.5 for execution. Then implement a tiny fix in the executor phase.";
+  "Use GPT-6.3 Astra for execution. Then implement a tiny fix in the executor phase.";
 
 async function testProviderOnlyExplicitSuppressesNlModel() {
   const { calls, result } = await runPev({
@@ -113,14 +113,14 @@ async function testProviderOnlyExplicitSuppressesNlModel() {
   const executor = calls.find((c) => c.agentName === "coder");
   assert.ok(executor, "executor (coder) must spawn");
   assert.equal(executor.provider, "anthropic", "explicit executorProvider must win");
-  assert.notEqual(executor.model, "gpt-5.5", "suppressed NL model must not recombine with explicit provider");
+  assert.notEqual(executor.model, "gpt-6.3-astra", "suppressed NL model must not recombine with explicit provider");
   for (const c of calls) {
-    assert.notEqual(c.model, "gpt-5.5", "no role may be routed to the suppressed NL decoy model");
+    assert.notEqual(c.model, "gpt-6.3-astra", "no role may be routed to the suppressed NL decoy model");
   }
   const markdown = typeof result === "string" ? result : JSON.stringify(result);
   assert.ok(
-    !/routing check failed[\s\S]*gpt-5\.5/i.test(markdown),
-    "routing requirement must not be a recombined anthropic/gpt-5.5",
+    !/routing check failed[\s\S]*gpt-6\.3-astra/i.test(markdown),
+    "routing requirement must not be a recombined anthropic/gpt-6.3-astra",
   );
 }
 
@@ -134,7 +134,7 @@ async function testModelOnlyExplicitSuppressesNlProvider() {
   assert.equal(executor.model, "claude-opus-4-8", "explicit executorModel must win");
   assert.notEqual(executor.provider, "openai-codex", "suppressed NL provider must not recombine with explicit model");
   for (const c of calls) {
-    assert.notEqual(c.model, "gpt-5.5", "no role may be routed to the suppressed NL decoy model");
+    assert.notEqual(c.model, "gpt-6.3-astra", "no role may be routed to the suppressed NL decoy model");
   }
 }
 
@@ -223,11 +223,11 @@ async function testExplicitParamsWinOverStructuredDecoys() {
 }
 
 async function testLegitimateNlRoutingStillWorks() {
-  const { calls } = await runPev({ task: "Use GPT 5.5 for the planner. Then implement a tiny fix." });
+  const { calls } = await runPev({ task: "Use GPT-6.3 Astra for the planner. Then implement a tiny fix." });
   const planner = calls.find((c) => c.agentName === "planner");
   assert.ok(planner, "planner must spawn");
   assert.equal(planner.provider, "openai-codex", "known NL alias must still route the planner provider");
-  assert.equal(planner.model, "gpt-5.5", "known NL alias must still route the planner model");
+  assert.equal(planner.model, "gpt-6.3-astra", "known NL alias must still route the planner model");
 }
 
 async function run() {

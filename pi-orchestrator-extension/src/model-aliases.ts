@@ -17,7 +17,7 @@
  * (bug note composable-pipeline-composed-phase-malformed-sonnet-model-id.md):
  * "claude-sonnet-4.5" (a dot, which 404s) becomes "claude-sonnet-4-5" (dashes).
  * HARD INVARIANT: it is gated to `provider === "anthropic"` so it can NEVER
- * corrupt a valid non-anthropic id such as `openai-codex/gpt-5.5`.
+ * corrupt a valid non-anthropic id such as `openai-codex/gpt-6.3-astra`.
  */
 
 /** A model route override (both sides optional; undefined means inherit). */
@@ -46,10 +46,10 @@ export function normalizeRoutingText(text: string): string {
  */
 export function modelAliasFromText(text: string): ModelRoute | undefined {
   const normalized = normalizeRoutingText(text);
-  // GPT 5.5 Fast must be checked BEFORE generic GPT 5.5 so "gpt 5.5 fast"
-  // doesn't match the broader pattern first and return gpt-5.5.
-  if (/\bgpt[-\s]*5(?:\.5)?\b.{0,20}\bfast\b|\bfast\b.{0,20}\bgpt[-\s]*5(?:\.5)?\b/.test(normalized)) return { provider: "openai-codex", model: "gpt-5.5-fast" };
-  if (/\bgpt[-\s]*5(?:\.5)?\b/.test(normalized) || /\bcodex\b/.test(normalized)) return { provider: "openai-codex", model: "gpt-5.5" };
+  if (/\bopenrouter\b|\bgpt[-\s]*[0-5](?!\d)|\bcodex-mini\b/.test(normalized)) return undefined;
+  if (/\b(?:gpt[-\s]*)?6\.3[-\s]+astra\b|\bastra[-\s]+6\.3\b/.test(normalized)) return { provider: "openai-codex", model: "gpt-6.3-astra" };
+  if (/\b(?:gpt[-\s]*)?6\.2[-\s]+sol\b|\bsol[-\s]+6\.2\b/.test(normalized)) return { provider: "openai-codex", model: "gpt-6.2-sol" };
+  if (/^codex$|^openai-codex$/.test(normalized)) return { provider: "openai-codex", model: "gpt-6.3-astra" };
   if (/\bdeepseek\b/.test(normalized) && /\bv?4\b/.test(normalized) && /\bpro\b/.test(normalized)) return { provider: "deepseek", model: "deepseek-v4-pro" };
   if (/\bdeepseek\b/.test(normalized) && /\bv?4\b/.test(normalized) && /\bflash\b/.test(normalized)) return { provider: "deepseek", model: "deepseek-v4-flash" };
   // Anthropic model aliases — prompt-based routing flexibility.
@@ -67,8 +67,8 @@ export function modelAliasFromText(text: string): ModelRoute | undefined {
  * "claude-sonnet-4.5" (a dot, which 404s) → "claude-sonnet-4-5" (valid dashes).
  *
  * HARD INVARIANT: gated to `provider === "anthropic"`. A non-anthropic route
- * (e.g. `openai-codex/gpt-5.5`, `deepseek/deepseek-v4-flash`) is returned
- * UNCHANGED — the dot in `gpt-5.5` is a valid part of that id and must never be
+ * (e.g. `openai-codex/gpt-6.3-astra`, `deepseek/deepseek-v4-flash`) is returned
+ * UNCHANGED — the dot in `gpt-6.3-astra` is a valid part of that id and must never be
  * altered. An undefined route (inherit) is returned unchanged.
  */
 export function normalizeAnthropicModelId<T extends ModelRoute | undefined>(route: T): T {

@@ -124,32 +124,32 @@ async function testRunUsesRoleDefaultsAndPasses() {
     assert.deepEqual(
       routedCalls.slice(0, 2).sort((a, b) => `${a[1]}/${a[2]}`.localeCompare(`${b[1]}/${b[2]}`)),
       [
-        ["planner", "openai-codex", "gpt-5.6-sol"],
-        ["planner", "openai-codex", "gpt-5.6-sol"],
+        ["planner", "openai-codex", "gpt-6.2-sol"],
+        ["planner", "openai-codex", "gpt-6.2-sol"],
       ],
       "first two spawns should use the planner-role default, order may vary due concurrency",
     );
     assert.deepEqual(routedCalls.slice(2), [
-      ["reviewer", "openai-codex", "gpt-5.6-sol"],
-      ["coder", "openai-codex", "gpt-5.6-sol"],
-      ["reviewer", "openai-codex", "gpt-5.5"],
+      ["reviewer", "openai-codex", "gpt-6.2-sol"],
+      ["coder", "openai-codex", "gpt-6.2-sol"],
+      ["reviewer", "openai-codex", "gpt-6.3-astra"],
     ]);
     assertNoForbiddenRoutes(calls, "default run");
 
     const details = result.details?.shapeDetails ?? result.details;
     assert.deepEqual(details.routeResolution.map(({ seat, role, provider, model }) => ({ seat, role, provider, model })), [
-      { seat: "Plan A", role: "planner", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "Plan B", role: "planner", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "synthesis", role: "planner", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "executor", role: "executor", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "verifier", role: "verifier", provider: "openai-codex", model: "gpt-5.5" },
+      { seat: "Plan A", role: "planner", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "Plan B", role: "planner", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "synthesis", role: "planner", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "executor", role: "executor", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "verifier", role: "verifier", provider: "openai-codex", model: "gpt-6.3-astra" },
     ], "every seat must appear in normalized route/preflight resolution");
     assert.deepEqual(details.routingEvidence.map(({ seat, provider, model }) => ({ seat, provider, model })), [
-      { seat: "Plan A", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "Plan B", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "synthesis", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "executor-1", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "verifier-1", provider: "openai-codex", model: "gpt-5.5" },
+      { seat: "Plan A", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "Plan B", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "synthesis", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "executor-1", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "verifier-1", provider: "openai-codex", model: "gpt-6.3-astra" },
     ], "every spawned seat must have observed routing evidence");
     assert.match(markdown, /Preflight role coverage.*Plan A=planner.*Synthesis=planner.*Executor=executor.*Verifier=verifier/);
   } finally {
@@ -178,11 +178,11 @@ async function testExplicitRoleRouteOverrides() {
         maxSubagents: 8,
         maxRetries: 1,
         plannerProvider: "openai-codex",
-        plannerModel: "gpt-5.6-sol",
+        plannerModel: "gpt-6.2-sol",
         executorProvider: "openai-codex",
-        executorModel: "gpt-5.5",
+        executorModel: "gpt-6.3-astra",
         verifierProvider: "openai-codex",
-        verifierModel: "gpt-5.5",
+        verifierModel: "gpt-6.3-astra",
       },
       undefined,
       () => {},
@@ -193,11 +193,11 @@ async function testExplicitRoleRouteOverrides() {
     const calls = fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
     assert.equal(calls.length, 5, "two planners, synthesis, executor, and verifier");
     assert.deepEqual(calls.map((call) => [call.agentName, call.provider, call.model]), [
-      ["planner", "openai-codex", "gpt-5.6-sol"],
-      ["planner", "openai-codex", "gpt-5.6-sol"],
-      ["reviewer", "openai-codex", "gpt-5.6-sol"],
-      ["coder", "openai-codex", "gpt-5.5"],
-      ["reviewer", "openai-codex", "gpt-5.5"],
+      ["planner", "openai-codex", "gpt-6.2-sol"],
+      ["planner", "openai-codex", "gpt-6.2-sol"],
+      ["reviewer", "openai-codex", "gpt-6.2-sol"],
+      ["coder", "openai-codex", "gpt-6.3-astra"],
+      ["reviewer", "openai-codex", "gpt-6.3-astra"],
     ], "every shape-owned seat must obey explicit allowed role routes");
     assertNoForbiddenRoutes(calls, "explicit override run");
   } finally {
@@ -273,21 +273,21 @@ async function testDiscoveryOnly() {
     assert.deepEqual(
       routedCalls.slice(0, 2).sort((a, b) => `${a[1]}/${a[2]}`.localeCompare(`${b[1]}/${b[2]}`)),
       [
-        ["planner", "openai-codex", "gpt-5.6-sol"],
-        ["planner", "openai-codex", "gpt-5.6-sol"],
+        ["planner", "openai-codex", "gpt-6.2-sol"],
+        ["planner", "openai-codex", "gpt-6.2-sol"],
       ],
       "first two spawns must use the planner-role default",
     );
     assert.deepEqual(
       routedCalls[2],
-      ["reviewer", "openai-codex", "gpt-5.6-sol"],
+      ["reviewer", "openai-codex", "gpt-6.2-sol"],
       "third spawn must be the synthesis reviewer on the planner-role route",
     );
     assertNoForbiddenRoutes(calls, "discovery-only run");
     assert.deepEqual(result.details.routingEvidence.map(({ seat, provider, model }) => ({ seat, provider, model })), [
-      { seat: "Plan A", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "Plan B", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "synthesis", provider: "openai-codex", model: "gpt-5.6-sol" },
+      { seat: "Plan A", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "Plan B", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "synthesis", provider: "openai-codex", model: "gpt-6.2-sol" },
     ], "discovery-only must evidence every spawned seat");
 
     const coderCalls = calls.filter((call) => call.agentName === "coder");
@@ -499,13 +499,13 @@ async function testPreflightExecutorFallbackAndSeatCoverage() {
         maxSubagents: 8,
         maxRetries: 0,
         plannerProvider: "openai-codex",
-        plannerModel: "gpt-5.6-sol",
+        plannerModel: "gpt-6.2-sol",
         executorProvider: "badprov",
         executorModel: "bad-primary",
         // No explicit fallback: the native shape contract supplies the safe
-        // openai-codex/gpt-5.5 executor fallback before shared preflight.
+        // openai-codex/gpt-6.3-astra executor fallback before shared preflight.
         verifierProvider: "openai-codex",
-        verifierModel: "gpt-5.5",
+        verifierModel: "gpt-6.3-astra",
       },
       undefined,
       (update) => updates.push(update.content?.map((part) => part.text).filter(Boolean).join("\n") || ""),
@@ -516,11 +516,11 @@ async function testPreflightExecutorFallbackAndSeatCoverage() {
     assert.equal(result.details?.shapeDetails?.status ?? result.details?.status, "pass");
     assert.ok(calls.some((call) => call.preflightFixture === "fail" && call.provider === "badprov"),
       "executor primary must be preflighted before fallback");
-    assert.ok(calls.some((call) => call.agentName === "preflight" && call.provider === "openai-codex" && call.model === "gpt-5.5"),
+    assert.ok(calls.some((call) => call.agentName === "preflight" && call.provider === "openai-codex" && call.model === "gpt-6.3-astra"),
       "executor fallback/verifier route must be preflighted");
     assert.deepEqual(workCalls.find((call) => call.agentName === "coder") &&
       [workCalls.find((call) => call.agentName === "coder").provider, workCalls.find((call) => call.agentName === "coder").model],
-      ["openai-codex", "gpt-5.5"], "executor must spawn on the healthy fallback");
+      ["openai-codex", "gpt-6.3-astra"], "executor must spawn on the healthy fallback");
     assertNoForbiddenRoutes(calls, "preflight/fallback run");
     assert.match(updates.join("\n"), /executor re-routed to fallback 1 openai-codex\/gpt-5\.5/);
     assert.match(updates.join("\n"), /Resolved dual-plan seats \(preflight roles\): Plan A=planner:openai-codex\/gpt-5\.6-sol.*executor=executor:openai-codex\/gpt-5\.5.*verifier=verifier:openai-codex\/gpt-5\.5/,
@@ -561,8 +561,8 @@ async function testSafeDefaultsArePreflighted() {
       .map((call) => `${call.provider}/${call.model}`)
       .sort();
     assert.deepEqual(preflightRoutes, [
-      "openai-codex/gpt-5.5",
-      "openai-codex/gpt-5.6-sol",
+      "openai-codex/gpt-6.3-astra",
+      "openai-codex/gpt-6.2-sol",
     ], "shared preflight must ping the exact deduplicated native routes, not profile/Pi defaults");
     const workCalls = calls.filter((call) => call.agentName !== "preflight");
     assert.equal(workCalls.length, 5);
@@ -585,11 +585,11 @@ async function testResumePreservesObservedSafeRoutes() {
     preflight: false,
     supervision: "off",
     plannerProvider: "openai-codex",
-    plannerModel: "gpt-5.6-sol",
+    plannerModel: "gpt-6.2-sol",
     executorProvider: "openai-codex",
-    executorModel: "gpt-5.6-sol",
+    executorModel: "gpt-6.2-sol",
     verifierProvider: "openai-codex",
-    verifierModel: "gpt-5.5",
+    verifierModel: "gpt-6.3-astra",
   };
   const store = runState.RunStateStore.create(
     runId,
@@ -610,9 +610,9 @@ async function testResumePreservesObservedSafeRoutes() {
     events: 1,
     toolCalls: { total: 0, mutating: 0, byTool: {} },
   });
-  store.checkpointPhase(0, "planA", checkpoint("planner", "restored Plan A", "gpt-5.6-sol"));
-  store.checkpointPhase(1, "planB", checkpoint("planner", "restored Plan B", "gpt-5.6-sol"));
-  store.checkpointPhase(2, "synthesis", checkpoint("reviewer", "restored synthesis", "gpt-5.6-sol"));
+  store.checkpointPhase(0, "planA", checkpoint("planner", "restored Plan A", "gpt-6.2-sol"));
+  store.checkpointPhase(1, "planB", checkpoint("planner", "restored Plan B", "gpt-6.2-sol"));
+  store.checkpointPhase(2, "synthesis", checkpoint("reviewer", "restored synthesis", "gpt-6.2-sol"));
 
   process.env.PI_CLI_PATH = path.join(__dirname, "fake-pi.cjs");
   process.env.FAKE_PI_LOG = logPath;
@@ -626,17 +626,17 @@ async function testResumePreservesObservedSafeRoutes() {
     );
     const calls = fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
     assert.deepEqual(calls.map((call) => [call.agentName, call.provider, call.model]), [
-      ["coder", "openai-codex", "gpt-5.6-sol"],
-      ["reviewer", "openai-codex", "gpt-5.5"],
+      ["coder", "openai-codex", "gpt-6.2-sol"],
+      ["reviewer", "openai-codex", "gpt-6.3-astra"],
     ], "resume must not respawn checkpointed planning/synthesis seats");
     assertNoForbiddenRoutes(calls, "resume run");
     const details = result.details?.shapeDetails ?? result.details;
     assert.deepEqual(details.routingEvidence.map(({ seat, provider, model }) => ({ seat, provider, model })), [
-      { seat: "Plan A", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "Plan B", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "synthesis", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "executor-1", provider: "openai-codex", model: "gpt-5.6-sol" },
-      { seat: "verifier-1", provider: "openai-codex", model: "gpt-5.5" },
+      { seat: "Plan A", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "Plan B", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "synthesis", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "executor-1", provider: "openai-codex", model: "gpt-6.2-sol" },
+      { seat: "verifier-1", provider: "openai-codex", model: "gpt-6.3-astra" },
     ], "resume evidence must include restored and newly spawned seats");
   } finally {
     delete process.env.PI_CLI_PATH;

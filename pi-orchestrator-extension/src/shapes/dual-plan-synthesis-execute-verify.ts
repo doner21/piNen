@@ -36,9 +36,9 @@ import type {
 
 // ── Shape-owned constants ─────────────────────────────────────────────────
 
-const DEFAULT_PLANNER_ROUTE = { provider: "openai-codex", model: "gpt-5.6-sol" } as const;
-const DEFAULT_EXECUTOR_ROUTE = { provider: "openai-codex", model: "gpt-5.6-sol" } as const;
-const DEFAULT_VERIFIER_ROUTE = { provider: "openai-codex", model: "gpt-5.5" } as const;
+const DEFAULT_PLANNER_ROUTE = { provider: "openai-codex", model: "gpt-6.2-sol" } as const;
+const DEFAULT_EXECUTOR_ROUTE = { provider: "openai-codex", model: "gpt-6.2-sol" } as const;
+const DEFAULT_VERIFIER_ROUTE = { provider: "openai-codex", model: "gpt-6.3-astra" } as const;
 
 const PLANNER_CONCURRENCY = 2;
 

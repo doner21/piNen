@@ -62,7 +62,7 @@ function makeRepo() {
 
 function makeContext(repo, overrides = {}) {
   const executorProvider = overrides.executorProvider ?? "openai-codex";
-  const executorModel = overrides.executorModel ?? "gpt-5.5";
+  const executorModel = overrides.executorModel ?? "gpt-6.3-astra";
   return {
     params: {
       task: overrides.task ?? "Finish the ordinary SSI musical hot-swap slice.",
@@ -334,7 +334,7 @@ async function testOneConcreteFailureGetsOneSameWriterRepairAndRetest() {
     assert.equal(writerCalls.length, 3);
     for (const call of writerCalls) {
       assert.equal(call.agentName, "writer-fixture");
-      assert.deepEqual(call.route, { provider: "openai-codex", model: "gpt-5.5" });
+      assert.deepEqual(call.route, { provider: "openai-codex", model: "gpt-6.3-astra" });
     }
     for (const call of writerCalls.filter((call) => call.phase !== "same-writer-finalize")) {
       assert.deepEqual(call.tools, ["read", "edit", "write"]);
@@ -364,7 +364,7 @@ async function testForbiddenRoutesRejectBeforeZeroSpawns() {
   try {
     for (const route of [
       { executorProvider: "deepseek", executorModel: "deepseek-v4-pro" },
-      { executorProvider: "openrouter", executorModel: "openai/gpt-5.5" },
+      { executorProvider: "openrouter", executorModel: "openai/gpt-6.3-astra" },
       { executorProvider: "openai-codex", executorModel: "gpt-4.1" },
     ]) {
       const fake = new FakeSubstrate(repo);

@@ -79,7 +79,7 @@ async function runNaturalLanguageControlsRegression() {
   // The isolated fixture has no ambient Pi default model. Give the otherwise
   // unspecified execution/review roles explicit fixture routes; the planner's
   // NL override and all production preflight/capacity/routing checks still run.
-  const fixtureRoute = { provider: "openai-codex", model: "gpt-5.5" };
+  const fixtureRoute = { provider: "openai-codex", model: "gpt-6.3-astra" };
   const { result, calls } = await executeWithFakePi(task, { params: {
     executorProvider: fixtureRoute.provider, executorModel: fixtureRoute.model,
     verifierProvider: fixtureRoute.provider, verifierModel: fixtureRoute.model,
@@ -124,7 +124,7 @@ async function runNaturalLanguageControlsRegression() {
       role: "planner",
       agentName: "planner",
       provider: "openai-codex",
-      model: "gpt-5.5",
+      model: "gpt-6.3-astra",
       essential: true,
       source: "natural_language"
     },
@@ -136,7 +136,7 @@ async function runNaturalLanguageControlsRegression() {
 
   assert.equal(plannerCalls.length, 1, "should spawn exactly one planner");
   assert.equal(plannerCalls[0].provider, "openai-codex");
-  assert.equal(plannerCalls[0].model, "gpt-5.5");
+  assert.equal(plannerCalls[0].model, "gpt-6.3-astra");
 
   // Runtime role researcher routing is not enforced in this version;
   // the planner may or may not create researcher tasks.
@@ -177,9 +177,9 @@ async function runNaturalLanguageControlsRegression() {
 async function runEssentialRoutingContractRegression() {
   const task = [
     "Fix a routing contract weakness.",
-    "Use GPT 5.5 for the planner.",
-    "Use GPT 5.5 for the executor.",
-    "Use GPT 5.5 for the verifier."
+    "Use GPT-6.3 Astra for the planner.",
+    "Use GPT-6.3 Astra for the executor.",
+    "Use GPT-6.3 Astra for the verifier."
   ].join(" ");
 
   const { result, calls } = await executeWithFakePi(task, {
@@ -198,7 +198,7 @@ async function runEssentialRoutingContractRegression() {
       role: "planner",
       agentName: "planner",
       provider: "openai-codex",
-      model: "gpt-5.5",
+      model: "gpt-6.3-astra",
       essential: true,
       source: "natural_language"
     },
@@ -206,7 +206,7 @@ async function runEssentialRoutingContractRegression() {
       role: "executor",
       agentName: "coder",
       provider: "openai-codex",
-      model: "gpt-5.5",
+      model: "gpt-6.3-astra",
       essential: true,
       source: "natural_language"
     },
@@ -214,7 +214,7 @@ async function runEssentialRoutingContractRegression() {
       role: "verifier",
       agentName: "reviewer",
       provider: "openai-codex",
-      model: "gpt-5.5",
+      model: "gpt-6.3-astra",
       essential: true,
       source: "natural_language"
     }
@@ -225,16 +225,16 @@ async function runEssentialRoutingContractRegression() {
   assert.deepEqual(
     routingEvidence.map((item) => [item.phaseRole, item.agentName, item.provider, item.model]),
     [
-      ["planner", "planner", "openai-codex", "gpt-5.5"],
-      ["executor", "coder", "openai-codex", "gpt-5.5"],
-      ["verifier", "reviewer", "openai-codex", "gpt-5.5"]
+      ["planner", "planner", "openai-codex", "gpt-6.3-astra"],
+      ["executor", "coder", "openai-codex", "gpt-6.3-astra"],
+      ["verifier", "reviewer", "openai-codex", "gpt-6.3-astra"]
     ],
   );
 
   for (const [agentName, provider, model] of [
-    ["planner", "openai-codex", "gpt-5.5"],
-    ["coder", "openai-codex", "gpt-5.5"],
-    ["reviewer", "openai-codex", "gpt-5.5"]
+    ["planner", "openai-codex", "gpt-6.3-astra"],
+    ["coder", "openai-codex", "gpt-6.3-astra"],
+    ["reviewer", "openai-codex", "gpt-6.3-astra"]
   ]) {
     const matchingCall = calls.find((call) => call.agentName === agentName);
     assert.ok(matchingCall, `${agentName} should be spawned`);
@@ -247,9 +247,9 @@ async function runEssentialRoutingContractRegression() {
 async function runRoutingMismatchDeterministicFailureRegression() {
   const task = [
     "Fix a routing contract weakness.",
-    "Use GPT 5.5 for the planner.",
-    "Use GPT 5.5 for the executor.",
-    "Use GPT 5.5 for the verifier."
+    "Use GPT-6.3 Astra for the planner.",
+    "Use GPT-6.3 Astra for the executor.",
+    "Use GPT-6.3 Astra for the verifier."
   ].join(" ");
 
   const { result, calls } = await executeWithFakePi(task, {

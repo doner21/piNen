@@ -114,7 +114,7 @@ export default function headlessCoordinator(pi: ExtensionAPI) {
       requestedHelpers: Type.Optional(Type.Array(Type.Object({
         agent: Type.Union([Type.Literal("planner"), Type.Literal("coder"), Type.Literal("reviewer")]),
         provider: Type.Literal("openai-codex"), model: Type.String(), thinkingLevel: Type.Literal("high"),
-      }), { description: "L2 immutable ordered routes. Defaults: gpt-6.2-astra for planning/review, gpt-6.2-sol for writing; explicit role-correct gpt-6-astra/gpt-6.1-sol legacy routes stay exact, never automatic fallback. Sole diagnosis: [planner/Astra/HIGH]. PEV: [planner/Astra, coder/Sol, reviewer/Astra] or [coder/Sol, reviewer/Astra], all openai-codex/HIGH. Omitted means full PEV; prose never selects roles. Only explicit [coder/Sol, reviewer/Astra] plus plan at level 2 executes a supplied plan without a planner." })),
+      }), { description: "L2 immutable ordered routes. Defaults: gpt-6.3-astra for planning/review, gpt-6.2-sol for writing; explicit role-correct gpt-6-astra/gpt-6.1-sol legacy routes stay exact, never automatic fallback. Sole diagnosis: [planner/Astra/HIGH]. PEV: [planner/Astra, coder/Sol, reviewer/Astra] or [coder/Sol, reviewer/Astra], all openai-codex/HIGH. Omitted means full PEV; prose never selects roles. Only explicit [coder/Sol, reviewer/Astra] plus plan at level 2 executes a supplied plan without a planner." })),
       cwd: Type.Optional(Type.String()),
       writeSet: Type.Optional(Type.Array(Type.String())),
       evidenceRoots: Type.Optional(Type.Array(Type.String())),

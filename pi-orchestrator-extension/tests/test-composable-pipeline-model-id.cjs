@@ -108,8 +108,8 @@ function testNormalizerUnit() {
     { provider: "anthropic", model: "claude-sonnet-4-5" },
   );
   assert.deepEqual(
-    normalizeAnthropicModelId({ provider: "openai-codex", model: "gpt-5.5" }),
-    { provider: "openai-codex", model: "gpt-5.5" },
+    normalizeAnthropicModelId({ provider: "openai-codex", model: "gpt-6.3-astra" }),
+    { provider: "openai-codex", model: "gpt-6.3-astra" },
   );
   assert.deepEqual(
     resolveComposedPhaseModel({ executorRoute: { provider: "p", model: "m" } }),
@@ -123,9 +123,9 @@ async function testRuntimeAndProfileHintsCannotHijackComposedSeat() {
   });
   const synth = calls.find((call) => call.composablePhase === "synthesize");
   assert.ok(synth, "synthesize phase must spawn");
-  assert.deepEqual([synth.provider, synth.model], ["openai-codex", "gpt-5.6-sol"]);
+  assert.deepEqual([synth.provider, synth.model], ["openai-codex", "gpt-6.2-sol"]);
   assert.deepEqual(result.details.selectedRoutes.planner,
-    { provider: "openai-codex", model: "gpt-5.6-sol" });
+    { provider: "openai-codex", model: "gpt-6.2-sol" });
   assert.equal(result.details.routingEvidence.length, 1, "every work seat must have route evidence");
   assert.ok(calls.every((call) => !/deepseek|openrouter/i.test(`${call.provider}/${call.model}`)),
     "no forbidden route may spawn");
@@ -133,10 +133,10 @@ async function testRuntimeAndProfileHintsCannotHijackComposedSeat() {
 
 async function testExplicitAllowedPlannerRouteReachesComposedSeat() {
   const { calls } = await driveComposable({}, {
-    plannerProvider: "openai-codex", plannerModel: "gpt-5.6-sol",
+    plannerProvider: "openai-codex", plannerModel: "gpt-6.2-sol",
   });
   const synth = calls.find((call) => call.composablePhase === "synthesize");
-  assert.deepEqual([synth.provider, synth.model], ["openai-codex", "gpt-5.6-sol"]);
+  assert.deepEqual([synth.provider, synth.model], ["openai-codex", "gpt-6.2-sol"]);
 }
 
 async function testForbiddenExplicitRoutesFailBeforeSpawn() {
@@ -167,11 +167,11 @@ async function testPlannerRoutePlaceholdersCannotOverrideExecutor() {
   try {
     const { calls } = await driveComposable({}, {
       task: "Plan and execute a tiny validation task.",
-      executorProvider: "openai-codex", executorModel: "gpt-5.6-sol",
+      executorProvider: "openai-codex", executorModel: "gpt-6.2-sol",
     });
     const executor = calls.find((call) => call.composablePhase === "execute");
     assert.ok(executor);
-    assert.deepEqual([executor.provider, executor.model], ["openai-codex", "gpt-5.6-sol"]);
+    assert.deepEqual([executor.provider, executor.model], ["openai-codex", "gpt-6.2-sol"]);
     assert.ok(calls.every((call) => call.provider !== "default" && call.model !== "default"));
   } finally {
     delete process.env.FAKE_PI_COMPOSABLE_PLAN_DEFAULT_ROUTE;
@@ -185,7 +185,7 @@ async function testPlannerRoutePlaceholdersCannotOverrideExecutor() {
   await testForbiddenExplicitRoutesFailBeforeSpawn();
   await testTopLevelForbiddenRouteMakesZeroSpawns();
   await testPlannerRoutePlaceholdersCannotOverrideExecutor();
-  console.log("PASS composable-pipeline-model-id: role-safe defaults/overrides, profile-hint isolation, gpt-5.5 preservation, forbidden-route rejection, and planner placeholder isolation");
+  console.log("PASS composable-pipeline-model-id: role-safe defaults/overrides, profile-hint isolation, gpt-6.3-astra preservation, forbidden-route rejection, and planner placeholder isolation");
 })().catch((error) => {
   console.error("test-composable-pipeline-model-id: FAIL");
   console.error(error);

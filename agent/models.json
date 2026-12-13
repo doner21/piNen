@@ -3,6 +3,18 @@
     "openai-codex": {
       "models": [
         {
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
+          "api": "openai-codex-responses",
+          "baseUrl": "https://chatgpt.com/backend-api",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": {"input": 8, "output": 40, "cacheRead": 0.4, "cacheWrite": 0},
+          "contextWindow": 272000,
+          "maxTokens": 128000,
+          "thinkingLevelMap": {"off": null, "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+        },
+        {
           "id": "gpt-6.2-astra",
           "name": "GPT-6.2 Astra",
           "api": "openai-codex-responses",
@@ -26,6 +38,20 @@
           "contextWindow": 272000,
           "maxTokens": 128000,
           "thinkingLevelMap": {"off": null, "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+          "compat": {"supportsOpenAIGrammarTools": true, "supportsAdditionalTools": true, "supportsToolSearch": true, "supportsMidConvoSystemMessages": true}
+        },
+        {
+          "id": "gpt-6.1-sol",
+          "name": "GPT-6.1 Sol",
+          "api": "openai-codex-responses",
+          "baseUrl": "https://chatgpt.com/backend-api",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5, "tiers": [{"inputTokensAbove": 272000, "input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5}]},
+          "contextWindow": 500000,
+          "maxTokens": 128000,
+          "thinkingLevelMap": {"off": null, "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+          "inputLimits": {"images": {"resize": {"maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80}}},
           "compat": {"supportsOpenAIGrammarTools": true, "supportsAdditionalTools": true, "supportsToolSearch": true, "supportsMidConvoSystemMessages": true}
         },
         {
@@ -132,22 +158,6 @@
         }
       ],
       "type": "openai"
-    },
-    "openrouter": {
-      "api": "openai-completions",
-      "authHeader": true,
-      "baseUrl": "https://openrouter.ai/api/v1",
-      "apiKey": "!powershell -Command \"[Environment]::GetEnvironmentVariable('OPENROUTER_API_KEY', 'User')\"",
-      "models": [
-        {
-          "id": "z-ai/glm-5.2",
-          "name": "GLM 5.2 (OpenRouter)",
-          "contextWindow": 1000000,
-          "maxTokens": 4096,
-          "input": ["text"],
-          "reasoning": true
-        }
-      ]
     },
     "ollama": {
       "api": "openai-completions",

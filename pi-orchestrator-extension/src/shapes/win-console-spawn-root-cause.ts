@@ -7,7 +7,7 @@
  *
  * This shape routes execution-level work to DeepSeek V4 Pro (fast, code-level
  * investigation) and higher-level planning/verification/root-cause reasoning
- * to more intelligent models such as GPT-5.5.
+ * to more intelligent models such as GPT-6.3 Astra.
  *
  * Finite phases:
  *   a. intake-boundary-plan — planner role maps boundaries, hypotheses,
@@ -57,11 +57,11 @@ const MAX_FINAL_CHARS = 24_000;
 const MAX_DETAIL_CHARS = 5_000;
 
 const DEFAULT_PLANNER_PROVIDER = "openai-codex";
-const DEFAULT_PLANNER_MODEL = "gpt-5.5";
+const DEFAULT_PLANNER_MODEL = "gpt-6.3-astra";
 const DEFAULT_EXECUTOR_PROVIDER = "deepseek";
 const DEFAULT_EXECUTOR_MODEL = "deepseek-v4-pro";
 const DEFAULT_VERIFIER_PROVIDER = "openai-codex";
-const DEFAULT_VERIFIER_MODEL = "gpt-5.5";
+const DEFAULT_VERIFIER_MODEL = "gpt-6.3-astra";
 
 // ── Shape export ─────────────────────────────────────────────────────────
 
@@ -69,9 +69,9 @@ export const winConsoleSpawnRootCauseShape: OrchestrationShape = {
   name: "win-console-spawn-root-cause",
   description:
     "Downstream Windows console-spawn flash root-cause investigation: " +
-    "planner maps boundaries/hypotheses/instrumentation with GPT-5.5, " +
+    "planner maps boundaries/hypotheses/instrumentation with GPT-6.3 Astra, " +
     "executor instruments and delivers candidate fix via DeepSeek V4 Pro, " +
-    "verifier falsifiably judges with GPT-5.5. Three finite phases, no " +
+    "verifier falsifiably judges with GPT-6.3 Astra. Three finite phases, no " +
     "broad rewrites.",
   execution: GENERIC_EXECUTOR_SHAPE_EXECUTION,
   run: runWinConsoleSpawnRootCause,
@@ -254,7 +254,7 @@ function buildPlannerPrompt(originalTask: string): string {
 
 Your role: intake-boundary-plan. Map boundaries, hypotheses, and an instrumentation
 plan for Windows console/terminal flash root-cause investigation. NO file edits.
-You are routed via GPT-5.5 (openai-codex) for high-level reasoning.
+You are routed via GPT-6.3 Astra (openai-codex) for high-level reasoning.
 
 ORIGINAL TASK:
 ${originalTask}
@@ -349,7 +349,7 @@ function buildVerifierPrompt(
   return `You are the VERIFIER in a win-console-spawn-root-cause investigation orchestration.
 
 Your role: falsifiable-verification-and-synthesis. You MUST independently judge
-using DIRECT EVIDENCE. You are routed via GPT-5.5 (openai-codex) for thorough
+using DIRECT EVIDENCE. You are routed via GPT-6.3 Astra (openai-codex) for thorough
 reasoning.
 
 You MUST FAIL (status="fail") if any of these conditions are true:

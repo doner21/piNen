@@ -41,8 +41,8 @@ const WRITER_TOOLS = ["read", "edit", "write"] as const;
 const MACHINE_TOOLS = ["read", "bash"] as const;
 
 const ALLOWED_EXECUTOR_ROUTES = new Set([
-  "openai-codex/gpt-5.6-sol",
-  "openai-codex/gpt-5.5",
+  "openai-codex/gpt-6.2-sol",
+  "openai-codex/gpt-6.3-astra",
   "zai/glm-5.2",
 ]);
 

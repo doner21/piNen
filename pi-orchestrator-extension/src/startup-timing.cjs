@@ -8,7 +8,7 @@ const pid = value => Number.isSafeInteger(value) && value > 0;
 const date = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3,7}Z$/.test(value) && Number.isFinite(Date.parse(value));
 const role = value => ['planner', 'writer', 'reviewer'].includes(value);
 const outcome = value => ['succeeded', 'refused'].includes(value);
-const models = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol'];
+const models = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol'];
 const fileAt = (dir, name) => path.join(dir, name);
 const physicalDirectory = dir => fs.lstatSync(dir).isDirectory() && !path.relative(dir, fs.realpathSync(dir));
 function read(dir, name, limit = 65536) {

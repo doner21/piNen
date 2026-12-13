@@ -154,13 +154,13 @@ const PHASE_LIMITS: Record<PhaseKind, number> = {
 // Deterministic role-safe defaults. Composable phases never derive a route
 // from an agent profile or an inferred runtime-role label.
 const DEFAULT_ROLE_ROUTES: Record<ComposableRole, ResolvedRoute> = {
-  planner: { provider: "openai-codex", model: "gpt-5.6-sol" },
-  executor: { provider: "openai-codex", model: "gpt-5.6-sol" },
-  verifier: { provider: "openai-codex", model: "gpt-5.5" },
+  planner: { provider: "openai-codex", model: "gpt-6.2-sol" },
+  executor: { provider: "openai-codex", model: "gpt-6.2-sol" },
+  verifier: { provider: "openai-codex", model: "gpt-6.3-astra" },
 };
 const DEFAULT_EXECUTOR_FALLBACK: ResolvedRoute = {
   provider: "openai-codex",
-  model: "gpt-5.5",
+  model: "gpt-6.3-astra",
 };
 const FORBIDDEN_ROUTE_RE = /(?:deepseek|openrouter)/i;
 
