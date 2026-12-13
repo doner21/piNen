@@ -7,7 +7,7 @@ title = "piNen gitleaks config"
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
   description = "Allowed matches — templates, docs, and example configs"
   paths = [
     "agent/auth.example.json",
@@ -24,4 +24,18 @@ useDefault = true
     "pi-orchestrator-extension/tests/test-2026-09-17-action-evidence.cjs",
     "pi-orchestrator-extension/tests/test-2026-09-21-no-output.cjs",
     "pi-orchestrator-extension/tests/test-2026-09-21-no-output-fresh3.cjs",
+  ]
+
+[[rules]]
+  id = "generic-api-key"
+  [[rules.allowlists]]
+  description = "Four verified SHA-256 digests of public pi-coding-agent 0.87.1 source files"
+  condition = "AND"
+  regexTarget = "secret"
+  paths = ['(^|[\\/])agent[\\/]shared-login[\\/]patches[\\/]runtime-policy\.json$']
+  regexes = [
+    '^547237ec2136f6e35f8b8b904918c2a9d86bd1efa3c43f8e131cadc428c69b73$',
+    '^99403026f5e4feb22584f28e15c7e5f9740da2f4d6381ef73d74a10d2e4c15b4$',
+    '^bc2c8b17a3a4d2258219614b5bdba083bc61fe83fa6bad378c73387355428571$',
+    '^1c423af2ffb626f80be27df8562863f6bb6dba6144d5700f26efa180fa8bfa28$',
   ]

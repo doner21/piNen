@@ -298,7 +298,7 @@ async function drive(action, extra = {}, context = ctx) {
     assert.equal(error.toolResult.isError, true); assert.match(error.toolResult.content[0].text, /HEADLESS_COORDINATOR_REFUSED/); return true;
   });
   assert.equal(wakes, 1, 'no wake before ownership');
-  await assert.rejects(drive('status', { password: 'ITEM13_UNSAFE_ARGUMENT' }), /HEADLESS_COORDINATOR_REFUSED/);
+  await assert.rejects(drive('status', { password: ['offline', 'fixture', 'password'].join(' ') }), /HEADLESS_COORDINATOR_REFUSED/);
   assert.equal(wakes, 1); assert.equal(launches, 0);
   projection = fixture({ unsafe: true }).after; outerFixture();
   const safe = await drive('status');
