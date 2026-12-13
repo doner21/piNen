@@ -87,6 +87,33 @@ function scanner({ tools, env, dir }, run = command) {
   return (bytes, error = 'MODEL_LIST_GITLEAKS') => run(tools.gitleaks, ['stdin','--config',config,
     '--gitleaks-ignore-path',ignore,'--ignore-gitleaks-allow','--redact=100','--no-banner'], { cwd: dir, env, input: bytes, error });
 }
+// PC2 never publishes. Refuse copying inline credentials into its rollback files
+// without requiring a scanner or opening any credential store. This is a local
+// model-config guard, not a replacement for PC1's Gitleaks release gates.
+function checkConsumerModels(bytes) {
+  const publicDummy = /^(?:ds4|dummy|llama|local|no-key|none|not-needed|not-required|ollama)$/;
+  const envRef = /^(?:\$[A-Z][A-Z0-9_]*|\$\{[A-Z][A-Z0-9_]*\}|[A-Z][A-Z0-9_]*_API_KEY)$/;
+  let modelList;
+  try { modelList = JSON.parse(bytes); } catch { fail('CONSUMER_MODEL_LIST_JSON'); }
+  if (!modelList || typeof modelList !== 'object' || Array.isArray(modelList)) fail('CONSUMER_MODEL_LIST_JSON');
+  const pending = [modelList];
+  while (pending.length) {
+    for (const [key, value] of Object.entries(pending.pop())) {
+      const normalized = key.toLowerCase().replace(/[-_]/g, '');
+      if (normalized === 'apikey') {
+        if (typeof value !== 'string' || !(publicDummy.test(value) || envRef.test(value))) fail('CONSUMER_INLINE_AUTH');
+      } else if (/^(?:headers|auth|authorization|credential[s]?|password|secret|token|accesstoken|refreshtoken|clientsecret|cookie[s]?)$/.test(normalized) ||
+          (normalized === 'authheader' && typeof value !== 'boolean')) fail('CONSUMER_INLINE_AUTH');
+      if (normalized === 'baseurl' && typeof value === 'string') {
+        try {
+          const url = new URL(value);
+          if (url.username || url.password || url.search || url.hash) fail('CONSUMER_INLINE_AUTH');
+        } catch { fail('CONSUMER_INLINE_AUTH'); }
+      }
+      if (value && typeof value === 'object') pending.push(value);
+    }
+  }
+}
 // Use the local reviewed bytes, not executable contents from a fetched commit.
 // Require the matching Git blobs (accept conventional CRLF checkout conversion).
 function focusedGate({ dir, env, tools, git, scan, checkout = root }, run = command) {
@@ -161,12 +188,13 @@ async function runHost(config, action, { rename, run = command, sink = console.l
     emit = eventSink(state, role, action, sink);
     physicalDirectory(inbox);
     await locked(state, () => scratch(state, async dir => {
-      const scan = scanner({ tools, env, dir }, run);
+      const scan = role === 'pc1' ? scanner({ tools, env, dir }, run) : checkConsumerModels;
       const local = localModelList({ file, state, rename, check: scan });
       if (action === 'rollback') { report(local.rollback()); return; }
       const git = createGit({ dir, tools, role, env }, run);
-      const transport = publisher({ git, api: makeApi({ dir, tools, role, env }, run), state,
-        gates: focusedGate({ dir, env, tools, git, scan, checkout: config.checkout }, run) });
+      const transport = publisher({ git, state, ...(role === 'pc1' && {
+        api: makeApi({ dir, tools, role, env }, run), gates: focusedGate({ dir, env, tools, git, scan, checkout: config.checkout }, run),
+      }) });
       await nightly({ role, source: role === 'pc1' ? transport : { snapshot: transport.snapshot }, local, catalogue,
         smoke: request => smoke(request, { environment: { ...env, PI_CLI_PATH: config.cli, PI_SHARED_LOGIN_DIR: config.sharedLogin } }), emit: report });
     }));
@@ -184,7 +212,20 @@ async function runHost(config, action, { rename, run = command, sink = console.l
   }
   return exit;
 }
-function loadWindowsConfig(system = process.env) {
+function resolveInbox(home, override) {
+  if (override !== undefined) {
+    if (typeof override !== 'string' || !override) fail('HOST_INBOX_OVERRIDE');
+    try { return physicalDirectory(override); } catch { fail('HOST_INBOX_OVERRIDE'); }
+  }
+  for (const base of [home, path.join(home, 'projects')]) {
+    try { return physicalDirectory(path.join(base, 'coordinator', 'inbox')); }
+    catch (e) {
+      if (!['ENOENT','ENOTDIR'].includes(e.code) && e.message !== 'NONPHYSICAL_DIRECTORY') throw e;
+    }
+  }
+  fail('HOST_INBOX_UNAVAILABLE');
+}
+function loadWindowsConfig(system = process.env, bindInbox = () => {}) {
   if (process.platform !== 'win32' || !system.LOCALAPPDATA || !system.USERPROFILE) fail('HOST_WINDOWS_REQUIRED');
   const home = physicalDirectory(system.USERPROFILE);
   const appData = physicalDirectory(system.LOCALAPPDATA);
@@ -192,17 +233,20 @@ function loadWindowsConfig(system = process.env) {
   if (!state.startsWith(home + path.sep)) fail('HOST_STATE_NOT_USER_LOCAL');
   let x;
   try { x = JSON.parse(readRegular(path.join(state, 'config.json'))); } catch { fail('HOST_CONFIG'); }
-  const expected = ['version','role','machine','node','git','gitleaks', ...(x?.role === 'pc1' ? ['gh','cli','sharedLogin'] : [])];
+  if (x && Object.hasOwn(x, 'inbox')) bindInbox(null); // An invalid override does not route a failure to a default inbox.
+  const required = ['version','role','machine','node','git', ...(x?.role === 'pc1' ? ['gitleaks','gh','cli','sharedLogin'] : [])];
+  const allowed = [...required, 'inbox'];
   if (!x || x.version !== 1 || !['pc1','pc2'].includes(x.role) || x.machine !== os.hostname() ||
-      Object.keys(x).length !== expected.length || !expected.every(k => Object.hasOwn(x, k))) fail('HOST_CONFIG');
-  const tools = Object.fromEntries(expected.filter(k => ['node','git','gitleaks','gh'].includes(k)).map(k => [k, exe(x[k], k)]));
+      !required.every(k => Object.hasOwn(x, k)) || !Object.keys(x).every(k => allowed.includes(k))) fail('HOST_CONFIG');
+  const inbox = resolveInbox(home, x.inbox);
+  bindInbox(inbox);
+  const tools = Object.fromEntries(required.filter(k => ['node','git','gitleaks','gh'].includes(k)).map(k => [k, exe(x[k], k)]));
   if (fs.realpathSync.native(process.execPath) !== tools.node) fail('HOST_WRONG_NODE');
   if (x.role === 'pc1') {
     if (typeof x.cli !== 'string' || !path.isAbsolute(x.cli) || !fs.lstatSync(x.cli).isFile() || fs.realpathSync.native(x.cli) !== x.cli) fail('HOST_PI_CLI');
     physicalDirectory(x.sharedLogin); // Only the existing directory binding. Pi opens its own login.
   }
   const file = path.join(physicalDirectory(path.join(home,'.pi','agent')), 'models.json');
-  const inbox = physicalDirectory(path.join(home, 'coordinator', 'inbox'));
   return { role: x.role, state, tools, cli: x.cli, sharedLogin: x.sharedLogin, file, inbox, env: baseEnv(system) };
 }
 if (require.main === module) {
@@ -210,14 +254,14 @@ if (require.main === module) {
     const [mode, expectedRole, ...extra] = process.argv.slice(2);
     if (extra.length || !['--check-bindings','--nightly','--rollback'].includes(mode) ||
         (expectedRole !== undefined && (mode !== '--nightly' || !['pc1','pc2'].includes(expectedRole)))) fail('HOST_MODE');
-    let config;
+    let config, inbox;
     try {
-      config = loadWindowsConfig();
+      config = loadWindowsConfig(process.env, selected => { inbox = selected; });
       if (expectedRole !== undefined && config.role !== expectedRole) fail('HOST_ROLE_MISMATCH');
     } catch (e) {
-      if (expectedRole && process.env.USERPROFILE) {
+      if (expectedRole && process.env.USERPROFILE && inbox !== null) {
         try {
-          fileNotice(path.join(physicalDirectory(process.env.USERPROFILE), 'coordinator', 'inbox'), expectedRole, 'nightly',
+          fileNotice(inbox ?? resolveInbox(physicalDirectory(process.env.USERPROFILE)), expectedRole, 'nightly',
             [{ status: 'failed', code: safeCode(e) }]);
         } catch { console.error(JSON.stringify({ status: 'failed', code: 'FYI_WRITE_UNCONFIRMED' })); }
       }
@@ -227,4 +271,4 @@ if (require.main === module) {
     else process.exitCode = await runHost(config, mode.slice(2));
   })().catch(e => { console.error(JSON.stringify({ status: 'failed', code: safeCode(e) })); process.exitCode = 1; });
 }
-module.exports = { baseEnv, makeGit, runHost, loadWindowsConfig, fixture };
+module.exports = { baseEnv, makeGit, runHost, loadWindowsConfig, resolveInbox, fixture };
