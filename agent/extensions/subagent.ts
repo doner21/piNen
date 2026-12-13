@@ -785,14 +785,14 @@ export default function subagentExtension(pi: ExtensionAPI, diagnosticAdapter?: 
 		promptGuidelines: [
 			"Use subagent for research, planning, review, or isolated implementation tasks that should not consume the main context window.",
 			"Pass a focused task and a known agent name.",
-			"Optional: pass model / provider / thinkingLevel to override the subagent's configured model per-call (e.g. model: 'gpt-5.5', provider: 'openai-codex').",
+			"Optional: pass model / provider / thinkingLevel to override the subagent's configured model per-call (e.g. model: 'gpt-6.3-astra', provider: 'openai-codex').",
 		],
 		parameters: Type.Object({
 			agent: Type.String({ description: "The subagent name from ~/.pi/agent/agents" }),
 			task: Type.String({ description: "The delegated task for the subagent" }),
 			cwd: Type.Optional(Type.String({ description: "Optional working directory override" })),
 			allowLocalModel: Type.Optional(Type.Boolean({ description: "Set true only when you explicitly want to allow a local Ollama/Llama/Gemma model for this subagent." })),
-			model: Type.Optional(Type.String({ description: "Override model for this subagent call (e.g. gpt-5.5, deepseek-v4-pro). If omitted, the agent's configured model or the parent session model is used." })),
+			model: Type.Optional(Type.String({ description: "Override model for this subagent call (e.g. gpt-6.3-astra, deepseek-v4-pro). If omitted, the agent's configured model or the parent session model is used." })),
 			provider: Type.Optional(Type.String({ description: "Override provider for this subagent call (e.g. openai-codex, deepseek). If omitted, the agent's configured provider or the parent session provider is used." })),
 			thinkingLevel: Type.Optional(Type.String({ description: "Optional thinking level override for this subagent call." })),
 			runtime: Type.Optional(Type.Object({ cli: Type.String(), sourceRoot: Type.String(), reason: Type.String({ minLength: 1 }) })),

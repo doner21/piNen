@@ -1,6 +1,6 @@
 # Headless coordinator check-in
 
-Report the **observed** exact route, not an assumed migration: new defaults are openai-codex/gpt-6.2-astra HIGH (host/planning/review) and gpt-6.2-sol HIGH (writing). Explicit legacy gpt-6-astra/gpt-6.1-sol selections stay exact; old windows/imports do not silently switch. Failure/UNKNOWN grants no automatic fallback or replay.
+Report the **observed** exact route, not an assumed migration: new defaults are openai-codex/gpt-6.3-astra HIGH (host/planning/review) and gpt-6.2-sol HIGH (writing). Explicit legacy gpt-6-astra/gpt-6.1-sol selections stay exact; old windows/imports do not silently switch. Failure/UNKNOWN grants no automatic fallback or replay.
 
 FIRST read owner messages; URGENT first. Then explicitly replenish the existing session-fenced ten-minute wake with ONE successorInMinutes:10 backup through `headless_coordinator` action `check-in` and the owned launchId/runDir. Ordinary `status` is observation-only; ownership is validated before any check-in wake side effect. Inspect backup predecessor failure when applicable. Both primary and backup task envelopes put owner input before replenishment. Replenishment uses one existing-store locked atomic replacement; concurrent same-launch calls leave one pending wake and a failed write preserves the old wake. Do not add another scheduler or duplicate pending wake.
 

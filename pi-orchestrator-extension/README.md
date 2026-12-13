@@ -215,7 +215,7 @@ This install-time reload is not part of the ordinary workflow lifecycle. Once th
 /orchestrate pause --run-id orc-example
 /orchestrate cancel --run-id orc-example
 /orchestrate --max-subagents 24 --max-retries 2 add tests for auth
-/orchestrate --planner-model gpt-5.5 --planner-provider openai-codex --executor-model deepseek-v4-pro --executor-provider deepseek "plan with GPT 5.5, execute with DeepSeek V4"
+/orchestrate --planner-model gpt-6.3-astra --planner-provider openai-codex --executor-model deepseek-v4-pro --executor-provider deepseek "plan with GPT-6.3 Astra, execute with DeepSeek V4"
 /orchestrate --concurrency 3 --planner-agent planner --executor-agent coder --verifier-agent reviewer -- "task text that may start with dashes"
 /orchestrate --resume orc-historical-abort-survivor
 ```
@@ -508,12 +508,12 @@ one.
 - **Commit evidence (F7)**: the report exposes pre/post-execution `HEAD`
   hashes per attempt (plus a run id), so verifiers can diff reliably despite
   interleaved checkpoint auto-commits.
-- **`dual-plan-synthesis-execute-verify` paradigm**: route-specific high-stakes loop with OpenRouter GLM 5.2 + OpenAI Codex GPT 5.5 independent planners, Opus 4.8 synthesis, DeepSeek V4 Pro execution, and GPT 5.5 direct-evidence verification with bounded executor retry feedback.
+- **`dual-plan-synthesis-execute-verify` paradigm**: route-specific high-stakes loop with OpenRouter GLM 5.2 + OpenAI Codex GPT-6.3 Astra independent planners, Opus 4.8 synthesis, DeepSeek V4 Pro execution, and GPT-6.3 Astra direct-evidence verification with bounded executor retry feedback.
 - **`verify-only` paradigm (F8)**: input is an evidence checklist + paths;
   spawns verifier(s) only; output is per-check verdicts with citations; exempt
   from implementation-task heuristics. See `PARADIGMS.md`.
-- **`win-console-spawn-root-cause` paradigm**: 3-phase Windows console flash investigation. Routes execution to DeepSeek V4 Pro, higher-level reasoning to GPT-5.5. Falsifiable verifier with strict FAIL conditions: execution not DeepSeek V4 Pro, static-grep-only, lifecycle paths omitted, Windows console mechanics unaddressed, rollback missing, fix too broad.
-- **`win-lifecycle-process-trace` paradigm**: 3-phase non-invasive Windows lifecycle process-trace runbook and harness materialization. Planner (GPT-5.5) maps lifecycle boundaries, action markers, and correlation windows. Executor (DeepSeek V4 Pro) produces non-invasive diagnostic harness scripts and verification checklist. Verifier (GPT-5.5) judges harness materials: must fail if static-only, action markers/correlation windows missing, lifecycle paths omitted, rollback absent, or executor route wrong. Shape is non-invasive until a separate human-approved run — no live Pi interception, no config mutation.
+- **`win-console-spawn-root-cause` paradigm**: 3-phase Windows console flash investigation. Routes execution to DeepSeek V4 Pro, higher-level reasoning to GPT-6.3 Astra. Falsifiable verifier with strict FAIL conditions: execution not DeepSeek V4 Pro, static-grep-only, lifecycle paths omitted, Windows console mechanics unaddressed, rollback missing, fix too broad.
+- **`win-lifecycle-process-trace` paradigm**: 3-phase non-invasive Windows lifecycle process-trace runbook and harness materialization. Planner (GPT-6.3 Astra) maps lifecycle boundaries, action markers, and correlation windows. Executor (DeepSeek V4 Pro) produces non-invasive diagnostic harness scripts and verification checklist. Verifier (GPT-6.3 Astra) judges harness materials: must fail if static-only, action markers/correlation windows missing, lifecycle paths omitted, rollback absent, or executor route wrong. Shape is non-invasive until a separate human-approved run — no live Pi interception, no config mutation.
 - **`frozen-gate-fix-loop` paradigm**: bounded-fix loop for an EXISTING near-passing implementation against a FROZEN (sha256-content-locked) gate/spec document plus enumerated residual findings. Phases 1 and 3 are DETERMINISTIC (non-LLM) sha256 verifications of the frozen document before and after each executor fix — a mismatch is an automatic FAIL (freeze mismatch spawns zero LLMs; a mid-run tamper FAILs before the verifier). The executor fixes ONLY the enumerated findings (restructuring beyond scope is a verifier FAIL); an independent verifier re-checks raw artifacts with fail-closed JSON parsing; the loop retries bounded on verifier FAIL (default `maxRetries` 2). Inputs are labeled fields in the task and/or a referenced `SPEC_FILE` (spec-file pattern preferred): `FROZEN_DOC_PATH`, `FROZEN_DOC_SHA256`, `FINDINGS`, optional `SPEC_FILE`/`RUN_ID_LABEL`. Route overrides (`executorModel`/`executorProvider`, `verifierModel`/`verifierProvider`) are honored and reflected in the report `Routes:` line; resume is supported (deterministic phases re-execute; completed LLM phases restore from checkpoint). Built on the new deterministic non-LLM phase primitive (`src/deterministic-phase.ts`: `hash-file`, `verify-hash`, `freeze-record`, `manifest` — pure Node stdlib, no spawn/network/arbitrary command execution, checkpointed with a `deterministic: true` marker and a `DETERMINISTIC (no LLM)` report tag). See `PARADIGMS.md`.
 - **`evidence-audit` paradigm**: hardened re-verifier over a COMPLETED run's evidence (falsifier-grade `verify-only`). Phase 1 DETERMINISTIC `verify-hash` of the frozen gate document (mismatch ⇒ zero-spawn FAIL); Phase 2 DETERMINISTIC `manifest` (sha256 + bytes) of the declared gate-evidence files relative to `EVIDENCE_CWD` — a missing/invalid file is a zero-spawn FAIL and the checkpointed manifest IS the audit fingerprint; Phase 3 spawns exactly ONE read-only verifier (NO executor) that audits run-id binding, internal consistency, and freshness from raw artifacts with fail-closed JSON; Phase 4 DETERMINISTIC `verify-hash` confirms the frozen doc was untouched. The shape never writes into the audited tree. Inputs: `FROZEN_DOC_PATH`, `FROZEN_DOC_SHA256`, `EVIDENCE_CWD`, optional `RUN_ID_LABEL`/`AUDIT_FOCUS`/`GATE_EVIDENCE_FILES`/`SPEC_FILE`. `verifierModel`/`verifierProvider` overrides honored; resume-supported. See `PARADIGMS.md`.
 - **`independent-replication` paradigm**: two INDEPENDENT implementations of ONE frozen gate in isolated lane subdirectories, routed to (ideally) different models, compared honestly (codifies the K1/G2 two-shape pattern). DETERMINISTIC `verify-hash` before, between, and after the two lanes (tamper-proof; a mid-run tamper ⇒ FAIL at the next deterministic check with lane B not run). Each lane runs its own lane-confined executor (lane B forbidden from reading lane A) then an independent fail-closed verifier. The overall verdict is aggregated IN CODE (PASS iff both lanes PASS and all freeze checks hold); the diversity caveat is COMPUTED from the resolved lane routes ("fully disjoint" vs shared-model narrowed). Inputs: `FROZEN_DOC_PATH`, `FROZEN_DOC_SHA256`, `BASE_CWD`, optional `LANE_A_SUBDIR`/`LANE_B_SUBDIR`, optional lane-B route overrides `LANE_B_EXECUTOR_PROVIDER/MODEL` and `LANE_B_VERIFIER_PROVIDER/MODEL`; lane A uses the standard `executorModel`/`verifierModel` params. Resume-supported. See `PARADIGMS.md`.
@@ -575,15 +575,15 @@ The intake also preserves pure natural-language orchestration controls inside th
 Examples:
 
 ```text
-User: "plan with GPT 5.5, execute with DeepSeek V4, verify with GPT 5.5"
-→ LLM calls orchestrate({ task:"...", plannerModel:"gpt-5.5", plannerProvider:"openai-codex", executorModel:"deepseek-v4-pro", executorProvider:"deepseek", verifierModel:"gpt-5.5", verifierProvider:"openai-codex" })
+User: "plan with GPT-6.3 Astra, execute with DeepSeek V4, verify with GPT-6.3 Astra"
+→ LLM calls orchestrate({ task:"...", plannerModel:"gpt-6.3-astra", plannerProvider:"openai-codex", executorModel:"deepseek-v4-pro", executorProvider:"deepseek", verifierModel:"gpt-6.3-astra", verifierProvider:"openai-codex" })
 
 User: "Use max five agents, concurrency two, loop at most one attempt. Run two researchers with two different perspectives: routing pipeline and orchestration-language controls. Use DeepSeek V4 Pro for the researchers. Use PT 5.5 for the planner."
 → intake.orchestration_controls.maxSubagents = 5
 → intake.orchestration_controls.concurrency = 2
 → intake.orchestration_controls.maxAttempts = 1
 → intake.orchestration_controls.researcherCount = 2
-→ intake.routing_requirements includes researcher=deepseek/deepseek-v4-pro and planner=openai-codex/gpt-5.5 as essential natural-language requirements
+→ intake.routing_requirements includes researcher=deepseek/deepseek-v4-pro and planner=openai-codex/gpt-6.3-astra as essential natural-language requirements
 ```
 
 ## `win-console-spawn-root-cause` example
@@ -600,7 +600,7 @@ Explicit paradigm call with overrides:
   "paradigm": "win-console-spawn-root-cause",
   "executorModel": "deepseek-v4-pro",
   "executorProvider": "deepseek",
-  "plannerModel": "gpt-5.5",
+  "plannerModel": "gpt-6.3-astra",
   "plannerProvider": "openai-codex",
   "preflight": false,
   "maxSubagents": 6
@@ -621,7 +621,7 @@ Explicit paradigm call with overrides:
   "paradigm": "win-lifecycle-process-trace",
   "executorModel": "deepseek-v4-pro",
   "executorProvider": "deepseek",
-  "plannerModel": "gpt-5.5",
+  "plannerModel": "gpt-6.3-astra",
   "plannerProvider": "openai-codex",
   "preflight": false,
   "maxSubagents": 6
@@ -677,7 +677,7 @@ It runs three parallel read-only diagnoses, one synthesis, one allowlisted non-D
   "task": "<authoritative SSI task with exact serial gates and cleanup requirements>",
   "paradigm": "ssi-single-writer-exclusive-lane",
   "cwd": "C:/Users/you/ssiv2",
-  "executorModel": "gpt-5.6-sol",
+  "executorModel": "gpt-6.2-sol",
   "executorProvider": "openai-codex",
   "maxSubagents": 11,
   "maxRetries": 0
@@ -698,7 +698,7 @@ Ask Pi to use the tool, or call it from the model with parameters like:
   "plannerAgent": "planner",
   "executorAgent": "coder",
   "verifierAgent": "reviewer",
-  "plannerModel": "gpt-5.5",
+  "plannerModel": "gpt-6.3-astra",
   "plannerProvider": "openai-codex",
   "executorModel": "deepseek-v4-pro",
   "executorProvider": "deepseek",

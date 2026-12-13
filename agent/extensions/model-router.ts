@@ -12,7 +12,7 @@
  * {
  *   "allowDirectSet": true,
  *   "routes": {
- *     "planner": { "provider": "openai-codex", "model": "gpt-6.2-astra", "thinkingLevel": "high" },
+ *     "planner": { "provider": "openai-codex", "model": "gpt-6.3-astra", "thinkingLevel": "high" },
  *     "executor": { "provider": "openai-codex", "model": "gpt-6.2-sol", "thinkingLevel": "high" }
  *   }
  * }
@@ -25,7 +25,9 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createRequire } from "node:module";
-const { DEFAULTS, PUBLIC_IDS } = createRequire(import.meta.url)("./lib/model-routes.cjs");
+const require = createRequire(import.meta.url);
+const { DEFAULTS, PUBLIC_IDS } = require("./lib/model-routes.cjs");
+const { retiredModel, installModelPolicy } = require("./lib/model-policy.cjs");
 
 type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
@@ -88,7 +90,9 @@ function mergeConfig(base: RouterConfig, override: RouterConfig): RouterConfig {
 function loadConfig(cwd: string): RouterConfig {
   const globalConfig = readJson(join(getAgentDir(), "model-router.json"));
   const projectConfig = readJson(join(cwd, ".pi", "model-router.json"));
-  return mergeConfig(mergeConfig(DEFAULT_CONFIG, globalConfig), projectConfig);
+  const config = mergeConfig(mergeConfig(DEFAULT_CONFIG, globalConfig), projectConfig);
+  config.routes = Object.fromEntries(Object.entries(config.routes ?? {}).filter(([, route]) => !retiredModel(route.provider, route.model)));
+  return config;
 }
 
 function modelLabel(route: Pick<ModelRoute, "provider" | "model">): string {
@@ -106,6 +110,7 @@ function parseProviderModel(value: string): Pick<ModelRoute, "provider" | "model
 }
 
 async function applyRoute(pi: ExtensionAPI, ctx: ExtensionContext, route: ModelRoute) {
+  if (retiredModel(route.provider, route.model)) throw new Error("This model route has been retired in piNen.");
   const target = ctx.modelRegistry.find(route.provider, route.model);
   if (!target) {
     throw new Error(`Model not found: ${modelLabel(route)}`);
@@ -297,6 +302,7 @@ export default function modelRouterExtension(pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    installModelPolicy(ctx.modelRegistry);
     config = loadConfig(ctx.cwd);
     updateStatus(ctx);
   });
@@ -359,8 +365,8 @@ export default function modelRouterExtension(pi: ExtensionAPI) {
       }),
       route: Type.Optional(Type.String({ description: "Named route from model-router.json, e.g. planner, executor, verifier" })),
       provider: Type.Optional(Type.String({ description: "Provider for direct set, e.g. deepseek, openai-codex, anthropic" })),
-      model: Type.Optional(Type.String({ description: "Model id for direct set, e.g. deepseek-v4-pro. May contain slashes for providers like OpenRouter." })),
-      query: Type.Optional(Type.String({ description: "Optional search text for action=models, e.g. claude, deepseek, gpt-5" })),
+      model: Type.Optional(Type.String({ description: "Model id for direct set, e.g. deepseek-v4-pro. Use the exact ID from the available-model list." })),
+      query: Type.Optional(Type.String({ description: "Optional search text for action=models, e.g. claude, deepseek, gpt-6" })),
       thinkingLevel: Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, {
         description: "Optional thinking level override for this switch",
       })),

@@ -1,0 +1,7 @@
+# piNen model catalog policy
+
+Fresh piNen sessions use Codex `gpt-6.3-astra` at HIGH for planning and review, and `gpt-6.2-sol` for implementation. The bundled `models.json` declares the exact Codex model and its conservative 272,000-token Codex context. The declaration uses the existing Codex login, not an API key, a new endpoint, or a new login flow. The model ID and subscription rollout are described in [OpenAI’s Codex notes](https://developers.openai.com/codex/whats-new/gpt-63-astra).
+
+With the shipped model-router extension loaded, Pi's `/model` availability snapshot, registry lookups and named/direct routes exclude OpenRouter and pre-6 GPT model IDs. This does not uninstall third-party providers from upstream Pi or delete stored credentials. The upstream `pi --list-models` early-exit diagnostic does not run session-start handlers, so it is not a test of the piNen picker filter. Model scope settings and fallback route configs are separate from the provider catalog.
+
+Run `node --test agent/scripts/model-policy.test.cjs` and `node agent/scripts/lean-checks.test.cjs` from the repo root. On an installed test PC, start a fresh normal Pi, open `/model`, select the exact `openai-codex/gpt-6.3-astra` entry and send a one-line prompt. Confirm OpenRouter and GPT 5.x / 4.x are absent and previously configured local/direct providers are still offered when available. Existing windows can finish on the models they started with.

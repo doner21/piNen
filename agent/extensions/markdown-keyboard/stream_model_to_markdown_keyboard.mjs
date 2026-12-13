@@ -17,7 +17,7 @@ const disabledCharacters = new Set(capabilities.disabledCharacters || []);
 const QUEUE = process.env.MARKDOWN_KEYBOARD_QUEUE || path.join(ROOT, "markdown-stream.queue");
 const STREAM_LOG = process.env.MARKDOWN_KEYBOARD_STREAM_LOG || path.join(ROOT, "model-stream.log");
 const provider = process.env.MARKDOWN_KEYBOARD_PROVIDER || "openai-codex";
-const modelId = process.env.MARKDOWN_KEYBOARD_MODEL || "gpt-5.6-sol";
+const modelId = process.env.MARKDOWN_KEYBOARD_MODEL || "gpt-6.2-sol";
 const prompt = process.argv.slice(2).join(" ") || [
   "Write a compact Markdown field note demonstrating a heading, bold text, a task list, a link, a blockquote, and inline code.",
   "Keep the complete document under three hundred characters.",

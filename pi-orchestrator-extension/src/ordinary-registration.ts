@@ -671,11 +671,11 @@ const orchestrateParamsSchema = Type.Object({
   maxSubagents: Type.Optional(Type.Number({ default: DEFAULT_MAX_SUBAGENTS, minimum: 3, maximum: MAX_SUBAGENTS_LIMIT })),
   cwd: Type.Optional(Type.String({ description: "Working directory for spawned Pi subprocesses." })),
   allowLocalModel: Type.Optional(Type.Boolean({ default: false })),
-  plannerModel: Type.Optional(Type.String({ description: "Override model for the planner agent (e.g. gpt-5.5 for reasoning-heavy tasks)." })),
+  plannerModel: Type.Optional(Type.String({ description: "Override model for the planner agent (e.g. gpt-6.3-astra for reasoning-heavy tasks)." })),
   plannerProvider: Type.Optional(Type.String({ description: "Override provider for the planner agent (e.g. openai-codex)." })),
   executorModel: Type.Optional(Type.String({ description: "Override model for executor agent(s) (e.g. deepseek-v4-pro for fast code generation)." })),
   executorProvider: Type.Optional(Type.String({ description: "Override provider for executor agent(s) (e.g. deepseek)." })),
-  verifierModel: Type.Optional(Type.String({ description: "Override model for the verifier agent (e.g. gpt-5.5 for thorough review)." })),
+  verifierModel: Type.Optional(Type.String({ description: "Override model for the verifier agent (e.g. gpt-6.3-astra for thorough review)." })),
   verifierProvider: Type.Optional(Type.String({ description: "Override provider for the verifier agent (e.g. openai-codex)." })),
   paradigm: Type.Optional(Type.String({ description: `Explicitly select an orchestration paradigm/shape. Built-ins: ${ORCHESTRATION_PARADIGM_NAMES.join(", ")}. A safe kebab-case declarative workflow name discovered from a trusted user/project workflow root is also accepted immediately, without reload. When omitted, a built-in paradigm is inferred from task keywords.` })),
   hardGates: Type.Optional(Type.String({ description: 'Hard-gate mode: "strict" | "advisory" | "off". Default "advisory": text-shape heuristics are demoted to warnings, the verifier verdict gates, and only effect-based contradictions (zero observed mutations for implementation work) can force FAIL.' })),
@@ -1229,7 +1229,7 @@ export default function (pi: ExtensionAPI) {
       "Use orchestrate for bounded multi-agent task decomposition when the user asks for deterministic orchestration or planner/executor/verifier workflow.",
       "awaiting_supervisor is never completion. Call inspect with runId, audit the frozen mission/checkpoint, then choose continue, eligible terminal accept with a nonempty reason, pause, or cancel using the checkpoint's one-use approvalToken. The visible agent must not implement product work itself.",
       "Standard implementation plan-execute-verify tool runs default to supervision=visible-main. Use supervision=off only when an explicit bounded/headless compatibility run is intended.",
-      "When the user asks for different models per role (e.g. 'plan with GPT 5.5, execute with DeepSeek V4'), pass plannerModel/plannerProvider, executorModel/executorProvider, or verifierModel/verifierProvider. If the user does not specify a model for a role, omit those parameters so the subagent inherits its configured default.",
+      "When the user asks for different models per role (e.g. 'plan with GPT-6.3 Astra, execute with DeepSeek V4'), pass plannerModel/plannerProvider, executorModel/executorProvider, or verifierModel/verifierProvider. If the user does not specify a model for a role, omit those parameters so the subagent inherits its configured default.",
     ],
     parameters: orchestrateParamsSchema,
     execute: toolBoundary(pi, "orchestrate", async (_toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any) => {
@@ -5275,18 +5275,18 @@ async function runOrchestration(
   // Dual-plan owns fixed, role-safe routes, but uses the shared preflight. Put
   // those defaults on normalized params before preflight so the health checks
   // cover the exact routes the five shape seats will spawn (rather than named
-  // profile/Pi defaults). Keep gpt-5.5 as the executor's safe fallback unless
+  // profile/Pi defaults). Keep gpt-6.3-astra as the executor's safe fallback unless
   // the caller supplied a fallback chain explicitly.
   if (paradigm === "dual-plan-synthesis-execute-verify") {
     params.plannerProvider ??= "openai-codex";
-    params.plannerModel ??= "gpt-5.6-sol";
+    params.plannerModel ??= "gpt-6.2-sol";
     params.executorProvider ??= "openai-codex";
-    params.executorModel ??= "gpt-5.6-sol";
+    params.executorModel ??= "gpt-6.2-sol";
     params.verifierProvider ??= "openai-codex";
-    params.verifierModel ??= "gpt-5.5";
+    params.verifierModel ??= "gpt-6.3-astra";
     if (!params.executorFallbackProvider && !params.executorFallbackModel) {
       params.executorFallbackProvider = "openai-codex";
-      params.executorFallbackModel = "gpt-5.5";
+      params.executorFallbackModel = "gpt-6.3-astra";
     }
   }
 
@@ -8270,8 +8270,8 @@ function findModelAliases(task: string): Array<{ index: number; provider: string
     let match: RegExpExecArray | null;
     while ((match = regex.exec(normalized))) aliases.push({ index: match.index, provider, model });
   };
-  addMatches(/\b(?:openai[-\s]*)?codex\b.{0,30}\b(?:gpt|pt)[-\s]*5(?:\.5)?\b|\b(?:gpt|pt)[-\s]*5(?:\.5)?\b.{0,30}\b(?:openai[-\s]*)?codex\b|\b(?:gpt|pt)[-\s]*5\.5\b/gi, "openai-codex", "gpt-5.5");
-  addMatches(/\b(?:gpt|pt)[-\s]*5(?:\.5)?\b.{0,20}\bfast\b|\bfast\b.{0,20}\b(?:gpt|pt)[-\s]*5(?:\.5)?\b/gi, "openai-codex", "gpt-5.5-fast");
+  addMatches(/\b(?:gpt[-\s]*)?6\.3[-\s]+astra\b|\bastra[-\s]+6\.3\b/gi, "openai-codex", "gpt-6.3-astra");
+  addMatches(/\b(?:gpt[-\s]*)?6\.2[-\s]+sol\b|\bsol[-\s]+6\.2\b/gi, "openai-codex", "gpt-6.2-sol");
   addMatches(/\bdeepseek\b[^,;\n!?]{0,40}\bv?4\b[^,;\n!?]{0,20}\bpro\b|\bv?4\b[^,;\n!?]{0,20}\bpro\b[^,;\n!?]{0,40}\bdeepseek\b/gi, "deepseek", "deepseek-v4-pro");
   addMatches(/\bdeepseek\b[^,;\n!?]{0,40}\bv?4\b[^,;\n!?]{0,20}\bflash\b|\bv?4\b[^,;\n!?]{0,20}\bflash\b[^,;\n!?]{0,40}\bdeepseek\b/gi, "deepseek", "deepseek-v4-flash");
   // Anthropic model aliases — prompt-based routing flexibility.

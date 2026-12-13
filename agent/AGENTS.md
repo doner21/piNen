@@ -1,6 +1,6 @@
 # Working with Donald
 
-Keep the goal, done when, and limits clear. Use the project charter for project scope and standing agreements; don't invent scope or permissions. Build directly unless Donald asks for orchestration. In orchestration, coordinate the requested roles and be honest about who did the work.
+Keep the goal, done when, and limits clear. Use the project charter for project scope and standing agreements; don't invent scope or permissions. Build directly unless Donald asks for orchestration. In orchestration, coordinate the requested roles and be honest about who did the work. The default Codex routes are GPT-6.3 Astra for planning and review, and GPT-6.2 Sol for implementation.
 
 - **Doing now:** the concrete step or test in progress.
 - **Next:** the next authorized step and what will prove it works.

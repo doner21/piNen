@@ -103,11 +103,11 @@ function testCommittedShapeStaticRules() {
     "shape must reference deepseek-v4-pro (executor default model)",
   );
 
-  // Must contain the default model routing text for GPT-5.5.
+  // Must contain the default model routing text for GPT-6.3 Astra.
   assert.match(
     source,
-    /gpt-5.5/,
-    "shape must reference gpt-5.5 (planner/verifier default model)",
+    /gpt-6.3-astra/,
+    "shape must reference gpt-6.3-astra (planner/verifier default model)",
   );
 
   // Must reference all three phases.
@@ -120,11 +120,11 @@ function testCommittedShapeStaticRules() {
 
   // Must contain model routing defaults.
   assert.match(source, /DEFAULT_PLANNER_PROVIDER\s*=\s*"openai-codex"/);
-  assert.match(source, /DEFAULT_PLANNER_MODEL\s*=\s*"gpt-5.5"/);
+  assert.match(source, /DEFAULT_PLANNER_MODEL\s*=\s*"gpt-6.3-astra"/);
   assert.match(source, /DEFAULT_EXECUTOR_PROVIDER\s*=\s*"deepseek"/);
   assert.match(source, /DEFAULT_EXECUTOR_MODEL\s*=\s*"deepseek-v4-pro"/);
   assert.match(source, /DEFAULT_VERIFIER_PROVIDER\s*=\s*"openai-codex"/);
-  assert.match(source, /DEFAULT_VERIFIER_MODEL\s*=\s*"gpt-5.5"/);
+  assert.match(source, /DEFAULT_VERIFIER_MODEL\s*=\s*"gpt-6.3-astra"/);
 
   // Must use modelOverride when spawning.
   assert.match(source, /modelOverride/);
@@ -177,13 +177,13 @@ async function testProposeShapeWithFakePi() {
     );
     assert.equal(
       result.details.modelRouting.planner,
-      "openai-codex/gpt-5.5",
-      "planner must default to openai-codex/gpt-5.5",
+      "openai-codex/gpt-6.3-astra",
+      "planner must default to openai-codex/gpt-6.3-astra",
     );
     assert.equal(
       result.details.modelRouting.verifier,
-      "openai-codex/gpt-5.5",
-      "verifier must default to openai-codex/gpt-5.5",
+      "openai-codex/gpt-6.3-astra",
+      "verifier must default to openai-codex/gpt-6.3-astra",
     );
     assert.equal(result.details.spawnedCount, 3);
     assert.equal(result.details.spawnedCap, 6);

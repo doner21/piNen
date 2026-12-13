@@ -5,5 +5,5 @@
   "tools": "read,bash,grep,find,ls",
   "skills": [],
   "provider": "openai-codex",
-  "model": "gpt-6.2-astra"
+  "model": "gpt-6.3-astra"
 }

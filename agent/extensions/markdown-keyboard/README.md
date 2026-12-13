@@ -112,7 +112,7 @@ The completed run writes:
 - `output/rotating-letter-statistics.svg` — latest three-panel graph
 - `output/rotating-runs/<run-id>.md`, `.json`, and `.svg` — immutable per-run document/profile bundles
 
-Defaults: `openai-codex/gpt-5.6-sol`, `http://127.0.0.1:8766`, 140–170 words, and at most 80 physical corrections. `MARKDOWN_KEYBOARD_PROVIDER`, `MARKDOWN_KEYBOARD_MODEL`, `MARKDOWN_MIN_WORDS`, `MARKDOWN_MAX_WORDS`, and `MARKDOWN_MAX_CORRECTIONS` override those values.
+Defaults: `openai-codex/gpt-6.2-sol`, `http://127.0.0.1:8766`, 140–170 words, and at most 80 physical corrections. `MARKDOWN_KEYBOARD_PROVIDER`, `MARKDOWN_KEYBOARD_MODEL`, `MARKDOWN_MIN_WORDS`, `MARKDOWN_MAX_WORDS`, and `MARKDOWN_MAX_CORRECTIONS` override those values.
 
 The older fixed-letter scripts remain historical experiment fixtures; the rotating wrapper is the supported live path.
 

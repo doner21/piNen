@@ -824,7 +824,6 @@ function providerCredentialEnvironmentNames(provider: string): string[] {
   if (normalized.includes("deepseek")) return ["DEEPSEEK_API_KEY"];
   if (normalized.includes("google") || normalized.includes("gemini")) return ["GOOGLE_API_KEY", "GEMINI_API_KEY"];
   if (normalized.includes("zai") || normalized.includes("zhipu") || normalized.includes("bigmodel")) return ["ZAI_API_KEY", "ZHIPU_API_KEY"];
-  if (normalized.includes("openrouter")) return ["OPENROUTER_API_KEY"];
   if (normalized.includes("xai")) return ["XAI_API_KEY"];
   if (normalized.includes("mistral")) return ["MISTRAL_API_KEY"];
   if (normalized.includes("groq")) return ["GROQ_API_KEY"];

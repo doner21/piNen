@@ -118,7 +118,7 @@ async function testExactCanaryOrderAndDataflow() {
   assert.deepEqual(result.details.actualCardinality.map(({ kind, spawned }) => [kind, spawned]), expectedPipeline,
     "reported cardinality must equal actual initial phase spawns");
   for (const call of calls) {
-    const expected = call.composablePhase === "verify" ? "gpt-5.5" : "gpt-5.6-sol";
+    const expected = call.composablePhase === "verify" ? "gpt-6.3-astra" : "gpt-6.2-sol";
     assert.deepEqual([call.provider, call.model], ["openai-codex", expected]);
     assert.doesNotMatch(`${call.provider}/${call.model}`, /deepseek|openrouter/i);
   }
@@ -240,16 +240,16 @@ async function testRolePreflightAndExecutorFallback() {
         executorProvider: "badprov",
         executorModel: "bad-primary",
         executorFallbackProvider: "openai-codex",
-        executorFallbackModel: "gpt-5.5",
+        executorFallbackModel: "gpt-6.3-astra",
       },
     },
   );
   const workCalls = calls.filter((call) => call.composablePhase);
   assert.deepEqual(workCalls.map((call) => call.composablePhase), ["plan", "execute", "verify"]);
   const executor = workCalls.find((call) => call.composablePhase === "execute");
-  assert.deepEqual([executor.provider, executor.model], ["openai-codex", "gpt-5.5"]);
+  assert.deepEqual([executor.provider, executor.model], ["openai-codex", "gpt-6.3-astra"]);
   assert.deepEqual(result.details.selectedRoutes.executor,
-    { provider: "openai-codex", model: "gpt-5.5" });
+    { provider: "openai-codex", model: "gpt-6.3-astra" });
   assert.ok(result.details.preflightEvidence.some((item) =>
     item.role === "executor" && item.status === "failed" && !item.selected));
   assert.ok(result.details.preflightEvidence.some((item) =>

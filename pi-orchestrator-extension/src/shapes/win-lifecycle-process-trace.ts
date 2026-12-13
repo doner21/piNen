@@ -16,7 +16,7 @@
  * build on each other.
  *
  * Finite phases:
- *   a. trace-runbook-and-harness-plan — planner role (openai-codex/gpt-5.5)
+ *   a. trace-runbook-and-harness-plan — planner role (openai-codex/gpt-6.3-astra)
  *      maps lifecycle boundaries, instrumentation plan, and correlation
  *      windows. No file edits, no external process launch.
  *   b. non-invasive-harness-materialization — executor role
@@ -24,7 +24,7 @@
  *      (scripts, configs, trace instructions) and verification checklist.
  *      NON-INVASIVE: no config mutation, no live Pi interception.
  *   c. trace-evidence-verification — reviewer/verifier role
- *      (openai-codex/gpt-5.5) judges the harness materials against the
+ *      (openai-codex/gpt-6.3-astra) judges the harness materials against the
  *      verification contract. Must FAIL if evidence is static-only, lacks
  *      external process-creation logs, lacks action markers/correlation
  *      windows, omits cold/reload/new-session paths, lacks rollback/safety,
@@ -61,11 +61,11 @@ const MAX_FINAL_CHARS = 24_000;
 const MAX_DETAIL_CHARS = 5_000;
 
 const DEFAULT_PLANNER_PROVIDER = "openai-codex";
-const DEFAULT_PLANNER_MODEL = "gpt-5.5";
+const DEFAULT_PLANNER_MODEL = "gpt-6.3-astra";
 const DEFAULT_EXECUTOR_PROVIDER = "deepseek";
 const DEFAULT_EXECUTOR_MODEL = "deepseek-v4-pro";
 const DEFAULT_VERIFIER_PROVIDER = "openai-codex";
-const DEFAULT_VERIFIER_MODEL = "gpt-5.5";
+const DEFAULT_VERIFIER_MODEL = "gpt-6.3-astra";
 
 // ── Shape export ─────────────────────────────────────────────────────────
 
@@ -74,8 +74,8 @@ export const winLifecycleProcessTraceShape: OrchestrationShape = {
   description:
     "Non-invasive Windows lifecycle process-trace runbook + harness " +
     "materialization: planner maps lifecycle boundaries and correlation " +
-    "windows via GPT-5.5, executor produces non-invasive harness materials " +
-    "via DeepSeek V4 Pro, verifier judges with GPT-5.5. " +
+    "windows via GPT-6.3 Astra, executor produces non-invasive harness materials " +
+    "via DeepSeek V4 Pro, verifier judges with GPT-6.3 Astra. " +
     "Shape is non-invasive until a separate human-approved run; must not " +
     "fake evidence.",
   execution: GENERIC_EXECUTOR_SHAPE_EXECUTION,
@@ -260,7 +260,7 @@ function buildPlannerPrompt(originalTask: string): string {
 
 Your role: trace-runbook-and-harness-plan. Map lifecycle boundaries, correlation
 windows, and an instrumentation plan for Windows Pi process-creation tracing.
-NO file edits, NO external process launches. You are routed via GPT-5.5
+NO file edits, NO external process launches. You are routed via GPT-6.3 Astra
 (openai-codex) for high-level reasoning.
 
 THIS SHAPE IS NON-INVASIVE. It produces a runbook and harness plan only. A
@@ -386,7 +386,7 @@ function buildVerifierPrompt(
 
 Your role: trace-evidence-verification. You MUST independently judge using
 DIRECT EVIDENCE from BOTH the executor output AND the ORCHESTRATION EVIDENCE
-block below. You are routed via GPT-5.5 (openai-codex) for thorough reasoning.
+block below. You are routed via GPT-6.3 Astra (openai-codex) for thorough reasoning.
 
 THIS SHAPE IS NON-INVASIVE UNTIL A HUMAN-APPROVED RUN. The harness materials
 are preparation only. The verifier judges the HARNESS MATERIALS (not live
