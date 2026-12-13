@@ -8,7 +8,7 @@ const source=fs.readFileSync(fixture,'utf8'),original=process.argv.includes('--r
 process.env.PI_ORCHESTRATOR_RUNS_ROOT=path.join(root,'runs');
 const inert=()=>({unref(){}}),load=loader({}, {setTimeout:inert,clearTimeout(){},setInterval:inert,clearInterval(){}});
 const retry=load('infrastructure-retry.ts'),substrate=load('substrate.ts'),Recorder=substrate.SubagentPhaseResultRecorder;
-const secret='PRIVATE_CANARY_468',apiKey='x.'+Buffer.from(JSON.stringify({'https://api.openai.com/auth':{chatgpt_account_id:'finite-account'}})).toString('base64')+'.x';
+const secret=['synthetic', 'provider', 'diagnostic', 'sentinel'].join(' '),apiKey='x.'+Buffer.from(JSON.stringify({'https://api.openai.com/auth':{chatgpt_account_id:'finite-account'}})).toString('base64')+'.x';
 const model={id:'finite',provider:'openai-codex',baseUrl:'https://finite.invalid',compat:{},cost:{input:0,output:0,cacheRead:0,cacheWrite:0}};
 const epoch=1800000000000;
 function provider(text,initial,sessionId){
