@@ -149,4 +149,25 @@ function inspectWindowRetrySettings(bindings, { SettingsManager } = {}) {
   return { nonce, status };
  });
 }
-module.exports = { claimFreshLaunch, prepareWindowRetrySettings, inspectWindowRetrySettings };
+// The same launch directory can be used to admit a headless worker, which
+// requires retries disabled on disk. Enable backoff only in the interactive
+// session's private SettingsManager (including a handover successor).
+function createWindowSettingsManager(SettingsManager, settings) {
+ const retry = { ...settings.retry, enabled: true, maxRetries: 3, baseDelayMs: 2000,
+  maxAgentDelayMs: 8000, provider: { ...settings.retry?.provider, maxRetries: 0 } };
+ return SettingsManager.inMemory({ ...settings, retry }, { projectTrusted: false });
+}
+// Pi 0.87.1 classifies free-text errors: a reset time (e.g. 500 min) or
+// "session terminated" can otherwise win over a terminal provider diagnosis.
+// Narrow the installed classifier on this interactive instance only. Do not
+// rewrite the message, change compaction, or widen what the SDK can retry.
+function guardWindowRetry(session) {
+ const classify = session._isRetryableError;
+ if (typeof classify !== 'function') throw Error('Window retry classifier unavailable');
+ const terminal = /\b(?:401|403|unauthori[sz]ed|forbidden|authentication[ _-]+(?:failed|error|required)|invalid[ _-]+(?:api[ _-]+key|token)|(?:insufficient[ _-]+quota|quota[ _-]+(?:exceeded|exhausted)|usage[ _-]+limit[ _-]+(?:reached|exceeded)))\b/i;
+ session._isRetryableError = function(message) {
+  if (message.stopReason === 'error' && typeof message.errorMessage === 'string' && terminal.test(message.errorMessage)) return false;
+  return classify.call(this, message);
+ };
+}
+module.exports = { claimFreshLaunch, prepareWindowRetrySettings, inspectWindowRetrySettings, createWindowSettingsManager, guardWindowRetry };
