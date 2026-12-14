@@ -480,7 +480,7 @@ async function createRuntime(request, requestFile) {
   await checkRuntimeSelection();
   if (await windows.checkedDirectory(cwd) !== request.folder) throw Error('Window runtime cannot change its project.');
   await checkRuntimeSelection();
-  const settingsManager = sdk.SettingsManager.inMemory(globalSettings, { projectTrusted: false });
+  const settingsManager = require('./retry-settings.cjs').createWindowSettingsManager(sdk.SettingsManager, globalSettings);
   const resources = await rediscover();
   await checkRuntimeSelection();
   const loaderOptions = { cwd, agentDir: request.agentDir, settingsManager, extensionHostBinding,
@@ -572,7 +572,10 @@ async function createRuntime(request, requestFile) {
     scopedModels: resources.scopedModels,
     ...(cooperativeReplacement ? { cooperativeReplacement } : {}),
     ...(route ? { thinkingLevel: route.thinkingLevel } : resources.thinkingLevel !== undefined ? { thinkingLevel: resources.thinkingLevel } : {}) });
-   try { await checkRuntimeSelection(); } catch (e) { created.session.dispose(); throw e; }
+   try {
+    require('./retry-settings.cjs').guardWindowRetry(created.session);
+    await checkRuntimeSelection();
+   } catch (e) { created.session.dispose(); throw e; }
    if (!created.session.model || (exact && created.modelFallbackMessage)) { created.session.dispose(); throw Error('Usual model unavailable.'); }
    // Transactional transfers still refuse fallback/clamping before apply/input.
    const routeChanged = route && (created.session.model.provider !== route.provider || created.session.model.id !== route.id ||
