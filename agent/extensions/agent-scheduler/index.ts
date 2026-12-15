@@ -1416,9 +1416,14 @@ class SchedulerRuntime {
 			// A watchdog ahead of a model wake only re-arms the single timer. It
 			// neither supplies model coverage nor takes the delivery boundary.
 			const rec = armed.find(r => r.kind !== 'watchdog-v1'), now = Date.now();
-			if (!rec || store.schedules[rec.id] !== rec || rec.coordinatorOwner || rec.targetSessionFile !== g.file
+			if (!rec || store.schedules[rec.id] !== rec || rec.coordinatorOwner
 				|| rec.dueAt <= now || rec.dueAt > now + 300_000) return;
-			if (refresh || rec.kind || rec.recoveryOwner) {
+			const needsIncident = refresh || !!rec.kind || !!rec.recoveryOwner;
+			// An ordinary wake defaults to its origin for delivery. Cwd-only rows
+			// are not session-fenced coverage, and inspections keep their explicit target.
+			const target = needsIncident ? rec.targetSessionFile : (rec.targetSessionFile ?? rec.originSessionFile);
+			if (target !== g.file) return;
+			if (needsIncident) {
 				const incident = rec.incident;
 				if (!incident || (refresh ? !this.refreshRuns(incident).includes(run) : incident.refresh || incident.run !== run)
 					|| !this.inspectionCurrent(store, rec, g.ctx)) return;
@@ -2983,7 +2988,9 @@ class SchedulerRuntime {
 		const continuationOutputs = new Set<string>();
 		for (const entry of branch.slice(anchor + 1)) {
 			if (entry.type === 'model_change' || entry.type === 'thinking_level_change') { routeChanged = true; continue; }
-			if (entry.type === 'compaction' || entry.type === 'session_info') continue;
+			if (entry.type === 'compaction' || entry.type === 'session_info' || entry.type === 'label') continue;
+			// agent-reload appends this diagnostic with triggerTurn:false.
+			if (entry.type === 'custom_message' && entry.customType === 'session-switch-status') continue;
 			if (entry.type === 'custom_message' && entry.customType === 'context-awareness-compaction-resume') { continuation = true; continue; }
 			if (entry.type === 'message' && entry.message.role === 'system') continue;
 			if (continuation && entry.type === 'message' && (entry.message.role === 'assistant' || entry.message.role === 'toolResult')) {
