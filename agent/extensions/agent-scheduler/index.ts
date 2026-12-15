@@ -276,6 +276,7 @@ interface PendingDeliveryConfirmation {
 	incident?: ScheduleRecord['incident'];
 	sent: boolean;
 	preflight?: 'pending' | 'admitted' | 'rejected';
+	inspectionEnded?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -2464,15 +2465,15 @@ class SchedulerRuntime {
 
 	// -- timer -------------------------------------------------------------
 
-	private timerCandidates(store: SchedulerStore, ctx?: ExtensionContext, retryBusyInspection = false) {
+	private timerCandidates(store: SchedulerStore, ctx?: ExtensionContext, retryUnreservedBusy = false) {
 		const key = this.cwdKey(), now = Date.now(), canInject = this.canInjectAtBoundary(ctx);
 		if (!key) return [];
-		const wakeAt = (r: ScheduleRecord) => !canInject && r.kind === 'settle-inspection-v1' && r.dueAt <= now
+		const wakeAt = (r: ScheduleRecord) => !canInject && r.kind !== 'watchdog-v1' && r.dueAt <= now
 			? now + MIN_DELAY_MS : r.dueAt;
 		return Object.values(store.schedules)
 			.filter(r => r.status === 'pending' && scheduleMatchesSession(r, key, this.sessionFile)
 				&& !this.isSuppressed(r.dueAt) && (r.kind === 'watchdog-v1' || r.dueAt > now || canInject
-					|| (retryBusyInspection && r.kind === 'settle-inspection-v1' && !this.boundaryReserved)))
+					|| (retryUnreservedBusy && !this.boundaryReserved)))
 			.sort((a, b) => wakeAt(a) - wakeAt(b));
 	}
 
@@ -2492,9 +2493,10 @@ class SchedulerRuntime {
 		const delta = earliest.dueAt - now;
 		// Ordinary busy turns re-arm at settlement. Standalone compaction can
 		// make an otherwise open boundary busy without another agent_settled.
-		// Keep a timer for the overdue read-only inspection, not a new deadline.
+		// Retry the same overdue wake, including ordinary wakes reused as verified
+		// coverage. No claim or deadline change until the session can take input.
 		const blocked = delta <= 0 && earliest.kind !== 'watchdog-v1' && !this.canInjectAtBoundary(ctx);
-		if (blocked && (earliest.kind !== 'settle-inspection-v1' || this.boundaryReserved)) return;
+		if (blocked && this.boundaryReserved) return;
 		const delay = delta <= 0 ? (blocked ? MIN_DELAY_MS : 0) : Math.min(delta, MAX_TIMER_MS);
 		this.armedId = earliest.id;
 		const handle = setTimeout(() => {
@@ -2965,7 +2967,7 @@ class SchedulerRuntime {
 		const continuationOutputs = new Set<string>();
 		for (const entry of branch.slice(anchor + 1)) {
 			if (entry.type === 'model_change' || entry.type === 'thinking_level_change') { routeChanged = true; continue; }
-			if (entry.type === 'compaction') continue;
+			if (entry.type === 'compaction' || entry.type === 'session_info') continue;
 			if (entry.type === 'custom_message' && entry.customType === 'context-awareness-compaction-resume') { continuation = true; continue; }
 			if (entry.type === 'message' && entry.message.role === 'system') continue;
 			if (continuation && entry.type === 'message' && (entry.message.role === 'assistant' || entry.message.role === 'toolResult')) {
@@ -3111,6 +3113,17 @@ class SchedulerRuntime {
 		if (!entry || entry.type !== "message" || entry.id === this.lastAcceptedUserId) return;
 		this.lastAcceptedUserId = entry.id;
 		const text = this.messageText(entry.message);
+		const wake = this.wakeBoundary;
+		// The SDK can append a queued owner follow-up before agent_settled.
+		// Release only this inspection's tool guard, and only once its exact
+		// envelope precedes a persisted ordinary input on this branch. Keep the
+		// delivery reservation/receipt independent of tool admission.
+		if (wake?.sent && wake.envelope && wake.claimed.id.startsWith('settle-') && !wake.inspectionEnded
+			&& wake.preflight !== 'rejected' && !text.startsWith('[Agent Scheduler Wake-Up]\n')
+			&& identity.branch.some(e => e.type === 'message' && e.message.role === 'user' && this.messageText(e.message) === wake.envelope)) {
+			wake.inspectionEnded = true;
+			if (this.recoveryGuard?.claim === wake) this.recoveryGuard = undefined;
+		}
 		if (this.isTerminalInspection(ctx)) return; // status-only input never reopens work
 		const watchdogResponse = !!(await this.bridge("owned", { text }));
 		this.check(owner);
@@ -3339,7 +3352,8 @@ class SchedulerRuntime {
 	}
 
 	isTerminalInspection(ctx: ExtensionContext): boolean {
-		if (this.recoveryGuard?.terminal || [...this.pendingConfirmations.values()].some(p => p.incident?.refresh && p.sent && p.preflight !== 'rejected')) return true;
+		if (this.recoveryGuard?.terminal || [...this.pendingConfirmations.values()].some(p => p.incident?.refresh && p.sent
+			&& p.preflight !== 'rejected' && !p.inspectionEnded)) return true;
 		// On reload the accepted entry can outlive all in-memory guards, and
 		// the store may no longer be readable. A reserved inspection envelope
 		// can narrow tool admission, never grant it. Do not wait for I/O to
