@@ -13,21 +13,22 @@ async function load(){
  if(typeof host.registerTerminalObserver==='function')return [await import(pathToFileURL(p.join(sdkRoot,'dist/index.js')).href),host];
  throw Error('Use the installed piNen SDK with the terminal overlay applied');
 }
-for(const scenario of ['available','provider-sse-before-settle','provider-sse-watchdog','provider-sse-twice','provider-sse-switch-route','provider-sse-idle-switch','provider-sse-after-refresh','provider-sse-exhausted','provider-sse-exhausted-manual-compact','provider-sse-exhausted-manual-compact-overdue','provider-sse-then-refresh','provider-sse-old-route','provider-sse-last-wake-in-turn-switch','late-settle-failure','retry-success','retry-abort','refresh-refused','refresh-refused-idle-switch','refresh-refused-legacy','refresh-refused-two-requests','refresh-refused-watchdog','refresh-refused-kickoff-rejected','refresh-refused-kickoff-rejected-overlap','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-last-wake-compact-tool','scheduled-success-last-wake-then-refresh','scheduled-success-last-wake-idle-switch','scheduled-success-last-wake-watchdog','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
+for(const scenario of ['available','provider-sse-before-settle','provider-sse-watchdog','provider-sse-twice','provider-sse-switch-route','provider-sse-idle-switch','provider-sse-after-refresh','provider-sse-exhausted','provider-sse-exhausted-manual-compact','provider-sse-exhausted-manual-compact-overdue','provider-sse-then-refresh','provider-sse-old-route','provider-sse-last-wake-in-turn-switch','late-settle-failure','retry-success','retry-abort','refresh-refused','refresh-refused-idle-switch','refresh-refused-legacy','refresh-refused-two-requests','refresh-refused-watchdog','refresh-refused-kickoff-rejected','refresh-refused-kickoff-rejected-overlap','refresh-refused-kickoff-rejected-checkin-rejected','refresh-refused-kickoff-rejected-checkin-rejected-overlap','refresh-refused-after-checkin','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-last-wake-compact-tool','scheduled-success-last-wake-then-refresh','scheduled-success-last-wake-after-checkin','scheduled-success-last-wake-idle-switch','scheduled-success-last-wake-watchdog','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
  const late=scenario==='late-settle-failure',sse=scenario.startsWith('provider-sse-'), retry=sse||scenario.startsWith('retry-');
  const switchRoute=scenario==='provider-sse-switch-route', afterRefresh=scenario==='provider-sse-after-refresh';
  const inTurnSwitch=scenario.endsWith('-in-turn-switch'), rejectedKickoff=scenario.includes('-kickoff-rejected'), overlap=scenario.endsWith('-overlap');
+ const rejectedCheckin=scenario.includes('-checkin-rejected'), refreshAfter=scenario.endsWith('-after-checkin');
  const refresh=scenario.startsWith('refresh-refused'),watchdog=scenario.endsWith('-watchdog'),lastWake=scenario.startsWith('scheduled-success-last-wake')||inTurnSwitch, twice=scenario==='provider-sse-twice'||switchRoute;
  const idleSwitch=scenario.endsWith('-idle-switch'),legacy=scenario.endsWith('-legacy'),twoRequests=scenario.endsWith('-two-requests');
  const mixed=scenario.endsWith('-then-refresh'), toolCompact=scenario.endsWith('-compact-tool'), manualCompact=scenario.includes('-manual-compact'), compactOverdue=scenario.endsWith('-overdue');
  const runs=twice?2:1, incidents=runs+Number(afterRefresh)+Number(twoRequests)+Number(mixed), delays=[];
  const unavailable=scenario.startsWith('unavailable'),scheduled=scenario.startsWith('scheduled-')||inTurnSwitch,success=scenario.startsWith('scheduled-success-');
  const [sdk,host]=await load(),root=fs.realpathSync(fs.mkdtempSync(p.join(os.tmpdir(),'offline-terminal-')));let session,owner,unbind,expectQuarantine=false,disposed=false;
- const previousHome=process.env.PI_HOME;process.env.PI_HOME=root;
+ const previousHome=process.env.PI_HOME, wallNow=Date.now;process.env.PI_HOME=root;
  const refreshId='new-1-refused', secondRefreshId='new-2-another', outcomeFile=p.join(root,'agent','agent-new-session-outcomes',`${refreshId}.json`), shared=p.join(root,'agent','agent-new-session-diagnostics.json');
  const secondOutcomeFile=p.join(p.dirname(outcomeFile),`${secondRefreshId}.json`);
  let kickoffObservation;
- try{if(refresh||mixed){
+ try{if(refresh||mixed||refreshAfter){
   const {createJiti}=require(require.resolve('jiti',{paths:[sdkRoot]}));
   const {createReplacementObservation,writeDiagnostics}=await createJiti(__filename,{fsCache:false}).import('../agent-new-session/diagnostics.ts');
   const observation=createReplacementObservation(refreshId,true);
@@ -40,7 +41,7 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
    onProgress({stage:'before-switch',outcome:'cancelled',veto:{extension:'fixture/veto',handler:2}});
    onProgress({stage:'host',outcome:'cancelled',failure:{code:'veto',committed:false}});
   }
-  if(twoRequests){
+  if(twoRequests||refreshAfter){
    const observation=createReplacementObservation(secondRefreshId,true);
    observation.onProgress({stage:'host',outcome:'rejected',failure:{code:'topic-refused',committed:false}});
    assert.equal(JSON.parse(fs.readFileSync(secondOutcomeFile)).requestId,secondRefreshId);
@@ -57,6 +58,7 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
  if(toolCompact||manualCompact)manager.appendMessage({role:'user',content:[{type:'text',text:'fixture history '.repeat(200)}],timestamp:Date.now()});
  const offline=await require('./fixture-terminal-sdk.cjs')(sdkRoot,manager,root,{
   initialTool:toolCompact?'agent_compact':inTurnSwitch?'switch_fixture_model':undefined,
+  ...(rejectedCheckin?{tools:['write']}:{}),
   terminalFailures:scenario==='retry-success'?1:!success&&!late&&!refresh&&!inTurnSwitch?Infinity:0,
   stopReason:scenario==='retry-abort'?'aborted':'error', errorMessage:retry?'Codex SSE response headers timed out after 30000ms':undefined,
   ...(retry?{settingsManager:createWindowSettingsManager(sdk.SettingsManager,{cacheWarming:'off',compaction:{keepRecentTokens:1000}})}:{})});session=offline.session;
@@ -82,7 +84,7 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
  S.attachSchedulerRuntime(owner,{session});adapter.bindGeneration(grant,{id:session.sessionId,file:session.sessionFile,manager,extensionManager:view,runner,session});
  fs.writeFileSync(store,JSON.stringify({version:1,nextSeq:1,schedules:{}}));await handlers.session_start({reason:'startup'},ctx);
  const exec=params=>tool.execute('fixture',params,undefined,undefined,ctx);
- const later=await exec({action:'schedule',message:'preserved',delayMinutes:rejectedKickoff?30:9,targetSessionFile:'current'});await handlers.context({},ctx);if(!late&&(!refresh||watchdog||legacy))await exec({action:'work',workState:'active',nextTask:'fixture',worker:'none',mutation:'clear'});
+ const later=await exec({action:'schedule',message:'preserved',delayMinutes:rejectedKickoff||refreshAfter?30:9,targetSessionFile:'current'});await handlers.context({},ctx);if(!late&&(!refresh||watchdog||legacy))await exec({action:'work',workState:'active',nextTask:'fixture',worker:'none',mutation:'clear'});
  let legacyWake;
  if(legacy){
   await exec({action:'cancel',id:later.details.id});
@@ -199,7 +201,7 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
       return pending;
      });
      kickoffObservation.onProgress({stage:'host',outcome:'fulfilled'});
-     if(overlap)finishNewerPreflight=await enterPreflight(()=>session.prompt('Newer input still in preflight.'));
+     if(overlap&&!rejectedCheckin)finishNewerPreflight=await enterPreflight(()=>session.prompt('Newer input still in preflight.'));
      await rejectKickoff();
     }finally{session.modelRuntime.hasConfiguredAuth=originalHasAuth;session.modelRuntime.checkAuth=originalCheckAuth;}
     assert.equal(session.isIdle,true);assert.ok(!manager.getBranch().some(e=>e.message?.role==='user'));
@@ -351,10 +353,13 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
     assert.ok([...timers.values()].every(t=>t.ms>5000 || t.ms===250),'legacy five-second timer was replaced');
     assert.equal(captured.length,0);
    }
-   clockShift=r.dueAt-Date.now()+(compactOverdue?5000:0);
+   if(refreshAfter){
+    // The second admission needs scheduler and native readback on one clock.
+    const offset=r.dueAt-wallNow();Date.now=()=>wallNow()+offset;
+   }else clockShift=r.dueAt-Date.now()+(compactOverdue?5000:0);
    const [timerHandle,timer]=[...timers].find(([,t])=>compactOverdue?t.ms===5000:t.ms>5000);
    timers.delete(timerHandle);await timer.fn();
-   if(overlap){
+   if(overlap&&!rejectedCheckin){
     assert.equal(captured.length,0,'rejecting the older kickoff must not release a newer preflight');
     await finishNewerPreflight();finishNewerPreflight=undefined;
     for(let n=0;![...timers.values()].some(t=>t.ms===0)&&n<200;n++)await require('node:timers/promises').setTimeout(5);
@@ -380,6 +385,68 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
    assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true);
    assert.equal(await handlers.tool_call({toolName:'read',input:{}},ctx),undefined);
    offline.allowSuccess();
+   if(rejectedCheckin){
+    const runtime=session.modelRuntime,hasAuth=runtime.hasConfiguredAuth,checkAuth=runtime.checkAuth;
+    let rejectWake,restoreNewer, entered;
+    const wakeAtAuth=new Promise(resolve=>{entered=resolve;});
+    const newerAtAuth=new Promise(resolve=>{restoreNewer=resolve;});
+    let releaseNewer;
+    runtime.hasConfiguredAuth=()=>false;
+    runtime.checkAuth=()=>new Promise(resolve=>{
+     if(!rejectWake){rejectWake=()=>resolve(undefined);entered();}
+     else {releaseNewer=()=>resolve(true);restoreNewer();}
+    });
+    const newerText='Newer ordinary input.';
+    const delivery=session.sendUserMessage(captured[0],{deliverAs:'followUp'});
+    const rejected=assert.rejects(delivery,/No API key/);
+    await wakeAtAuth;
+    const newer=overlap?session.prompt(newerText):undefined;
+    try{
+     if(overlap)await newerAtAuth;
+     rejectWake();await rejected;
+     assert.equal(offline.calls(),0,'neither rejected preflight reached the provider');
+     assert.equal(manager.getBranch().filter(e=>e.message?.role==='user').length,0);
+     const readStore=()=>JSON.parse(fs.readFileSync(store,'utf8'));
+     for(let n=0;(readStore().schedules[r.id].status==='delivering'||![...timers.values()].some(t=>t.ms>5000))&&n<200;n++)
+      await require('node:timers/promises').setTimeout(5);
+     assert.equal(readStore().schedules[r.id].status,'failed','reconcile the rejected attempt without replay');
+     assert.equal(await handlers.tool_call({toolName:'write',input:{}},ctx),undefined,'the failed check-in no longer guards ordinary tools');
+     const remaining=readStore().schedules[later.details.id];assert.equal(remaining.status,'pending');
+     const [h,wake]=[...timers].find(([,t])=>t.ms>5000);timers.delete(h);
+     clockShift=remaining.dueAt-Date.now();await wake.fn();
+     if(overlap){
+      assert.equal(captured.length,1,'the newer preflight still owns its reservation at the fallback deadline');
+      releaseNewer();await newer;await handlers.agent_settled({},ctx);
+     }
+     assert.equal(captured.length,2);assert.match(captured[1],/preserved/);
+    }finally{
+     runtime.hasConfiguredAuth=hasAuth;runtime.checkAuth=checkAuth;
+     releaseNewer?.();await newer;
+    }
+    await session.sendUserMessage(captured[1],{deliverAs:'followUp'});
+    await handlers.context({},ctx);await handlers.agent_settled({},ctx);
+    assert.equal(JSON.parse(fs.readFileSync(store,'utf8')).schedules[later.details.id].status,'delivered');
+    runner.extensions.push({path:'fixture-ordinary-tool-admission',handlers:new Map([['tool_call',[e=>handlers.tool_call(e,ctx)]]]),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
+    const output=p.join(root,'ordinary-tool-admitted.txt');
+    offline.useToolOnce('write',{path:output,content:'Fixture write admitted'});
+    await session.prompt('Owner requests an ordinary write.');
+    assert.equal(fs.readFileSync(output,'utf8'),'Fixture write admitted');
+    assert.deepEqual(manager.getBranch().filter(e=>e.message?.role==='user').map(e=>e.message.content[0].text),
+     [...(overlap?[newerText]:[]),captured[1],'Owner requests an ordinary write.']);
+    // The successful ordinary fallback is separately checked for uncovered
+    // work, but the rejected inspection does not create another incident.
+    assert.equal(submits,2);assert.deepEqual(logs.map(l=>l.reason),['refresh-error']);
+    assert.equal(fallback.length+notices.length,0);
+    return;
+   }
+   let reportDuring;
+   if(refreshAfter){
+    reportDuring={run:'new-3-in-inspection',reason:'refresh-error'};
+    runner.extensions.push({path:'fixture-report-during-inspection',handlers:new Map([['context',[async()=>{
+     await unbind.notify(reportDuring);
+     assert.equal(await S.submitTerminalCheck(owner,session,reportDuring),'ineligible');
+    }]]]),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
+   }
    await session.sendUserMessage(captured[0],{deliverAs:'followUp'});
    await handlers.context({},ctx);await handlers.agent_settled({},ctx);
    const confirmed=JSON.parse(fs.readFileSync(store,'utf8'));assert.equal(confirmed.schedules[r.id].status,'delivered');assert.deepEqual(confirmed.recovery?.works,work);
@@ -388,6 +455,36 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
    assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true);assert.equal(offline.calls(),refresh?1:sse?4*runs+1+Number(inTurnSwitch):2+2*Number(toolCompact));
    if(inTurnSwitch){assert.equal(switches,1);assert.deepEqual(confirmed.recovery.works,JSON.parse(before).recovery.works);}
    assert.equal(submits,incidents);assert.equal(logs.length,incidents);assert.equal(captured.length,1);assert.equal(notices.length,0);
+   if(refreshAfter){
+    assert.ok(!Object.values(confirmed.schedules).some(s=>s.incident?.run===reportDuring.run));
+    const request={run:secondRefreshId,reason:'refresh-error'}, leaf=manager.getLeafId();
+    const {loadExtensionFromFactory}=await import(url('extensions/loader.js'));
+    let commands=0;
+    const ext=await loadExtensionFromFactory(pi=>pi.registerCommand('fixture-refresh',{description:'Report a new host refresh failure',
+     async handler(){commands++;await unbind.notify(request);}
+    }),root,sdk.createEventBus(),sdk.createExtensionRuntime(),'<inline:refresh-failure-after-settlement>');
+    runner.extensions.push(ext);
+    await session.prompt('/fixture-refresh');
+    await session.prompt('/fixture-refresh'); // Same host request is idempotent.
+    assert.equal(commands,2);assert.equal(manager.getLeafId(),leaf,'slash command appends no user turn');
+    assert.equal(submits,2,'fresh host failure reaches native admission once');assert.equal(logs.length,2);assert.equal(fallback.length+notices.length,0);
+    const after=JSON.parse(fs.readFileSync(store,'utf8'));
+    const checks=Object.values(after.schedules).filter(s=>s.status==='pending'&&s.kind==='settle-inspection-v1');
+    assert.equal(checks.length,1);const [next]=checks;
+    assert.equal(next.incident.run,secondRefreshId);assert.equal(next.incident.branchEntry,leaf);
+    assert.ok(next.dueAt>Date.now() && next.dueAt<=Date.now()+300000);
+    assert.deepEqual(await S.readTerminalCoverage(owner,session,secondRefreshId),{status:'verified',id:next.id,dueAt:next.dueAt});
+    assert.deepEqual(after.schedules[later.details.id],confirmed.schedules[later.details.id],'the prior fallback is untouched');
+    const [h,wake]=[...timers].find(([,t])=>t.ms>5000);timers.delete(h);
+    const offset=next.dueAt-wallNow();Date.now=()=>wallNow()+offset;await wake.fn();
+    assert.equal(captured.length,2);assert.ok(captured[1].includes(JSON.stringify(secondOutcomeFile)));assert.ok(!captured[1].includes(refreshId));
+    assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true);
+    await session.sendUserMessage(captured[1],{deliverAs:'followUp'});
+    await handlers.context({},ctx);await handlers.agent_settled({},ctx);
+    const final=JSON.parse(fs.readFileSync(store,'utf8'));
+    assert.equal(final.schedules[next.id].status,'delivered');assert.deepEqual(final.recovery?.works,work);
+    assert.equal(submits,2);assert.equal(captured.length,2);
+   }
    if(rejectedKickoff){
     const remaining=confirmed.schedules[later.details.id];assert.equal(remaining.status,'pending');
     const [h,wake]=[...timers].find(([,t])=>t.ms>5000);timers.delete(h);
@@ -409,5 +506,5 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
   await fallback[0]();assert.equal(reads,beforeReads);assert.equal(submits,1);assert.equal(writes,0);assert.equal(notices.length,0);assert.equal(fs.readFileSync(store,'utf8'),before);
  }
  else{assert.equal(logs[0].status,'temporary');assert.equal(fallback.length,1);await fallback[0]();await fallback[0]();assert.equal(submits,1);assert.equal(writes,0);assert.equal(notices.length,1);assert.equal(fs.readFileSync(store,'utf8'),before);expectQuarantine=true;}
- }finally{if(previousHome===undefined)delete process.env.PI_HOME;else process.env.PI_HOME=previousHome;unbind?.();if(!disposed)session?.dispose();try{if(owner){if(expectQuarantine) await assert.rejects(S.closeSchedulerHost(owner),e=>e instanceof AggregateError && e.message==='Scheduler owner cleanup unavailable' && e.errors.length===1 && e.errors[0].message==='Scheduler storage unavailable; automatic recovery disabled.');else await S.closeSchedulerHost(owner);}}finally{fs.rmSync(root,{recursive:true,force:true});}}
+ }finally{Date.now=wallNow;if(previousHome===undefined)delete process.env.PI_HOME;else process.env.PI_HOME=previousHome;unbind?.();if(!disposed)session?.dispose();try{if(owner){if(expectQuarantine) await assert.rejects(S.closeSchedulerHost(owner),e=>e instanceof AggregateError && e.message==='Scheduler owner cleanup unavailable' && e.errors.length===1 && e.errors[0].message==='Scheduler storage unavailable; automatic recovery disabled.');else await S.closeSchedulerHost(owner);}}finally{fs.rmSync(root,{recursive:true,force:true});}}
 });

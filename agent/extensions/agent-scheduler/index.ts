@@ -273,7 +273,9 @@ interface PendingDeliveryConfirmation {
 	previousOverdue?: boolean;
 	envelope?: string;
 	work?: WorkState;
+	incident?: ScheduleRecord['incident'];
 	sent: boolean;
+	preflight?: 'pending' | 'admitted' | 'rejected';
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,7 +1193,8 @@ class SchedulerRuntime {
 	 *  agent_settled instead of starting an overlapping prompt during tool work. */
 	private boundaryBlocked = false;
 	private pendingInputs = new Set<object>();
-	private get boundaryReserved(): boolean { return this.boundaryBlocked || this.pendingInputs.size !== 0; }
+	private wakeBoundary?: PendingDeliveryConfirmation;
+	private get boundaryReserved(): boolean { return this.boundaryBlocked || !!this.wakeBoundary || this.pendingInputs.size !== 0; }
 	private switchHeld: SchedulerGeneration | undefined;
 	/** Claimed records remain here until their wake user entry is observable in
 	 *  the durable session tree. Calling sendUserMessage is not confirmation. */
@@ -1204,7 +1207,7 @@ class SchedulerRuntime {
 	private inputRevision = 0;
 	private closed = false;
 
-	private recoveryGuard: { generation: number; inputRevision: number; work: WorkState; terminal?: boolean } | undefined;
+	private recoveryGuard: { generation: number; inputRevision: number; work: WorkState; terminal?: boolean; claim?: PendingDeliveryConfirmation } | undefined;
 	private finalAssistant: { stopReason?: string; errorMessage?: string } | undefined;
 	private established = new Set<string>();
 	private recoveryUnavailable = false;
@@ -1295,12 +1298,12 @@ class SchedulerRuntime {
 
 	private ensureTerminalCheck(run: string, scheduled: boolean, refresh = false): Promise<'accepted' | 'unavailable' | 'ineligible'> {
 		const g = this.participation;
-		if (!g || !this.valid(g) || this.recoveryGuard || this.switchHeld || this.isTerminalInspection(g.ctx)) return Promise.resolve('ineligible');
+		if (!g || !this.valid(g) || this.recoveryGuard || this.switchHeld || !this.terminalCheckAllowed(g.ctx, refresh)) return Promise.resolve('ineligible');
 		const ctx = g.ctx, leaf = () => ctx.sessionManager.getBranch().at(-1)?.id ?? (refresh ? 'empty' : undefined), branchEntry = leaf();
 		const key = JSON.stringify([this.generation,g.id,branchEntry,run,scheduled,refresh]);
 		if (this.terminalPending) return this.terminalPending.key === key ? this.terminalPending.result : Promise.resolve('unavailable');
 		const stable = () => this.valid(g) && !this.switchHeld && !g.uncertain && !this.firing && !this.pendingConfirmations.size && !this.recoveryGuard
-			&& !ctx.signal?.aborted && leaf() === branchEntry;
+			&& !ctx.signal?.aborted && this.terminalCheckAllowed(ctx, refresh) && leaf() === branchEntry;
 		const result = (async (): Promise<'accepted' | 'unavailable' | 'ineligible'> => {
 			const source = scheduled ? await this.track(ctx, async owner => {
 				const store = await readStoreRaw(true); this.check(owner);
@@ -1389,10 +1392,11 @@ class SchedulerRuntime {
 	// work, or consume a claim while checking whether a near-term wake exists.
 	private async readArmedCoverage(run: string, refresh = isRefreshRequestId(run) || run.startsWith('refresh-')): Promise<{id: string; dueAt: number} | undefined> {
 		const g = this.participation, timer = this.timer, id = this.armedId, revision = this.armRevision;
-		if (!g || !g.file || !timer || !id || this.isTerminalInspection(g.ctx)) return;
+		if (!g || !g.file || !timer || !id) return;
 		const branchEntry = g.ctx.sessionManager.getBranch().at(-1)?.id ?? 'empty';
 		const stable = () => this.valid(g) && !this.closed && !this.switchHeld && !g.uncertain && !this.firing
-			&& !this.pendingConfirmations.size && this.armRevision === revision && this.timer === timer && this.armedId === id;
+			&& !this.pendingConfirmations.size && this.terminalCheckAllowed(g.ctx, refresh)
+			&& this.armRevision === revision && this.timer === timer && this.armedId === id;
 		if (!stable()) return;
 		const covered = await this.track(g.ctx, async owner => {
 			const store = await readStoreRaw(true);
@@ -1502,6 +1506,7 @@ class SchedulerRuntime {
 		this.sessionFile = sessionFileOf(ctx);
 		const generation = this.generation;
 		this.pendingInputs.clear();
+		this.wakeBoundary = undefined;
 		this.boundaryBlocked = !this.contextIsIdle(ctx);
 		const startedAt = Date.now();
 		// A successful `new` is the only lifecycle event that authoritatively links
@@ -1580,6 +1585,7 @@ class SchedulerRuntime {
 			this.cwd = undefined;
 			this.sessionFile = undefined;
 			this.boundaryBlocked = false;
+			this.wakeBoundary = undefined;
 			this.pendingConfirmations.clear();
 			this.firing = undefined;
 			this.suppressOverdueDueAtOrBefore = undefined;
@@ -1606,12 +1612,18 @@ class SchedulerRuntime {
 
 	/** Ordinary input owns the next run. Do not race it with a due external wake. */
 	onInput(owner: SchedulerOwner, event: { text?: string; source?: string; onPreflightDone?: (fn: (admitted: boolean) => void) => void }, ctx: ExtensionContext): void {
-		const ownWake =
-			event.source === "extension" &&
-			[...this.pendingConfirmations.values()].some(
-				(pending) => pending.sent && pending.envelope === event.text,
-			);
-		if (ownWake) return;
+		const wake = this.wakeBoundary;
+		if (wake?.sent && event.source === 'extension' && wake.envelope === event.text) {
+			const generation = owner.generation;
+			if (event.onPreflightDone && !wake.preflight) {
+				wake.preflight = 'pending';
+				event.onPreflightDone(admitted => {
+					if (admitted) wake.preflight = 'admitted';
+					else this.rejectWakePreflight(generation, wake);
+				});
+			}
+			return;
+		}
 		const stopping = /^(?:\/?stop|\/?pause|\/?done)[.!]?$/i.test(event.text?.trim() ?? "");
 		this.settledStopRequested = stopping;
 		this.invalidateWatchdog(stopping);
@@ -1641,6 +1653,7 @@ class SchedulerRuntime {
 		const inspection = this.isTerminalInspection(ctx);
 		this.recoveryGuard = undefined;
 		this.boundaryBlocked = false;
+		if (!this.wakeBoundary?.preflight || this.wakeBoundary.preflight === 'admitted') this.wakeBoundary = undefined;
 		const generation = this.generation;
 		const inputRevision = this.inputRevision;
 		const final = this.finalAssistant;
@@ -2288,6 +2301,33 @@ class SchedulerRuntime {
 		}
 	}
 
+	private rejectWakePreflight(g: SchedulerGeneration, wake: PendingDeliveryConfirmation): void {
+		const { id } = wake.claimed, ctx = g.ctx;
+		if (!this.valid(g) || this.closed || this.pendingConfirmations.get(id) !== wake || wake.preflight !== 'pending') return;
+		// The SDK did not start this run. Stop guarding tools immediately, but
+		// keep the wake's delivery reservation through durable reconciliation.
+		wake.preflight = 'rejected';
+		if (this.recoveryGuard?.claim === wake) this.recoveryGuard = undefined;
+		void this.external('wakePreflight', ctx, async owner => {
+			// The sending operation can already be closed. Use fresh authority
+			// to terminalize only the still-matching claim, never restore it.
+			await this.persistCurrentMutation(owner, store => {
+				const rec = store.schedules[id];
+				if (this.pendingConfirmations.get(id) !== wake || !rec || rec.status !== 'delivering'
+					|| rec.claimToken !== wake.claimToken || !rec.triggeredAt || !this.matchesCurrentSession(rec)
+					|| buildWakeEnvelope(rec, rec.triggeredAt) !== wake.envelope) return;
+				rec.status = 'failed'; rec.failureReason = 'scheduled delivery rejected before run'; rec.updatedAt = Date.now();
+			});
+			if (this.pendingConfirmations.get(id) === wake) this.pendingConfirmations.delete(id);
+		}).then(() => {
+			// An overlapping input or a later admitted wake owns its own latch.
+			if (this.wakeBoundary !== wake) return;
+			this.wakeBoundary = undefined;
+			if (!this.closed && this.valid(g) && !this.boundaryReserved)
+				void this.external('wakePreflightRearm', ctx, owner => this.armTimer(owner, ctx));
+		});
+	}
+
 	private async failClaim(owner: SchedulerOwner, id: string, pending: PendingDeliveryConfirmation): Promise<void> {
 		if (pending.sent) owner.generation.uncertain = true;
 		await this.reconcileClaim(owner, id, pending, false);
@@ -2403,19 +2443,20 @@ class SchedulerRuntime {
 
 		this.check(owner);
 		const envelope = buildWakeEnvelope(claim.claimed, claim.triggeredAt!);
-		if (claim.work) this.recoveryGuard = { generation, inputRevision, work: claim.work, terminal: id.startsWith('settle-') };
+		if (claim.work) this.recoveryGuard = { generation, inputRevision, work: claim.work, terminal: id.startsWith('settle-'), claim: pending };
 		pending.envelope = envelope;
 		pending.sent = true;
 		// Sending this wake consumes the current safe boundary. Keep all other
 		// due records pending until the resulting agent run settles.
-		this.boundaryBlocked = true;
+		this.wakeBoundary = pending;
 		try {
 			// ExtensionAPI deliberately returns void here. Do not interpret return
 			// from this fire-and-forget call as delivery acknowledgement.
 			this.pi.sendUserMessage(envelope, { deliverAs: "followUp" });
 		} catch (error) {
 			await this.failClaim(owner, id, pending);
-			this.boundaryBlocked = !this.contextIsIdle(ctx);
+			if (this.wakeBoundary === pending) this.wakeBoundary = undefined;
+			if (this.recoveryGuard?.claim === pending) this.recoveryGuard = undefined;
 			return false;
 		}
 		return true;
@@ -3290,8 +3331,15 @@ class SchedulerRuntime {
 			content: this.inspectionText(claim), details: { workId: claim.workId } }], continue: true };
 	}
 
+	private terminalCheckAllowed(ctx: ExtensionContext, refresh: boolean): boolean {
+		// A fresh host refresh failure may follow a settled inspection without
+		// appending a user entry. History still restricts tools and run reports.
+		return !this.isTerminalInspection(ctx) || (refresh && !this.recoveryGuard
+			&& !this.boundaryReserved && this.contextIsIdle(ctx) && !ctx.hasPendingMessages());
+	}
+
 	isTerminalInspection(ctx: ExtensionContext): boolean {
-		if (this.recoveryGuard?.terminal || [...this.pendingConfirmations.values()].some(p => p.incident?.refresh && p.sent)) return true;
+		if (this.recoveryGuard?.terminal || [...this.pendingConfirmations.values()].some(p => p.incident?.refresh && p.sent && p.preflight !== 'rejected')) return true;
 		// On reload the accepted entry can outlive all in-memory guards, and
 		// the store may no longer be readable. A reserved inspection envelope
 		// can narrow tool admission, never grant it. Do not wait for I/O to

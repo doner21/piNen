@@ -15,8 +15,12 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
   const latest=manager.getBranch().findLast(x=>x.type==='message' && x.message.role==='user');
   if((!latest || !leaf) && signal.reason!=='refresh-error' || !file || !id)return;
   const content=latest?.message.content,text=typeof content==='string'?content:Array.isArray(content)?content.filter(x=>x.type==='text').map(x=>x.text).join('\n'):'';
-  if(/^\[Agent Scheduler Wake-Up\]\r?\nSchedule: #settle-/.test(text))return;
-  const isCurrent=()=>!closed && currentSession()===session && session.sessionManager===manager && session.extensionRunner===runner &&
+  const fromInspection=/^\[Agent Scheduler Wake-Up\]\r?\nSchedule: #settle-/.test(text);
+  // A host-reported refresh refusal can follow an inspection without adding
+  // a user entry (SDK slash commands). Reports from inspection runs stay inert.
+  const allowed=()=>!fromInspection || (signal.reason==='refresh-error' && session.isIdle===true &&
+   !session._isEmittingAgentSettled && !session.agent.hasQueuedMessages());
+  const isCurrent=()=>allowed() && !closed && currentSession()===session && session.sessionManager===manager && session.extensionRunner===runner &&
    runner.participationGeneration===generation && session.sessionId===id && session.sessionFile===file && manager.getLeafId()===leaf && session.model===model && session.thinkingLevel===thinking;
   if(!isCurrent())return;
   if(signal.reason==='uncovered-work'){
