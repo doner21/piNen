@@ -289,7 +289,9 @@ async function submitTerminalCheck(owner, session, outcome) {
   validateFactory(row, view);
   if (typeof row.settleReceiver !== 'function') return 'not-written';
   dispatched=true;
-  const result = await row.settleReceiver(Object.freeze({run:outcome.run, reason:outcome.reason}));
+  const {run,reason}=outcome;
+  const startedByCustomMessage=outcome.startedByCustomMessage===true && (reason==='provider-error' || reason==='settle-error');
+  const result = await row.settleReceiver(Object.freeze({run,reason,...(startedByCustomMessage ? {startedByCustomMessage:true} : {})}));
   validateFactory(row,view);
   return result === 'accepted' || result === 'ineligible' ? result : 'unknown'; // Not a storage receipt.
  } catch { return dispatched ? 'unknown' : 'ineligible'; }

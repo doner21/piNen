@@ -22,6 +22,9 @@ export function beginTerminalObservation(session, messages) {
  const runner=session.extensionRunner, manager=session.sessionManager, generation=runner.participationGeneration;
  const id=session.sessionId, file=session.sessionFile;
  const anchor=manager.getLeafId();
+ // The SDK passes a single custom message only when it starts a separate
+ // run. A queued or passively appended receipt cannot reclassify that run.
+ const startedByCustomMessage=messages?.role==='custom';
  // A successful turn is only a candidate for a store check. Match this run's
  // single text input to a new user entry, never a historical branch message.
  const users=Array.isArray(messages)?messages.filter(m=>m?.role==='user'):[];
@@ -47,7 +50,7 @@ export function beginTerminalObservation(session, messages) {
    const m=entered[0].message, c=m.content;
    if(m.timestamp!==inputTime || !Array.isArray(c) || c.length!==1 || c[0]?.type!=='text' || c[0].text!==text) return;
   }
-  runner.assertActive(); await row.notify(Object.freeze({run,reason}));
+  runner.assertActive(); await row.notify(Object.freeze({run,reason,...(startedByCustomMessage ? {startedByCustomMessage:true} : {})}));
  };
 }
 `;

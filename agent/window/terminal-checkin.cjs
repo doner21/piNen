@@ -16,9 +16,10 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
   if((!latest || !leaf) && signal.reason!=='refresh-error' || !file || !id)return;
   const content=latest?.message.content,text=typeof content==='string'?content:Array.isArray(content)?content.filter(x=>x.type==='text').map(x=>x.text).join('\n'):'';
   const fromInspection=/^\[Agent Scheduler Wake-Up\]\r?\nSchedule: #settle-/.test(text);
-  // A host-reported refresh refusal can follow an inspection without adding
-  // a user entry (SDK slash commands). Reports from inspection runs stay inert.
-  const allowed=()=>!fromInspection || (signal.reason==='refresh-error' && session.isIdle===true &&
+  const customFailure=signal.startedByCustomMessage===true && (signal.reason==='provider-error' || signal.reason==='settle-error');
+  // A new custom-message run or idle slash command can follow the inspection
+  // without adding a user entry. Neither changes the inspection's tool guard.
+  const allowed=()=>!fromInspection || customFailure || (signal.reason==='refresh-error' && session.isIdle===true &&
    !session._isEmittingAgentSettled && !session.agent.hasQueuedMessages());
   const isCurrent=()=>allowed() && !closed && currentSession()===session && session.sessionManager===manager && session.extensionRunner===runner &&
    runner.participationGeneration===generation && session.sessionId===id && session.sessionFile===file && manager.getLeafId()===leaf && session.model===model && session.thinkingLevel===thinking;
@@ -52,7 +53,7 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
     }});
    const row={run:signal.run,boundary};incident=row;
    // No work authority is inferred from a host signal; native eligibility is decisive.
-   row.promise=boundary.observe({session:file,branch:leaf ?? 'empty',run:signal.run,reason:signal.reason,origin:text.startsWith('[Agent Scheduler Wake-Up]\n')?'scheduled':'ordinary',work:'none',final:true});
+   row.promise=boundary.observe({session:file,branch:leaf ?? 'empty',run:signal.run,reason:signal.reason,origin:!customFailure && text.startsWith('[Agent Scheduler Wake-Up]\n')?'scheduled':'ordinary',work:'none',final:true});
    return row.promise;
   };
   if(signal.reason!=='refresh-error')return decide();

@@ -11,7 +11,12 @@ export function createSchedulerHostAdapter(owner: object): ExtensionHostAdapter;
 export function registerSchedulerCleanup(grant: unknown, cleanup: () => Promise<void>, unavailable: () => void, hold?: (signal?: AbortSignal) => Promise<() => void>): void;
 export function bindTerminalObserverOwner(owner: object, session: object): () => void;
 export function hasTerminalObserver(grant: unknown, view: object): boolean;
-export interface SchedulerSettleSignal { readonly run: string; readonly reason: 'provider-error' | 'settle-error' | 'uncovered-work' | 'refresh-error'; }
+export interface SchedulerSettleSignal {
+ readonly run: string;
+ readonly reason: 'provider-error' | 'settle-error' | 'uncovered-work' | 'refresh-error';
+ /** The private SDK observer saw a custom message start this run. */
+ readonly startedByCustomMessage?: true;
+}
 export function registerSettleReceiver(grant: unknown, receiver: (signal: SchedulerSettleSignal) => Promise<'accepted' | 'unavailable' | 'ineligible'>, readCoverage?: (run: string) => Promise<{id:string; dueAt:number} | undefined>): void;
 export function readTerminalCoverage(owner: object, session: object, run: string): Promise<{status:'verified'; id:string; dueAt:number} | undefined>;
 export function submitTerminalCheck(owner: object, session: object, outcome: SchedulerSettleSignal): Promise<'accepted' | 'ineligible' | 'not-written' | 'unknown'>;

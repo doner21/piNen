@@ -1263,7 +1263,7 @@ class SchedulerRuntime {
 			const g = this.participation;
 			if (g) { g.known = false; g.uncertain = true; g.revision++; }
 		}, (signal?: AbortSignal) => this.holdForSwitch(signal));
-		if (capability !== undefined) storeOwner.registerSettleReceiver(capability, signal => this.ensureTerminalCheck(signal.run, signal.reason === 'uncovered-work', signal.reason === 'refresh-error'), run => this.readArmedCoverage(run));
+		if (capability !== undefined) storeOwner.registerSettleReceiver(capability, signal => this.ensureTerminalCheck(signal), run => this.readArmedCoverage(run));
 	}
 
 	private terminalPending?: { key: string; result: Promise<'accepted' | 'unavailable' | 'ineligible'> };
@@ -1297,14 +1297,17 @@ class SchedulerRuntime {
 		return JSON.stringify([work.workId,entry.id,rec.id,rec.claimToken]);
 	}
 
-	private ensureTerminalCheck(run: string, scheduled: boolean, refresh = false): Promise<'accepted' | 'unavailable' | 'ineligible'> {
+	private ensureTerminalCheck({run, reason, startedByCustomMessage}: import('./store-owner.cjs').SchedulerSettleSignal): Promise<'accepted' | 'unavailable' | 'ineligible'> {
+		const scheduled = reason === 'uncovered-work', refresh = reason === 'refresh-error';
+		const customFailure = startedByCustomMessage === true && (reason === 'provider-error' || reason === 'settle-error');
+		const allowed = (ctx: ExtensionContext) => customFailure || this.terminalCheckAllowed(ctx, refresh);
 		const g = this.participation;
-		if (!g || !this.valid(g) || this.recoveryGuard || this.switchHeld || !this.terminalCheckAllowed(g.ctx, refresh)) return Promise.resolve('ineligible');
+		if (!g || !this.valid(g) || this.recoveryGuard || this.switchHeld || !allowed(g.ctx)) return Promise.resolve('ineligible');
 		const ctx = g.ctx, leaf = () => ctx.sessionManager.getBranch().at(-1)?.id ?? (refresh ? 'empty' : undefined), branchEntry = leaf();
-		const key = JSON.stringify([this.generation,g.id,branchEntry,run,scheduled,refresh]);
+		const key = JSON.stringify([this.generation,g.id,branchEntry,run,reason,customFailure]);
 		if (this.terminalPending) return this.terminalPending.key === key ? this.terminalPending.result : Promise.resolve('unavailable');
 		const stable = () => this.valid(g) && !this.switchHeld && !g.uncertain && !this.firing && !this.pendingConfirmations.size && !this.recoveryGuard
-			&& !ctx.signal?.aborted && this.terminalCheckAllowed(ctx, refresh) && leaf() === branchEntry;
+			&& !ctx.signal?.aborted && allowed(ctx) && leaf() === branchEntry;
 		const result = (async (): Promise<'accepted' | 'unavailable' | 'ineligible'> => {
 			const source = scheduled ? await this.track(ctx, async owner => {
 				const store = await readStoreRaw(true); this.check(owner);
@@ -1395,8 +1398,10 @@ class SchedulerRuntime {
 		const g = this.participation, timer = this.timer, id = this.armedId, revision = this.armRevision;
 		if (!g || !g.file || !timer || !id) return;
 		const branchEntry = g.ctx.sessionManager.getBranch().at(-1)?.id ?? 'empty';
+		// Run admission is separate: readback can verify an armed incident on
+		// this branch even if the latest user entry was an earlier check-in.
 		const stable = () => this.valid(g) && !this.closed && !this.switchHeld && !g.uncertain && !this.firing
-			&& !this.pendingConfirmations.size && this.terminalCheckAllowed(g.ctx, refresh)
+			&& !this.pendingConfirmations.size && !this.recoveryGuard && (!refresh || this.terminalCheckAllowed(g.ctx, true))
 			&& this.armRevision === revision && this.timer === timer && this.armedId === id;
 		if (!stable()) return;
 		const covered = await this.track(g.ctx, async owner => {
