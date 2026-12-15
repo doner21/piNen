@@ -46,10 +46,82 @@ function fmt(u: { tokens: number | null; contextWindow: number; percent: number 
   }
   const remaining = Math.max(0, win - u.tokens);
   const remPct = (100 - u.percent).toFixed(1);
-  return `Context: ${u.percent.toFixed(1)}% used (${u.tokens.toLocaleString()}/${winK} tokens). ~${remaining.toLocaleString()} tokens (${remPct}%) remain before the window is full; auto-compaction reserves ~16k.`;
+  return `Context: ${u.percent.toFixed(1)}% used (${u.tokens.toLocaleString()}/${winK} tokens). ~${remaining.toLocaleString()} tokens (${remPct}%) remain before the window is full.`;
 }
 
 export default function contextAwareness(pi: ExtensionAPI) {
+  // Tool calls cannot await compaction: the SDK must finish the tool turn first.
+  type ResumeMessage = { customType: string; content: string; display: boolean };
+  type ResumeAdmission = { status: () => 'settling' | 'ready' | 'stale'; bind: (message: ResumeMessage) => boolean };
+  let pending: { ctx: any; summary?: string; admission?: ResumeAdmission; awaitingSettlement?: boolean; failedAttempt?: boolean } | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let retired = false;
+  const latestSummary = (ctx: any) => ctx.sessionManager.getBranch().findLast((entry: any) => entry.type === 'compaction')?.id;
+  const clear = () => { if (timer) clearTimeout(timer); timer = undefined; pending = undefined; };
+  const drain = () => {
+    if (!pending || timer) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      const request = pending;
+      if (!request || retired) return;
+      const { ctx } = request;
+      try {
+        if (request.awaitingSettlement) return; // agent_settled will wake the queue
+        if (!ctx.isIdle() || ctx.hasPendingMessages()) { drain(); return; }
+        const admissionStatus = request.admission?.status();
+        if (admissionStatus === 'settling') { drain(); return; }
+        if (admissionStatus === 'stale') { clear(); return; }
+        const finish = (success: boolean) => {
+          if (pending !== request || retired) return;
+          clear();
+          try {
+            const message = success ? 'Context compacted. Continue the current task without repeating completed actions.' :
+              'Compaction did not complete. Continue the current task with the existing context; do not repeat completed actions.';
+            // The managed SDK can bind this exact message to the originating
+            // Job Watch run. A stale binding must not resume a different task.
+            const resume = { customType: 'context-awareness-compaction-resume', content: message, display: true };
+            if (request.admission && !request.admission.bind(resume)) return;
+            pi.sendMessage(resume, { triggerTurn: true, deliverAs: 'followUp' });
+          } catch { /* session switched or stopped */ }
+        };
+        if (latestSummary(ctx) !== request.summary) finish(true); // automatic compaction already did it
+        else ctx.compact({ onComplete: () => finish(true), onError: () => finish(false) });
+      } catch { clear(); }
+    }, 50);
+    timer.unref?.();
+  };
+  pi.on('session_start', () => { retired = false; });
+  pi.on('session_shutdown', () => { retired = true; clear(); });
+  pi.on('model_select', clear);
+  pi.on('agent_end', event => {
+    if (!pending) return;
+    const last = event.messages.findLast(message => message.role === 'assistant');
+    pending.awaitingSettlement = true;
+    pending.failedAttempt = last?.role === 'assistant' && (last.stopReason === 'aborted' || last.stopReason === 'error');
+  });
+  pi.on('agent_settled', () => {
+    if (!pending) return;
+    // agent_end reports attempts, including errors that the SDK will retry.
+    if (pending.failedAttempt) { clear(); return; }
+    pending.awaitingSettlement = false;
+    drain();
+  });
+  pi.registerTool({
+    name: 'agent_compact', label: 'Compact context',
+    description: 'Queue in-place compaction at the next safe idle point. Duplicate requests are coalesced. No manual /compact is needed.',
+    parameters: Type.Object({}),
+    async execute(_id, _params, _signal, _update, ctx) {
+      const coalesced = !!pending;
+      if (!pending) {
+        // Optional on stock/older SDKs, where ordinary compaction is unchanged.
+        const admission = (ctx as typeof ctx & { captureCompactionResume?: () => ResumeAdmission | undefined }).captureCompactionResume?.();
+        pending = { ctx, summary: latestSummary(ctx), admission };
+        drain();
+      }
+      return { content: [{ type: 'text', text: coalesced ? 'Compaction already queued.' : 'Compaction queued for idle; you can finish this step.' }], details: { status: 'queued', coalesced } };
+    },
+  });
+
   // ─────────────────────────────────────────────────────────── pull: the tool
   pi.registerTool({
     name: "context_usage",
@@ -60,7 +132,7 @@ export default function contextAwareness(pi: ExtensionAPI) {
     promptSnippet: "Check remaining context-window budget (tokens used / total / percent)",
     promptGuidelines: [
       "Call context_usage before deciding to compact, fork, summarize, or start a large multi-file task, so you can budget the work.",
-      "When context_usage reports 85%+ used, prefer to wrap up, persist important state (e.g. memory/notes), and propose compaction rather than starting new large reads.",
+      "At high usage, use agent_compact or continue with smaller reads; do not stop to ask a human to /compact.",
       "If context_usage returns UNKNOWN (just compacted), proceed normally; it refreshes after your next response.",
     ],
     parameters: Type.Object({}),
@@ -108,7 +180,7 @@ export default function contextAwareness(pi: ExtensionAPI) {
     const note =
       `[automatic context check] ${fmt(u)} ` +
       (band >= 92
-        ? "You are very close to the limit — finish and persist state now; compaction is imminent."
+        ? "You are very close to the limit — save important state and use agent_compact or continue with smaller reads."
         : band >= 85
           ? "You are running low — wrap up the current step and avoid new large reads."
           : "Heads up: over 70% used — plan the rest of this task to fit the remaining budget.");

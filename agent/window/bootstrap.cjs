@@ -10,6 +10,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const windows = require('./window.cjs');
 const { tryRefreshFence } = require('./refresh-fence.cjs');
+const { isRefreshRequestId } = require('../extensions/agent-new-session/outcome-path.cjs');
 function switchNotice(ctx, notice) {
  try { ctx?.ui.notify(notice, 'warning'); return; } catch {}
  try { console.error(notice); } catch {}
@@ -242,8 +243,9 @@ async function createRuntime(request, requestFile) {
  windows.bindWindowHostAdmission(() => hostOwnership.unsupported('unqualified external window launch'));
  const { composeExtensionHostBinding } = await import(pathToFileURL(path.join(dist, 'core', 'extensions', 'host-binding.js')).href);
  const { resolveExtensionSource, clearExtensionCache } = await import(pathToFileURL(path.join(dist, 'core', 'extensions', 'loader.js')).href);
- const { registerHostReloadLoader } = await import(pathToFileURL(path.join(dist, 'core', 'host-work.js')).href);
+ const { registerHostReloadLoader, registerTerminalObserver, startedJobWatchAfter } = await import(pathToFileURL(path.join(dist, 'core', 'host-work.js')).href);
  let extensionHostBinding;
+ const terminalCheckins = new WeakMap();
  await checkRuntimeSelection();
  // Only discovery declarations may refresh from the original launch source.
  // Runtime settings/proxy/model/session/admission remain private startup state.
@@ -266,10 +268,15 @@ async function createRuntime(request, requestFile) {
  };
  const selfAdmission = pi => {
   for (const event of ['input', 'session_before_switch', 'session_before_fork', 'model_select', 'thinking_level_select']) pi.on(event, cancelSelf);
-  pi.on('session_start', (_event, ctx) => {
-   const session = runtime.session, runner = session.extensionRunner;
-   const binding = targetBinding();
-   handover.bindHost(ctx.sessionManager, { current: binding.current, request: (caller, input) => requestSelfHandover(caller, input, session, runner) });
+  pi.on('session_start', (event, ctx) => {
+   const bind = () => {
+    const session = runtime.session, runner = session.extensionRunner;
+    const binding = targetBinding();
+    handover.bindHost(ctx.sessionManager, { current: binding.current, request: (caller, input) => requestSelfHandover(caller, input, session, runner) });
+   };
+   if (event.managedRefresh) { event.managedRefresh.deferActivation(bind); return; }
+   bind();
+   const session = runtime.session;
    if (request.handover && !request.handoverConsumed) {
     request.handoverConsumed = true;
     const abort = new AbortController(); let started = false;
@@ -466,28 +473,37 @@ async function createRuntime(request, requestFile) {
  // Register the exact closures before the first inline or typed load. Only
  // this bootstrap composition separates ordinary owner-enabled file loads from
  // native Scheduler authority. Static inventory is warning-only, not coverage.
- if (owner) extensionHostBinding = composeExtensionHostBinding(schedulerOwner.createSchedulerHostAdapter(owner), {
+ const inlineExtensions = [
+  { name: 'switch-admission', factory: admission }, { name: 'new-session-route', factory: newRoute.extension },
+  { name: 'prepared-admission', factory: preparedAdmission }, { name: 'self-handover-admission', factory: selfAdmission },
+ ];
+ const composeBinding = (native, ownership) => composeExtensionHostBinding(native, {
   schedulerEntry: path.join(path.dirname(canonicalOwnerPath), 'index.ts'),
   telegramEntry: request.telegramExtension,
   windowEntry: path.join(__dirname, '..', 'extensions', 'window', 'index.ts'),
-  factories: [admission, newRoute.extension, preparedAdmission, selfAdmission],
+  factories: inlineExtensions.map(row => row.factory),
   resolveSource: entry => resolveExtensionSource(entry, request.folder),
-  ownership: hostOwnership, boundary: () => runtime?.cooperativeReplacement,
+  ownership, boundary: () => runtime?.cooperativeReplacement,
  });
- const prepareResources = (cwd, route, producerOwnership = hostOwnership, exact = false) => producerOwnership.run('bootstrap-resources', async () => {
+ if (owner) extensionHostBinding = composeBinding(schedulerOwner.createSchedulerHostAdapter(owner), hostOwnership);
+ const prepareResources = (cwd, route, producerOwnership = hostOwnership, exact = false, binding = extensionHostBinding, refresh) => producerOwnership.run('bootstrap-resources', async () => {
   let services;
+  const check = () => { if (refresh && !refresh.current()) throw Error('Refresh preparation expired'); };
   try {
+  check();
   await checkRuntimeSelection();
   if (await windows.checkedDirectory(cwd) !== request.folder) throw Error('Window runtime cannot change its project.');
   await checkRuntimeSelection();
   const settingsManager = require('./retry-settings.cjs').createWindowSettingsManager(sdk.SettingsManager, globalSettings);
   const resources = await rediscover();
   await checkRuntimeSelection();
-  const loaderOptions = { cwd, agentDir: request.agentDir, settingsManager, extensionHostBinding,
-   extensionFactories: [admission, newRoute.extension, preparedAdmission, selfAdmission], noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true };
+  check();
+  const loaderOptions = { cwd, agentDir: request.agentDir, settingsManager, extensionHostBinding: binding,
+   extensionFactories: inlineExtensions, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true };
   services = await sdk.createAgentSessionServices({ cwd, agentDir: request.agentDir, settingsManager, hostOwnership: producerOwnership,
    resourceLoaderOptions: resourceModule.loaderOptions(loaderOptions, resources) });
   await checkRuntimeSelection();
+  check();
   if (services.diagnostics.some(d => d.type === 'error')) throw Error('Required window resources could not load.');
   // Services construction owns initial provider registration/model refresh. Its
   // public loader field is forwarded unchanged by createAgentSessionFromServices.
@@ -519,6 +535,7 @@ async function createRuntime(request, requestFile) {
   // unscoped default can still be unsupported by the account. Reliable use needs
   // an explicit already-defined account-supported model/default/precise scope;
   // broad scopes can also include stale models. No inference/account probe here.
+  check();
   return { services, model: usable ? preferred : scoped?.model, scopedModels,
    thinkingLevel: route?.thinkingLevel ?? scoped?.thinkingLevel,
    scopeDiagnostics: resolved.diagnostics.length > 0,
@@ -531,7 +548,7 @@ async function createRuntime(request, requestFile) {
  });
  const sameRoute = (a, b) => ['provider', 'id', 'thinkingLevel', 'previousSessionId', 'previousSessionFile']
   .every(key => a[key] === b[key]);
- const factory = async ({ cwd, sessionManager, sessionStartEvent, cooperativeReplacement, hostOwnership: constructionOwnership }) => {
+ const factory = async ({ cwd, sessionManager, sessionStartEvent, cooperativeReplacement, hostOwnership: constructionOwnership, managedRefresh: refresh }) => {
   const operation = preparing;
   // An ordinary factory must never adopt cooperative resources, even while an
   // asynchronous preparation is still settling after a manual switch.
@@ -551,12 +568,15 @@ async function createRuntime(request, requestFile) {
     }
     destination = { id: sessionManager.getSessionId(), file: sessionManager.getSessionFile() };
    }
-   const route = newRoute.take(sessionStartEvent, sessionManager) || (!runtime && request.handover ? request.handover.selected : undefined);
+   const old = refresh?.predecessor;
+   const route = old ? { provider: old.model?.provider, id: old.model?.id, thinkingLevel: old.thinkingLevel } :
+    newRoute.take(sessionStartEvent, sessionManager) || (!runtime && request.handover ? request.handover.selected : undefined);
    if (cooperativeReplacement && (!route || !sameRoute(route, operation.route))) {
     throw Error('Matching prepared replacement route unavailable.');
    }
-   const exact = !!cooperativeReplacement || (!runtime && !!request.handover);
-   if (!cooperativeReplacement) resources = await prepareResources(cwd, route, constructionOwnership, exact);
+   const exact = !!refresh || !!cooperativeReplacement || (!runtime && !!request.handover);
+   const binding = owner && refresh ? composeBinding(schedulerOwner.createSchedulerHostAdapter(owner, { refresh }), constructionOwnership) : extensionHostBinding;
+   if (!cooperativeReplacement) resources = await prepareResources(cwd, route, constructionOwnership, exact, binding, refresh);
    // Revalidate policy/project at consumption too, without rediscovery or a
    // second service construction after cooperative teardown.
    if (cooperativeReplacement) {
@@ -567,14 +587,22 @@ async function createRuntime(request, requestFile) {
         sessionManager.getSessionFile() !== destination.file) throw Error('Prepared replacement identity changed.');
    }
    const { services, model } = resources;
-   const extensionSessionBinding = owner ? sdk.prepareExtensionSession(extensionHostBinding, services.resourceLoader, sessionManager) : undefined;
+   const extensionSessionBinding = owner ? sdk.prepareExtensionSession(binding, services.resourceLoader, sessionManager) : undefined;
    const created = await sdk.createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, extensionSessionBinding,
     scopedModels: resources.scopedModels,
     ...(cooperativeReplacement ? { cooperativeReplacement } : {}),
     ...(route ? { thinkingLevel: route.thinkingLevel } : resources.thinkingLevel !== undefined ? { thinkingLevel: resources.thinkingLevel } : {}) });
    try {
     require('./retry-settings.cjs').guardWindowRetry(created.session);
+    if (refresh && !refresh.current()) throw Error('Refresh candidate expired');
+    if (owner) terminalCheckins.set(created.session, require('./terminal-checkin.cjs').bindTerminalCheckin({
+     session:created.session,owner,currentSession:()=>runtime?.session,register:registerTerminalObserver,startedJobWatchAfter,native:schedulerOwner,
+     record:r=>console.error(`Scheduler check-in ${r.reason} ${r.key} ${r.status} due ${new Date(r.dueAt).toISOString()}`),
+     notifyUnavailable:()=>console.error('Scheduler check-in unavailable. No work replayed.'),
+     setTimer:(cb,ms)=>{const h=setTimeout(cb,ms);h.unref();return h;},
+    }));
     await checkRuntimeSelection();
+    if (refresh && !refresh.current()) throw Error('Refresh candidate expired');
    } catch (e) { created.session.dispose(); throw e; }
    if (!created.session.model || (exact && created.modelFallbackMessage)) { created.session.dispose(); throw Error('Usual model unavailable.'); }
    // Transactional transfers still refuse fallback/clamping before apply/input.
@@ -631,24 +659,37 @@ async function createRuntime(request, requestFile) {
     { id: 'owning-window-presentation-v1', observe: () => ({ idle: hostController.windowHandoverQuiet(), revision: hostOwnership.observe().revision }) }],
   });
   schedulerOwner.attachSchedulerRuntime(owner, runtime);
-  runtime.setSessionSwitchGuard(async session => {
+  runtime.setManagedRefresh?.({ deadlineMs: 30_000, failure(session, requestId, error) {
+   setImmediate(() => {
+    if (runtime.session !== session) return;
+    let ctx;
+    try { ctx = session.extensionRunner.createContext(); } catch {}
+    switchNotice(ctx, `Session refresh ${error.code} (${error.stage}). ${error.committed ? 'Replacement kept; no kickoff replayed.' : 'Previous session kept.'}`);
+    const run = isRefreshRequestId(requestId) ? requestId : `refresh-${randomUUID()}`;
+    void Promise.resolve(terminalCheckins.get(session)?.notify?.({ run, reason: 'refresh-error' })).catch(() => {});
+   });
+  } });
+  runtime.setSessionSwitchGuard(async (session, signal) => {
    let unlock;
    const notice = text => {
     let ctx;
     try { ctx = session.extensionRunner.createContext(); } catch {}
     switchNotice(ctx, text);
    };
-   try { unlock = tryRefreshFence(request.piCli); } catch { /* unverifiable installation */ }
+   try { unlock = await tryRefreshFence(request.piCli); }
+   catch { if (!signal) notice('Session switch refused: Pi installation cannot be verified.'); return signal ? { code: 'installation-unverified' } : undefined; }
    if (!unlock) {
-    notice('Session switch refused: the Pi installation is busy or cannot be verified. The current session has been kept.');
-    return;
+    if (!signal) notice('Session switch refused: Pi installation is busy.');
+    return signal ? { code: 'installation-busy' } : undefined;
    }
    try {
-    const resume = await schedulerOwner.holdSchedulerForSwitch(owner, session);
-    return () => { try { resume(); } finally { unlock(); } };
+    signal?.throwIfAborted();
+    const resume = await schedulerOwner.holdSchedulerForSwitch(owner, session, signal);
+    return async () => { try { resume(); } finally { await unlock(); } };
    } catch {
-    unlock();
-    notice('Session switch refused: Scheduler activity did not settle. The current session has been kept.');
+    await unlock();
+    if (!signal) notice('Session switch refused: Scheduler activity did not settle.');
+    return signal ? { code: 'scheduler-drain' } : undefined;
    }
   });
   const dispose = runtime.dispose.bind(runtime);

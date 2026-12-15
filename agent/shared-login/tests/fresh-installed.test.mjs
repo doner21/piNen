@@ -35,7 +35,7 @@ for(const object of [fs,fsp])for(const name of ['existsSync','statSync','lstatSy
 syncBuiltinESMExports();
 async function check(name,fn){try{await fn();console.log('PASS '+name);}catch(e){failures.push(name);console.error('FAIL '+name+': '+e.message);}}
 try {
- const graphs = prepareGraphs(path.join(root,'sdk'),!red);
+ const graphs = await prepareGraphs(path.join(root,'sdk'),!red);
  await check('both actual installed bridge imports and complete dependency closure',async()=>{
   for(const dir of ['dist/shared-login','node_modules/@earendil-works/pi-ai/dist/shared-login']) {
    const bridge = await import(pathToFileURL(path.join(graphs.root,dir,'client.mjs')).href);
@@ -135,8 +135,8 @@ try {
   for(const[rel,expected]of Object.entries(diagnosticTargets))assert.equal(hash(fs.readFileSync(path.join(graphs.root,rel))),expected);
   assert.ok(graphs.manifest);assert.equal(graphs.manifest.entries.filter(e=>e.rel.endsWith('/selector.cjs')).length,2);
   const changed=path.join(graphs.root,'dist/migrations.js'),bytes=fs.readFileSync(changed);fs.appendFileSync(changed,'\n// drift');
-  try{assert.throws(()=>applyInstallation(graphs.root,graphs.stage,{undo:true}),/TARGET_CHANGED/);}finally{fs.writeFileSync(changed,bytes);}
-  applyInstallation(graphs.root,graphs.stage,{undo:true});
+  try{await assert.rejects(applyInstallation(graphs.root,graphs.stage,{undo:true}),/TARGET_CHANGED/);}finally{fs.writeFileSync(changed,bytes);}
+  await applyInstallation(graphs.root,graphs.stage,{undo:true});
   for(const entry of graphs.manifest.entries)if(entry.before===null)assert.equal(fs.existsSync(path.join(graphs.root,entry.rel)),false);else assert.equal(hash(fs.readFileSync(path.join(graphs.root,entry.rel))),entry.before);
  });
  assert.equal(touches,0);assert.equal(refreshes,0);

@@ -16,18 +16,18 @@ for (const rel of [...Object.keys(targets), ...Object.keys(diagnosticTargets), .
   fs.mkdirSync(path.dirname(path.join(sdk, rel)), { recursive: true }); fs.writeFileSync(path.join(sdk, rel), fs.readFileSync(path.join(rel === 'node_modules/@earendil-works/pi-ai/package.json' ? frozen : installed, rel)), { flag: 'wx' });
 }
 const stage = path.join(root, 'stage'); prepareInstallation(sdk, stage);
-assert.equal(applyInstallation(sdk, stage).credentialBackups, 0);
+assert.equal((await applyInstallation(sdk, stage)).credentialBackups, 0);
 for (const rel of Object.keys(targets)) {
   const child = spawnSync(process.execPath, ['--check', path.join(sdk, rel)], { windowsHide: true, cwd: root, env: { ...process.env }, stdio: ['ignore','pipe','pipe'], encoding: 'utf8' });
   assert.equal(child.status, 0, child.stderr); assert.equal(child.signal, null);
 }
 for (const [rel, expected] of Object.entries(diagnosticTargets)) assert.equal(hash(fs.readFileSync(path.join(sdk, rel))), expected);
-assert.equal(applyInstallation(sdk, stage, { undo: true }).credentialBackups, 0);
+assert.equal((await applyInstallation(sdk, stage, { undo: true })).credentialBackups, 0);
 for (const [rel, expected] of Object.entries(targets)) assert.equal(hash(fs.readFileSync(path.join(sdk, rel))), expected);
-applyInstallation(sdk, stage);
+await applyInstallation(sdk, stage);
 const first = Object.keys(targets)[0];
 fs.writeFileSync(path.join(sdk, first), fs.readFileSync(path.join(installed, first))); // partial code-only recovery fixture
-applyInstallation(sdk, stage, { undo: true });
+await applyInstallation(sdk, stage, { undo: true });
 for (const [rel, expected] of Object.entries(targets)) assert.equal(hash(fs.readFileSync(path.join(sdk, rel))), expected);
 fs.appendFileSync(path.join(sdk, first), '\n');
 assert.throws(() => prepareInstallation(sdk, path.join(root, 'bad-stage')), /UNSUPPORTED/);

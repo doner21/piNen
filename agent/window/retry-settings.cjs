@@ -92,7 +92,7 @@ function prepareWindowRetrySettings(request, capability) {
     settings = parse(fs.readFileSync(fd, 'utf8'));
    } finally { fs.closeSync(fd); }
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  const merged = { ...settings, retry: { ...settings.retry, enabled: false, maxRetries: 0,
+  const merged = { ...settings, compaction: { ...settings.compaction, enabled: true }, retry: { ...settings.retry, enabled: false, maxRetries: 0,
    provider: { ...settings.retry?.provider, maxRetries: 0 } } };
   temporary = path.join(expected, '.retry-settings-' + randomUUID() + '.tmp');
   fs.writeFileSync(temporary, JSON.stringify(merged, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
@@ -155,7 +155,19 @@ function inspectWindowRetrySettings(bindings, { SettingsManager } = {}) {
 function createWindowSettingsManager(SettingsManager, settings) {
  const retry = { ...settings.retry, enabled: true, maxRetries: 3, baseDelayMs: 2000,
   maxAgentDelayMs: 8000, provider: { ...settings.retry?.provider, maxRetries: 0 } };
- return SettingsManager.inMemory({ ...settings, retry }, { projectTrusted: false });
+ const manager = SettingsManager.inMemory({ ...settings, retry, compaction: { ...settings.compaction, enabled: true } }, { projectTrusted: false });
+ const resolve = manager.getCompactionTokenSetting.bind(manager);
+ manager.getCompactionTokenSetting = (field, model) => {
+  if (field === 'reserveTokens' && Number.isSafeInteger(model?.contextWindow) && model.contextWindow > 0) {
+   // Resolve against the actual model, including late registrations and model
+   // switches. A settings save can rebuild the merged view; reinstall lazily.
+   const reserveTokens = Math.ceil(model.contextWindow / 4);
+   const key = `${model.provider}/${model.id}`;
+   if (resolve(field, model) !== reserveTokens) manager.applyOverrides({ compaction: { modelOverrides: { [key]: { reserveTokens } } } });
+  }
+  return resolve(field, model);
+ };
+ return manager;
 }
 // Pi 0.87.1 classifies free-text errors: a reset time (e.g. 500 min) or
 // "session terminated" can otherwise win over a terminal provider diagnosis.

@@ -179,8 +179,13 @@ try {
     "storage helper must never derive its directory from cwd");
   assert.doesNotMatch(activeGuidance, /(?:read|Check|written to|Diagnostics:)\s+`?agent\/agent-new-session-diagnostics\.json/i,
     "active guidance must not direct agents to a cwd-relative diagnostics path");
-  assert.match(activeGuidance, /~\/\.pi\/agent\/agent-new-session-diagnostics\.json/,
-    "active guidance must name the canonical default path");
+  for (const guidance of [indexSource, skillSource]) {
+    assert.match(guidance, /<PI_HOME>\/agent\/agent-new-session-outcomes\/<requestId>\.json/,
+      "fallback guidance must name the exact-request outcome before shared phase diagnostics");
+    assert.match(guidance, /PI_HOME defaults to ~\/\.pi/);
+  }
+  const { outcomePath } = (await import('./outcome-path.cjs')).default;
+  assert.equal(outcomePath('new-1-../other'), undefined, 'an invalid request cannot supply a lookup path');
 
   console.log(JSON.stringify({
     gatePipelineRunId: process.env.GATE_PIPELINE_RUN_ID ?? null,

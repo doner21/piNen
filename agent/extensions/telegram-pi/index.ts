@@ -1593,11 +1593,14 @@ export default function telegramPi(pi: ExtensionAPI): void {
 	// -- session lifecycle -------------------------------------------------
 
 	pi.on("session_start", async (event, ctx) => {
-		if (topics) await topics.start(ctx);
+		if (topics) await topics.start(ctx, event.managedRefresh);
+		else if (event.managedRefresh) event.managedRefresh.deferActivation(() => runtime.onSessionStart(event, ctx));
 		else runtime.onSessionStart(event, ctx);
 	});
 
 	pi.on("session_shutdown", async (event) => {
+		// Staged receiver rollback is owned by the refresh abort signal.
+		if (event.reason === 'refresh-discard') return;
 		if (topics) await topics.shutdown(event);
 		else await runtime.onSessionShutdown();
 	});

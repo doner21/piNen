@@ -140,7 +140,10 @@ function attachSchedulerRuntime(owner, runtime) {
  const rec = ownerRecord(owner); if (rec.runtime || rec.state !== 'open' || !runtime?.session) fail(); rec.runtime = runtime;
 }
 function checkHost(rec) {
- if (rec.state !== 'open' || rec.uncertain) fail(); checkDesignation(rec.ns); checkIdentity(rec.claim);
+ if (rec.uncertain) fail(); checkOpenHostIdentity(rec);
+}
+function checkOpenHostIdentity(rec) {
+ if (rec.state !== 'open') fail(); checkDesignation(rec.ns); checkIdentity(rec.claim);
  checkIdentity(rec.seal.birth); checkIdentity(rec.seal.project); checkIdentity(rec.seal.launch); checkIdentity(rec.seal.request);
  if (digest(fs.readFileSync(rec.claim.path)) !== rec.claimHash || digest(fs.readFileSync(rec.seal.birth.path)) !== rec.birthHash
   || digest(fs.readFileSync(rec.seal.request.path)) !== rec.seal.hash) fail();
@@ -174,11 +177,14 @@ function checkSchedulerSuccessor(owner, resolveSource) {
  if (digest(fs.readFileSync(regular(expectedOwner.path).path)) !== expectedOwner.hash) fail();
  checkSchedulerSource(rec, resolveSource(rec.seal.implementation.scheduler.path));
 }
-function createSchedulerHostAdapter(owner) {
+function createSchedulerHostAdapter(owner, { refresh } = {}) {
  const rec = ownerRecord(owner);
+ const provisional = () => refresh && rec.runtime?.session === refresh.predecessor;
+ const checkPreparation = () => { if (provisional() && !refresh.current() || refresh?.signal.aborted) fail(); };
+ const failure = error => { if (!provisional() && !refresh?.signal.aborted) { rec.failures.push(error); rec.uncertain = true; } };
  return Object.freeze({
   beforeLoad(source, loadIdentity) {
-   checkHost(rec);
+   checkPreparation(); checkHost(rec);
    // Unknown code is still loadable in ordinary configuration. It is not coverage.
    if (rec.runtime?.cooperativeReplacement?.mode === 'reserved') fail();
    if (source.kind !== 'file' || source.entry !== rec.seal.implementation.scheduler.path) {
@@ -201,7 +207,7 @@ function createSchedulerHostAdapter(owner) {
   },
   bindGeneration(grant, generation) {
    if (grant === undefined) return;
-   checkHost(rec); const row = factories.get(grant);
+   checkPreparation(); checkHost(rec); const row = factories.get(grant);
    if (!row || row.rec !== rec || row.state !== 'provisional' || row.generation) fail();
    if (typeof generation.id !== 'string' || !generation.id || (generation.file !== undefined && (typeof generation.file !== 'string' || !path.isAbsolute(generation.file)))) fail();
    if (physical(generation.manager.getCwd()) !== rec.seal.project.path || physical(generation.runner.createContext().cwd) !== rec.seal.project.path) fail();
@@ -213,23 +219,96 @@ function createSchedulerHostAdapter(owner) {
   async joinGeneration(grant) { if (grant !== undefined) await joinFactory(grant); },
   discardUnboundLoad(grant) { if (grant !== undefined) { const row = factories.get(grant); if (!row || row.rec !== rec) fail(); retireFactory(grant); } },
   // Captured native owner, not a factory-supplied capability or event-bus report.
-  loadCleanupFailure(error) { rec.failures.push(error); rec.uncertain = true; },
-  sessionFailure(error) { rec.failures.push(error); rec.uncertain = true; },
+  loadCleanupFailure: failure,
+  sessionFailure: failure,
  });
 }
-async function holdSchedulerForSwitch(owner, session) {
+async function holdSchedulerForSwitch(owner, session, signal) {
  const rec = ownerRecord(owner);
  checkHost(rec);
  if (rec.runtime?.session !== session) fail();
  const rows = [...rec.generations].filter(row => row.state === 'active' && row.generation.session === session);
  if (rows.length !== 1 || typeof rows[0].hold !== 'function') fail();
- return rows[0].hold();
+ return rows[0].hold(signal);
 }
 function registerSchedulerCleanup(grant, cleanup, unavailable, hold) {
  if (grant === undefined) return;
  const row = factories.get(grant); if (!row || row.state !== 'provisional' || row.cleanup || typeof cleanup !== 'function' || typeof unavailable !== 'function') fail();
  row.cleanup = cleanup; row.unavailable = unavailable; row.hold = hold;
  if (row.rec.coverageUnavailable) unavailable();
+}
+// Deliberately separate from the ordinary extension event bus: a failed settle
+// handler cannot prevent the host from attempting a status-only notification.
+const terminalBindings = new WeakMap();
+// Only the host that actually installed the SDK observer may suppress the old boundary.
+function bindTerminalObserverOwner(owner,session,startedJobWatchAfter) {
+ const host=ownerRecord(owner);checkOpenHostIdentity(host);
+ const binding={host,startedJobWatchAfter};terminalBindings.set(session,binding);
+ return ()=>{if(terminalBindings.get(session)===binding)terminalBindings.delete(session);};
+}
+function terminalBinding(grant,view) {
+ const row=factories.get(grant),session=row?.generation?.session;
+ if (!session || row.state!=='active' || row.generation.extensionManager!==view || row.rec.runtime?.session!==session) return;
+ const binding=terminalBindings.get(session);
+ if (binding?.host===row.rec) return binding;
+}
+function hasTerminalObserver(grant,view) {
+ return !!terminalBinding(grant,view);
+}
+function isJobWatchRunAfter(grant,view,userEntryId) {
+ try {
+  const binding=terminalBinding(grant,view);
+  return binding?.startedJobWatchAfter?.(binding.host.runtime.session,userEntryId)===true;
+ } catch { return false; }
+}
+function registerSettleReceiver(grant, receiver, readCoverage) {
+ if (grant === undefined) return;
+ const row = factories.get(grant);
+ if (!row || row.state !== 'provisional' || row.settleReceiver || typeof receiver !== 'function') fail();
+ if (readCoverage !== undefined && typeof readCoverage !== 'function') fail();
+ row.settleReceiver = receiver; row.readCoverage = readCoverage;
+}
+// Read-only second channel. A notification acknowledgement, including 'accepted',
+// never establishes coverage. Revalidate the captured factory after the await.
+async function readTerminalCoverage(owner, session, run) {
+ try {
+  const rec=ownerRecord(owner);checkHost(rec);
+  if(rec.runtime?.session!==session || typeof run!=='string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(run))return;
+  const rows=[...rec.generations].filter(r=>r.state==='active' && r.generation?.session===session);
+  if(rows.length!==1 || typeof rows[0].readCoverage!=='function')return;
+  const row=rows[0], view=row.generation.extensionManager;validateFactory(row,view);
+  const evidence=await row.readCoverage(run);validateFactory(row,view);
+  if(evidence && typeof evidence.id==='string' && /^(?:sched|settle)-[a-z0-9]+-[a-f0-9]{6}$/.test(evidence.id) && Number.isSafeInteger(evidence.dueAt)
+    && evidence.dueAt>Date.now() && evidence.dueAt<=Date.now()+300000)return Object.freeze({status:'verified',id:evidence.id,dueAt:evidence.dueAt});
+ } catch { /* An unreadable record does not authorize repair or imply no write. */ }
+}
+async function submitTerminalCheck(owner, session, outcome) {
+ let dispatched=false;
+ try {
+  const rec = ownerRecord(owner); checkOpenHostIdentity(rec);
+  if (rec.runtime?.session !== session || !outcome || !['provider-error','settle-error','uncovered-work','refresh-error'].includes(outcome.reason)
+   || typeof outcome.run !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(outcome.run)) return 'ineligible';
+  const rows = [...rec.generations].filter(r => r.state === 'active' && r.generation?.session === session);
+  if (rows.length !== 1) return 'ineligible';
+  const row = rows[0], view=row.generation.extensionManager;
+  if (rec.uncertain) {
+   validateFactoryIdentity(row,view);
+   // Quarantine remains absolute for dispatch. Only the exact live owner's
+   // terminal failure can retain a local readback-only deadline.
+   return outcome.reason==='uncovered-work' ? 'ineligible' : 'unknown';
+  }
+  validateFactory(row, view);
+  if (typeof row.settleReceiver !== 'function') return 'not-written';
+  dispatched=true;
+  const {run,reason}=outcome;
+  const startedByCustomMessage=outcome.startedByCustomMessage===true && (reason==='provider-error' || reason==='settle-error');
+  const result = await row.settleReceiver(Object.freeze({run,reason,...(startedByCustomMessage ? {startedByCustomMessage:true} : {})}));
+  validateFactory(row,view);
+  return result === 'accepted' || result === 'ineligible' ? result : 'unknown'; // Not a storage receipt.
+ } catch { return dispatched ? 'unknown' : 'ineligible'; }
+}
+async function notifySchedulerSettled(owner,session,outcome) {
+ return await submitTerminalCheck(owner,session,outcome)==='accepted' ? 'accepted' : 'unavailable';
 }
 function retireFactory(grant) {
  const row = factories.get(grant); if (!row) fail();
@@ -240,7 +319,9 @@ function retireFactory(grant) {
 }
 async function joinFactory(grant) { const row = factories.get(grant); if (!row) fail(); await row.join; }
 function validateFactory(row, view) {
- checkHost(row.rec);
+ checkHost(row.rec); validateFactoryIdentity(row,view);
+}
+function validateFactoryIdentity(row, view) {
  const g = row.generation;
  if (row.state !== 'active' || !g || !row.rec.runtime || row.rec.runtime.session !== g.session || g.session.sessionManager !== g.manager
   || g.session.extensionRunner !== g.runner || g.manager.getSessionId() !== g.id || g.manager.getSessionFile() !== g.file
@@ -251,9 +332,30 @@ function validateFactory(row, view) {
 }
 function storagePaths() { const op = operations.getStore(); if (!op) fail(); return op.paths; }
 function currentStorage() { const op = operations.getStore(); if (!op) fail(); return op; }
+// Only a negative epoch check from the admitted forward closure mints this
+// disposition. Public error text/code is never sufficient to avoid quarantine.
+function isStaleSchedulerEpoch(error) { const op = operations.getStore(); return !!op && error != null && op.stale === error; }
+function cleanEpochRefusal(op, error) {
+ if (!error || error !== op.stale || op.renameAttempted || op.owned.size || op.lock || op.cleanupFailed) return false;
+ try {
+  validateFactory(op.row, op.view); checkLeaseDirectory(op);
+  const lease = op.row.lease;
+  if (lease) {
+   const st = fs.lstatSync(lease.file, { bigint: true });
+   if (!st.isFile() || st.nlink !== 1n || !same(lease.id, st)) return false;
+  }
+  return true;
+ } catch { return false; }
+}
 function assertStorage() {
  const op = currentStorage(); if (op.finished) fail();
- op.forward();
+ if (op.forward() === false) {
+  if (op.row) validateFactory(op.row, op.view); else checkDesignation(op.ns);
+  checkLeaseDirectory(op);
+  op.stale = Object.assign(Error('Stale scheduler operation'), { code: 'SCHEDULER_STALE_BEFORE_COMMIT' });
+  if (op.renameAttempted) throw Error('Scheduler operation changed after publication was attempted');
+  throw op.stale;
+ }
  if (op.row) validateFactory(op.row, op.view); else checkDesignation(op.ns);
  checkLeaseDirectory(op);
  if (op.lock && !same(op.lock, fs.lstatSync(op.paths.lock, { bigint: true }))) fail();
@@ -305,7 +407,7 @@ function runSchedulerStorage(grant, dir, view, fn, forward) {
  const work = operations.run(op, async () => { try { return await fn(); } finally { op.finished = true; } });
  if (row) {
   row.rec.owned.add(work);
-  work.then(() => row.rec.owned.delete(work), error => { row.rec.owned.delete(work); row.rec.failures.push(error); row.rec.uncertain = true; });
+  work.then(() => row.rec.owned.delete(work), error => { row.rec.owned.delete(work); if (!cleanEpochRefusal(op, error)) { row.rec.failures.push(error); row.rec.uncertain = true; } });
  }
  return work;
 }
@@ -345,6 +447,7 @@ function guardedSchedulerFileSystem(io) {
   catch (error) {
    // Only failure of the actual exact-acquired unlink, not an identity or
    // admission refusal, can supply a committed-cleanup disposition.
+   op.cleanupFailed = true;
    if (op.mutation) op.mutation.cleanupFailure = { error };
    throw error;
   }
@@ -396,6 +499,7 @@ function guardedSchedulerFileSystem(io) {
     // a post-commit check or another mutation step.
     if (!same(id, await io.lstat(from, { bigint: true }))) fail();
     assertStorage();
+    op.renameAttempted = true;
     try { await io.rename(from, to); break; }
     catch (error) {
      const delay = storeRenameDelays[retry];
@@ -420,6 +524,13 @@ function guardedSchedulerFileSystem(io) {
    }
   },
   async unlink(file) { const op = currentStorage(); await remove(op, file); },
+  async discardStoreTemp(file) {
+   const op = currentStorage();
+   if (!file.startsWith(op.paths.store + '.') || !isTemp(op,file)) fail();
+   // A refusal before exclusive creation owns nothing to unlink. Once owned,
+   // keep all original inode checks and propagate any real cleanup failure.
+   if (op.owned.has(file)) await remove(op,file);
+  },
   captureLease(file) {
    const op = currentStorage(), id = op.owned.get(file);
    if (!id || path.dirname(file) !== op.paths.leases || !file.endsWith('.json')) fail();
@@ -518,7 +629,7 @@ function serializeSchedulerMutation(fn) {
  rec.chain = work.then(() => {}, error => {
   // Retain ALL mutation/cleanup failures even when a handler catches them.
   // The narrow disposition above does not erase or replace the original.
-  if (op.row) { op.row.rec.failures.push(error); op.row.rec.uncertain = true; }
+  if (op.row && !cleanEpochRefusal(op, error)) { op.row.rec.failures.push(error); op.row.rec.uncertain = true; }
  }); return work;
 }
 function stopSchedulerHost(owner) {
@@ -553,7 +664,7 @@ function closeSchedulerHost(owner, failure) {
  })();
  return rec.close;
 }
-module.exports = { validateSchedulerRequest, createFreshSchedulerLaunch, createFreshSchedulerNamespace, sealSchedulerLaunch, claimSchedulerHost, attachSchedulerRuntime, checkSchedulerSuccessor, holdSchedulerForSwitch,
+module.exports = { bindTerminalObserverOwner, hasTerminalObserver, isJobWatchRunAfter, submitTerminalCheck, registerSettleReceiver, notifySchedulerSettled, readTerminalCoverage, isStaleSchedulerEpoch, validateSchedulerRequest, createFreshSchedulerLaunch, createFreshSchedulerNamespace, sealSchedulerLaunch, claimSchedulerHost, attachSchedulerRuntime, checkSchedulerSuccessor, holdSchedulerForSwitch,
  createSchedulerHostAdapter, registerSchedulerCleanup, admitSharedNamespace: dir => { admitSharedNamespace(dir); },
  validateSchedulerGeneration: (grant, dir, view) => { validateSchedulerGeneration(grant, dir, view); }, runSchedulerStorage, storagePaths, assertStorage: () => { assertStorage(); }, schedulerDiscoveryDisposition, isRestrictedStorage,
  guardedSchedulerFileSystem, ownsSchedulerSessionFile, observeSchedulerGenerations, reconcileSchedulerClaim, serializeSchedulerMutation, stopSchedulerHost, closeSchedulerHost };

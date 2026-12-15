@@ -337,6 +337,7 @@ class Router {
   this.supervisor = new (require('./supervisor.cjs').Supervisor)(this, { tabs: normalTabs, open: recoverWindow });
   this.state = { version: 1, chatId, offset: 0, bindings: [], tickets: {} };
   this.handovers = new Map(); // Volatile preparations are never recovered/replayed.
+  this.refreshes = new Map(); // Reversible same-window inherit until the published successor confirms.
   this.messages = new queuedMessages.LocalMessages(this);
   const notice = this.messages.notice.bind(this.messages);
   this.messages.notice = (connection, p) => this.watchdogSlot(p.requestId) ? this.watchdogNotice(connection, p) : notice(connection, p);
@@ -356,14 +357,20 @@ class Router {
   } catch (e) { if (e.code !== 'ENOENT') throw Error('Routing state unreadable or mismatched; refusing to recreate topics'); }
   await this.messages.load();
  }
- save() {
+ save(committingRefresh) {
   // LocalMessages observed normally rearms its generic notice. An owned watchdog's
   // persisted once-only notice accounting must never rearm on late confirmation.
   for (const r of this.state.localMessages?.records || []) {
    const slot = this.watchdogSlot(r.requestId);
    if (slot?.noticeAttempted && r.notice === 'pending') r.notice = slot.noticeOutcome === 'sent' ? 'sent' : 'failed';
   }
-  return atomic(path.join(this.dir, 'routes.json'), this.state);
+  // While transfer confirmation is in flight, a router restart must still
+  // recognize the predecessor's exact registration, not a tentative successor.
+  const state = this.refreshes.size ? { ...this.state, bindings: this.state.bindings.map(row => {
+   const op = this.refreshes.get(row.topic);
+   return op && op !== committingRefresh ? op.b : row;
+  }) } : this.state;
+  return atomic(path.join(this.dir, 'routes.json'), state);
  }
  watchdogSlot(requestId) {
   for (const b of this.state.bindings) {
@@ -445,8 +452,10 @@ class Router {
    [r.binding.sessionFile, ...r.binding.files].some(f => file && canonical(f) === file || parent && canonical(f) === parent)))) throw Error('Retired topic is permanently fenced');
   if (this.state.bindings.some(row => (row.retiredOwners || []).some(old => old.id === identity.id ||
       file && (old.file === file || old.files?.includes(file)) || parent && (old.file === parent || old.files?.includes(parent))))) throw Error('Transferred predecessor is permanently fenced');
+  if (inheritedOnly && identity.refreshFrom !== undefined) return this.inheritRefresh(connection, identity);
   let b = this.state.bindings.find(b => b.id === identity.id || (file && b.files.includes(file)));
   if (!b && parent) b = this.state.bindings.find(b => b.files.includes(parent) && b.loggedOn);
+  if (b && this.refreshes.has(b.topic)) throw Error('Session refresh is in progress');
   if (inheritedOnly && (!b || !b.loggedOn)) return null;
   if (b && this.online(b)) {
    const live = this.live.get(b.topic);
@@ -460,6 +469,7 @@ class Router {
    await this.save();
   } else if (!b.loggedOn) await this.api.call('reopenForumTopic', { chat_id: this.chatId, message_thread_id: b.topic });
   const oldId = b.id;
+  delete b.pendingRefresh;
   Object.assign(b, { id: identity.id, label: this.safe(clean((identity.explicitLabel ? identity.label : b.label) || identity.label || identity.id)).replace(/\n/g, ' ').slice(0, 100), cwd: this.safe(clean(identity.cwd)), pid: identity.pid, model: this.safe(clean(identity.model)), sessionFile: this.safe(identity.sessionFile || ''), loggedOn: true, activity: this.now() });
   if (file && !b.files.includes(file)) b.files.push(file);
   const registration = randomBytes(16).toString('hex');
@@ -487,12 +497,83 @@ class Router {
   return { topic: b.topic, chatId: this.chatId, label: b.label, messageRegistration: this.live.get(b.topic).registration,
    coverageEpoch, windowPolicy: this.messages.acknowledgement(b) }; 
  }); }
+ // Called only inside the registration serializer. No topic creation, Bot API
+ // call, ticket replay or fallback logon is part of a same-window transfer.
+ async inheritRefresh(connection, identity) {
+  const from = identity.refreshFrom, b = this.state.bindings.find(row => row.topic === from?.topic);
+  const live = b && this.live.get(b.topic), file = canonical(identity.sessionFile), parent = canonical(identity.parentSession);
+  const cwd = canonical(identity.cwd);
+  const handover = b && this.handovers.get(b.topic);
+  if (!b || !live || !this.online(b) || from.chatId !== this.chatId || from.id !== b.id || from.sessionFile !== b.sessionFile ||
+      from.lease !== live.lease || from.registration !== live.registration || live.connection === connection ||
+      this.refreshes.has(b.topic) || (handover && handover.phase !== 'confirmed') || !this.handoverQuiet(b) ||
+      identity.pid !== b.pid || !cwd || cwd !== canonical(b.cwd) || !file || !path.isAbsolute(identity.sessionFile) ||
+      !parent || parent !== canonical(b.sessionFile) || identity.lease === live.lease ||
+      this.state.bindings.some(row => row.id === identity.id || row.files.includes(file))) return null;
+  const policy = queuedMessages.managedPolicy(identity.managedPolicy);
+  if (b.managedIdentity && (!policy || Object.keys(policy).some(k => policy[k] !== b.managedIdentity[k]))) return null;
+  const pin = { id: identity.id, sessionFile: identity.sessionFile, lease: identity.lease, registration: randomBytes(16).toString('hex') };
+  const transfer = this.stageRefresh(b, live, connection, identity, pin);
+  // Persist exact successor pins before the host can retire the predecessor.
+  // This is only intent: ordinary ownership/restart still names the predecessor.
+  const previousPin = b.pendingRefresh;
+  b.pendingRefresh = pin;
+  try { await this.save(); }
+  catch (error) { b.pendingRefresh = previousPin; throw error; }
+  if (!this.connections.has(connection) || !this.online(b)) return null;
+  this.exposeRefresh(transfer);
+  const { next, successor } = transfer;
+  return { topic: b.topic, chatId: this.chatId, label: next.label, messageRegistration: pin.registration,
+   coverageEpoch: successor.coverageEpoch, windowPolicy: this.messages.acknowledgement(next),
+   refreshSessionId: next.id, refreshSessionFile: next.sessionFile };
+ }
+ stageRefresh(b, live, connection, identity, pin) {
+  const next = { ...b, id: pin.id, sessionFile: pin.sessionFile, files: [...b.files, canonical(pin.sessionFile)], model: this.safe(clean(identity.model)),
+   sessionName: this.safe(clean(identity.sessionName || identity.label)), activity: this.now(), transportOwner: { lease: pin.lease, registration: pin.registration } };
+  delete next.watchdog;
+  delete next.pendingRefresh;
+  const coverageEpoch = this.messages.advance(next);
+  return { b, live, next, successor: { connection, lease: pin.lease, heartbeat: this.now(), registration: pin.registration,
+   coverage: 'unknown', coverageEpoch, capabilities: Array.isArray(identity.capabilities) ? identity.capabilities : [], images: identity.images === true } };
+ }
+ exposeRefresh(op) {
+  this.state.bindings[this.state.bindings.indexOf(op.b)] = op.next;
+  this.live.set(op.b.topic, op.successor);
+  this.refreshes.set(op.b.topic, op);
+ }
+ completeRefresh(connection, request) { return this.serial(async () => {
+  const b = this.state.bindings.find(row => row.topic === request.topic);
+  const live = b && this.live.get(b.topic);
+  const refused = () => Error('Exact successor refresh not confirmed');
+  const exact = (row, owner) => request.id === row.id && request.sessionFile === row.sessionFile &&
+   request.lease === owner?.lease && request.registration === owner?.registration && typeof request.registration === 'string';
+  if (!b?.loggedOn || this.retirement(b) || !this.connections.has(connection)) throw refused();
+  let op = this.refreshes.get(b.topic);
+  if (op) {
+   if (op.next !== b || live !== op.successor || live.connection !== connection || !exact(b, live)) throw refused();
+  } else {
+   // A lost ACK after rename is a read-back, not a second transfer. A new
+   // socket must still use ordinary exact-registration reconnect before use.
+   if (exact(b, b.transportOwner) && (!live || live.connection === connection)) return { ok: true };
+   const pin = b.pendingRefresh, file = canonical(request.sessionFile);
+   // The published successor alone attempts commit. After disconnect/restart
+   // it can recover its prepared intent, never displace a live predecessor.
+   if (live || !pin || !exact(pin, pin) || request.pid !== b.pid || !file || canonical(request.cwd) !== canonical(b.cwd) ||
+       this.state.bindings.some(row => row.id === pin.id || row.files.includes(file))) throw refused();
+   op = this.stageRefresh(b, undefined, connection, request, pin);
+   this.exposeRefresh(op);
+  }
+  await this.save(op);
+  this.refreshes.delete(b.topic);
+  this.supervisor.observe(op.next, op.successor);
+  return { ok: true };
+ }); }
  reconnect(connection, request) { return this.serial(async () => {
   // Unlike logon/inherit: no file/parent search, topic creation, reopen,
   // queue reset or registration-token rotation. Local IPC remains a
   // bearer transport; continuity is not authentication of claimed authorship.
   const b = this.state.bindings.find(b => b.topic === request.topic);
-  if (!this.connections.has(connection) || this.retiredTransports.has(connection) || request.chatId !== this.chatId || !b || this.retirement(b) || !b.loggedOn || b.id !== request.id ||
+  if (!this.connections.has(connection) || this.retiredTransports.has(connection) || request.chatId !== this.chatId || !b || this.refreshes.has(b.topic) || this.retirement(b) || !b.loggedOn || b.id !== request.id ||
    !canonical(request.sessionFile) || canonical(b.sessionFile) !== canonical(request.sessionFile) ||
    typeof request.lease !== 'string' || !request.lease || typeof request.messageRegistration !== 'string' || !request.messageRegistration)
    throw Error('Transport continuity unavailable; ordinary registration required');
@@ -560,6 +641,16 @@ class Router {
   this.connections.delete(connection); this.retiredTransports.delete(connection); // liveness changes immediately, before any queued API work
   this.supervisor.disconnected(connection);
   return this.serial(async () => {
+   for (const [topic, op] of this.refreshes) {
+    if (op.successor.connection === connection && this.live.get(topic) === op.successor) {
+     // Abort (including no ACK): restore the still-connected exact receiver.
+     this.refreshes.delete(topic);
+     const index = this.state.bindings.indexOf(op.next);
+     this.state.bindings[index] = op.b;
+     if (op.live && this.connections.has(op.live.connection)) this.live.set(topic, op.live);
+     else this.live.delete(topic);
+    }
+   }
    for (const b of this.state.bindings) if (this.live.get(b.topic)?.connection === connection) {
     const lease = this.live.get(b.topic).lease;
     this.live.delete(b.topic);
@@ -657,7 +748,9 @@ class Router {
   return JSON.parse(JSON.stringify(r));
  }); }
  logoff(connection, request) { return this.serial(async () => {
-  const b = this.own(connection, request); this.supervisor.suppress(b); b.loggedOn = false; this.live.delete(b.topic); await this.messages.settle(b.topic); await this.save();
+  const b = this.own(connection, request);
+  if (this.refreshes.has(b.topic)) throw Error('Session refresh is in progress');
+  this.supervisor.suppress(b); b.loggedOn = false; delete b.pendingRefresh; this.live.delete(b.topic); await this.messages.settle(b.topic); await this.save();
   await this.title(b); await this.settleUncertain(b.topic);
   for (const ticket of Object.values(this.state.tickets)) if (ticket.topic === b.topic && ticket.status === 'accepted') ticket.status = 'interrupted';
   await this.save();
@@ -682,7 +775,7 @@ class Router {
   return { eligible: reason === 'eligible', reason, coverage };
  }
  status() {
-  return { mode: 'topics', capabilities: ['send_document', 'receive_attachments', queuedMessages.CAPABILITY, 'watchdog_v1', 'self_window_handover_v1'], polling: !!this.polling, chatId: this.chatId, lastError: this.safe(this.lastError), supervision: (this.state.supervisor || []).map(r => ({ topic: r.topic, stage: r.stage })), retirements: JSON.parse(JSON.stringify(this.state.retirements?.records || [])), sessions: this.state.bindings.map(b => ({ id: b.id, label: b.label, cwd: b.cwd, model: b.model, pid: b.pid, topic: b.topic, loggedOn: b.loggedOn, online: this.online(b), lastActivity: b.activity, sessionFile: b.sessionFile, messageRegistration: this.live.get(b.topic)?.registration,
+  return { mode: 'topics', capabilities: ['send_document', 'receive_attachments', queuedMessages.CAPABILITY, 'watchdog_v1', 'self_window_handover_v1', 'same_window_refresh_v1', 'same_window_refresh_reconcile_v1'], polling: !!this.polling, chatId: this.chatId, lastError: this.safe(this.lastError), supervision: (this.state.supervisor || []).map(r => ({ topic: r.topic, stage: r.stage })), retirements: JSON.parse(JSON.stringify(this.state.retirements?.records || [])), sessions: this.state.bindings.map(b => ({ id: b.id, label: b.label, cwd: b.cwd, model: b.model, pid: b.pid, topic: b.topic, loggedOn: b.loggedOn, online: this.online(b), lastActivity: b.activity, sessionFile: b.sessionFile, messageRegistration: this.live.get(b.topic)?.registration,
    retired: this.retirement(b)?.status === 'closed', retirement: this.retirement(b) ? JSON.parse(JSON.stringify(this.retirement(b))) : undefined,
    localMessage: this.localMessageEligibility(b), recordedWatchdog: watchdogFacts(b.watchdog, b.id) })) };
  }
@@ -740,6 +833,7 @@ class Router {
    } else if (command === '/where') {
     await this.text(topic, b ? `${b.label} → ${b.id}\n${b.cwd}\n${b.model}\n${this.online(b) ? 'online' : 'offline'}` : 'General/unbound topic: no session is bound here.');
    } else if (!b) await this.text(topic, 'This topic is unbound. Message not delivered. Use /sessions in General.');
+   else if (this.refreshes.has(topic)) await this.text(topic, 'Session refresh is in progress. Message not delivered; please try again.');
    else if (!this.online(b)) await this.text(topic, `${b.label} is offline. Message not delivered.`);
    else {
     const outstanding = Object.values(this.state.tickets).filter(t => t.topic === topic && ['offered', 'accepted'].includes(t.status));
@@ -789,7 +883,7 @@ class Router {
  handoverPrepare(connection, p) { return this.serial(async () => {
   const b = this.own(connection, p), live = this.live.get(b.topic);
   if (!/^[a-f0-9-]{36}$/.test(p.operation) || p.sessionFile !== b.sessionFile || p.topic !== b.topic ||
-      p.registration !== live.registration || !this.handoverQuiet(b) || this.handovers.has(b.topic) ||
+      p.registration !== live.registration || !this.handoverQuiet(b) || this.refreshes.has(b.topic) || this.handovers.has(b.topic) ||
       (b.retiredOwners?.length || 0) >= 1024) throw Error('Self handover preparation refused');
   const operation = { operation: p.operation, b, live, predecessor: b.id, file: b.sessionFile, phase: 'prepared' };
   this.handovers.set(b.topic, operation);
@@ -853,6 +947,7 @@ class Router {
    op.phase = 'committed'; op.receipt = receipt;
    Object.assign(b, nextBinding);
    delete b.watchdog;
+   delete b.pendingRefresh;
    delete b.policyScope; // Cross-window preference transfer is deliberately unsupported.
    delete b.managedIdentity;
    this.live.set(b.topic, nextLive);
@@ -944,6 +1039,7 @@ async function serve({ router, token, poll = true, expectedUsername, beforePoll,
     switch (request.action) {
      case 'logon': return router.register(connection, params);
      case 'inherit': return router.register(connection, params, true);
+     case 'refresh_commit_v1': return router.completeRefresh(connection, params);
      case 'reconnect': return router.reconnect(connection, params);
      case 'heartbeat': return router.heartbeat(connection, params);
      case 'session_shutdown_v1': return router.shutdownEvent(connection, params);
@@ -1170,6 +1266,11 @@ class Client {
   // A connect that never reached its request also needs finite closure. The
   // captured old socket must be absent/dead: do not close an established one.
   if (this.connecting && (!expectedSocket || expectedSocket.destroyed)) this.socket?.destroy();
+ }
+ expireRefreshCommit(expectedSocket) {
+  for (const [id, pending] of this.pending) if (pending.socket === expectedSocket && pending.action === 'refresh_commit_v1') {
+   this.pending.delete(id); pending.reject(Error('Refresh commit acknowledgement not confirmed'));
+  }
  }
  // Best effort on the CURRENT transport only. No pending ACK, connect, drain,
  // callback wait or delay in front of the established close-FIRST path.

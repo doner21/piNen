@@ -1,6 +1,7 @@
 import { promises as fsp, readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import outcome from './outcome-path.cjs';
+const { diagnosticsDir, isRefreshRequestId, outcomePath } = outcome;
 import { randomUUID } from "node:crypto";
 
 export type Phase = "idle" | "polling" | "command-in-flight" | "verifying" | "done" | "failed" | "cancelled";
@@ -58,12 +59,15 @@ const NEW_SESSION_CONFIRMATION = "session_shutdown:new";
 const DIAGNOSTICS_FILE = "agent-new-session-diagnostics.json";
 const REFRESH_DIRECTORY = "agent-new-session-refreshes";
 
-const REPLACEMENT_STAGES = ["before-switch", "preparation", "retirement", "construction", "apply", "setup", "rebind", "with-session"] as const;
+const LEGACY_REPLACEMENT_STAGES = ["before-switch", "preparation", "retirement", "construction", "apply", "setup", "rebind", "with-session"] as const;
+const REPLACEMENT_STAGES = ["guard", "before-switch", "preparation", "construction", "setup", "rebind", "startup", "receiver", "apply", "retirement", "activation", "with-session"] as const;
 type ReplacementStage = typeof REPLACEMENT_STAGES[number];
-type ReplacementOutcome = "pending" | "fulfilled" | "rejected" | "cancelled";
+type ReplacementOutcome = "pending" | "fulfilled" | "rejected" | "cancelled" | "warning";
+const failureCodes = new Set(['guard-refused', 'installation-unverified', 'installation-busy', 'scheduler-drain', 'veto', 'deadline', 'rejected', 'topic-refused', 'topic-unconfirmed', 'retirement-warning', 'activation-warning', 'kickoff-rejected']);
+type RefreshVeto = { extension: string; handler: number };
 type KickoffOutcome = "unobserved" | "not-requested" | "submitted" | "accepted" | "failed";
 interface ReplacementObservation {
-	schemaVersion: 1;
+	schemaVersion: 1 | 2;
 	requestId: string;
 	sequence: number;
 	stage: ReplacementStage | "host";
@@ -73,6 +77,9 @@ interface ReplacementObservation {
 	kickoff: KickoffOutcome;
 	actualWork: "unobserved";
 	failure?: "lifecycle-rejected" | "kickoff-rejected";
+	failureCode?: string;
+	veto?: RefreshVeto;
+	committed?: boolean;
 }
 
 /** One exact-request bounded snapshot, separate from legacy shutdown diagnostics
@@ -93,11 +100,11 @@ export function createReplacementObservation(requestId: string, hasKickoff: bool
 	// Neither a larger local counter nor matching recovered facts confer ownership.
 	let persistedBytes: string | undefined;
 	const persist = () => {
-		if (requestId.length > 96 || !/^new-\d+-[a-z0-9-]{0,64}$/i.test(requestId)) return;
+		const file = outcomePath(requestId);
+		if (!file) return;
 		let tmp: string | undefined;
 		try {
-			const dir = resolve(dirname(resolveCanonicalNewSessionDiagnosticsPath()), "agent-new-session-outcomes");
-			const file = resolve(dir, `${requestId}.json`);
+			const dir = dirname(file);
 			try {
 				// Refuse ALL competing/recovered snapshots, including identical facts
 				// and missing stages. Never merge/adopt another recorder's progress.
@@ -116,16 +123,24 @@ export function createReplacementObservation(requestId: string, hasKickoff: bool
 		} catch { /* unavailable evidence, not success or a new fatal error */ }
 		finally { if (tmp) { try { unlinkSync(tmp); } catch { /* best effort */ } } }
 	};
-	const onProgress = (event: { readonly stage: ReplacementStage | "host"; readonly outcome: ReplacementOutcome }) => {
+	const onProgress = (event: { readonly stage: ReplacementStage | "host"; readonly outcome: ReplacementOutcome; readonly veto?: RefreshVeto; readonly failure?: { code: string; committed: boolean } }) => {
 		// Explicit allowlists, never spread or stringify caller values.
 		const { stage, outcome } = event;
-		if (!["pending", "fulfilled", "rejected", "cancelled"].includes(outcome) || row.host !== "pending") return;
+		if (!["pending", "fulfilled", "rejected", "cancelled", "warning"].includes(outcome) || row.host !== "pending") return;
+		if (stage === "guard") row.schemaVersion = 2;
+		if (event.failure && failureCodes.has(event.failure.code) && typeof event.failure.committed === 'boolean') {
+			row.failureCode = event.failure.code;
+			row.committed = event.failure.committed;
+		}
+		if (event.veto && /^[a-zA-Z0-9_./-]{1,128}$/.test(event.veto.extension) && Number.isSafeInteger(event.veto.handler) && event.veto.handler > 0) {
+			row.veto = { extension: event.veto.extension, handler: event.veto.handler };
+		}
 		if (stage === "host") {
 			if ((outcome === "pending" && started) || (terminalStage && outcome !== terminalStage)) return;
 			started = true;
 			row.host = outcome;
 		} else {
-			const next = REPLACEMENT_STAGES.indexOf(stage);
+			const next = (row.schemaVersion === 2 ? REPLACEMENT_STAGES : LEGACY_REPLACEMENT_STAGES as readonly string[]).indexOf(stage);
 			if (!started || terminalStage || next < 0 || next < rank || row.stages[stage] === outcome ||
 				(row.stages[stage] && row.stages[stage] !== "pending")) return;
 			rank = next;
@@ -174,13 +189,9 @@ function requestEpoch(requestId: string | undefined): number | undefined {
  */
 export function resolveCanonicalNewSessionDiagnosticsPath(
 	env: Readonly<Record<string, string | undefined>> = process.env,
-	userHome: string = homedir(),
+	userHome?: string,
 ): string {
-	const configuredPiHome = env.PI_HOME?.trim();
-	const piHome = configuredPiHome
-		? resolve(userHome, configuredPiHome)
-		: resolve(userHome, ".pi");
-	return resolve(piHome, "agent", DIAGNOSTICS_FILE);
+	return resolve(diagnosticsDir(env, userHome), DIAGNOSTICS_FILE);
 }
 
 function applyCanonicalDefaults(
@@ -239,8 +250,7 @@ async function recordConfirmedRefresh(
 	if (
 		patch.newSessionConfirmed !== true ||
 		patch.confirmedBy !== NEW_SESSION_CONFIRMATION ||
-		(patch.requestId?.length ?? 0) > 96 ||
-		!/^new-\d+-[a-z0-9-]{0,64}$/i.test(patch.requestId ?? "") ||
+		!isRefreshRequestId(patch.requestId) ||
 		!Number.isSafeInteger(patch.confirmedAt) || patch.confirmedAt! <= 0
 	) return;
 	const recordCwd = patch.cwd ?? cwd;

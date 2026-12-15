@@ -158,8 +158,9 @@ async function discover(sdk, request, settings) {
  }
  const adapter = await resourcePath(request.telegramExtension,request);
  const window = await resourcePath(path.join(__dirname,'..','extensions','window','index.ts'),request);
- const overrides = new Set([adapter,window,path.join(agentDir,'extensions','telegram-pi','index.ts'),path.join(agentDir,'extensions','window','index.ts')].map(p=>p.toLowerCase()));
- result.extensions = [adapter,...result.extensions.filter(p=>!overrides.has(p.toLowerCase())),window];
+ const compaction = await resourcePath(path.join(__dirname,'..','extensions','context-awareness.ts'),request);
+ const overrides = new Set([adapter,window,compaction,path.join(agentDir,'extensions','telegram-pi','index.ts'),path.join(agentDir,'extensions','window','index.ts'),path.join(agentDir,'extensions','context-awareness.ts')].map(p=>p.toLowerCase()));
+ result.extensions = [adapter,...result.extensions.filter(p=>!overrides.has(p.toLowerCase())),window,compaction];
  for (const kind of kinds) result[kind] = [...new Map(result[kind].map(p=>[p.toLowerCase(),p])).values()];
  return result;
 }

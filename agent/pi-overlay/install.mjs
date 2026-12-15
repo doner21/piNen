@@ -3,9 +3,27 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
+import {withTerminalRun, withTerminalHost, withRunnerSettle} from './terminal-outcome.mjs';
+import { refreshTransforms } from './refresh.mjs';
+import fence from '../window/refresh-fence.cjs';
+const terminalTransforms = new Map([['dist/core/agent-session.js',withTerminalRun],['dist/core/host-work.js',withTerminalHost],['dist/core/extensions/runner.js',withRunnerSettle]]);
 const pkg = '@earendil-works/pi-coding-agent', ver = '0.87.1';
 const aiPrefix = 'node_modules/@earendil-works/pi-ai/';
 const tuiPrefix = 'node_modules/@earendil-works/pi-tui/';
+// Known extended overlay preimages; rebuild from the authenticated stock originals.
+const priorTerminal = {
+  'dist/core/agent-session.js': ['32ae1b90f72daae11ebcfd57320005702ada38f1c42ee4c1de5646ed556291e9', '3820629f29f99dd12ef0807b91e4f6a4ec57ad345e0ccc4f0e2ae2433c4e092f', 'c01eaf4e415411886ab58fb6235687f6e99eda53e4b04fa66e1fe6146ead3ac4'],
+  'dist/core/extensions/runner.js': ['ded267e3ccc52044010d276895a8bbcd33a652344fc448a5dd560e8619c64cd3', '1e71e5feacb94ac0d4eab00e4e918bbe65bb820ca2b13879be5c6d96eb68444e'],
+  'dist/core/host-work.js': ['4e2056e2e6a456557c2df6f0fb02579bb5642312cac9d04051fde3da86300716', '0c02b7551196e980977b3d5896079a356ee356c92ededaf3e9173978e2a940a2', '7c087311f511996a4ff1ae758234d679678b02c260ab81c9fcdfac80c2652ac6', '047c934b4c37f07377519ee5fd834359421bbe00ba67171ae02072eacffecba4'],
+};
+const priorRefresh = {
+  'dist/core/agent-session.js': ['938cf43ae51951a8c295b048a5416e9f97e1a323cceb46b714a626835f1039e6', 'd941033b134e3978bdae7d092905d35edf0556553d5cae091c72f1f2041b3388', '18f116a28c770c31c13fb2065501dc31379511752d6f5bd9822b2aa66149f7c8'],
+  'dist/core/agent-session-runtime.js': ['98615736fcfeb5c0779347af66ae85484fc3596417113305a1277c8a14a75403', 'ae89b3729f0911b3219ff4506397ee02553c9b7c8e83fc8f376cd2470d16cee5', '0fd9282463ebfcc09b5bdb964a9fbe8fc6b1b85010c8f73eaf17df249f494954'],
+  'dist/core/extensions/runner.js': ['26fc9d021c7055188597e21d074cf292d38573d8e104fa59fd11bb91613c3319', '3ccd10bd238422e08fd5b7fc20d23fe6a02dea1a17a6411cc5e805d01c51f58e', 'e433512123724beaa7ce639ccc5d98bdfc9fc11a0d29097b2c5c900f3fa35caf', '980ebf8e65734874fe5aa4608aa237ec85c74b52ea046687c08d66bf13b53938'],
+  'dist/core/extensions/types.d.ts': ['3dac26dc7644e4531f200a3fed3baf01d943ef16f4f8a0fbe870e8d56713cb24', '0b2abb200df3e36244bafcaa6b5c0cf8ccd92ce6d0ec661ac3a2c988d02f8753', '3dc41e6b9470b0c433649a05b3aad69c41c12f3a6ba9792ccddb0dea9f7885cf'],
+  'dist/modes/interactive/host-controller.js': 'e3f44a9e24654a8b452c8ce79c58a480ac73ef0e5bd1a956050765c4bf50422c',
+  'dist/modes/interactive/interactive-mode.js': '8f4faa57476536a1d4289832c5323e505b83b31347095642120a7d9c0c6f3fe4',
+};
 const storage = '.pinen-overlay-0.87.1';
 // Follow-up to the PC2 inventory: the bundled editor has its own fd call,
 // separate from the already-hidden modular TUI and the find tool.
@@ -77,7 +95,7 @@ export function assertStockVersion(packageRoot) {
   return root;
 }
 
-function loadManifest() {
+function loadManifest(refresh = true) {
   const raw = fs.readFileSync(new URL('./manifest.json', import.meta.url));
   const data = JSON.parse(raw);
   const tuiRaw = fs.readFileSync(new URL('./manifest-tui.json', import.meta.url));
@@ -103,6 +121,25 @@ function loadManifest() {
   if (entry?.after !== autocomplete.previous) fail('Unexpected bundled autocomplete base');
   entry.previous = entry.after;
   entry.after = autocomplete.after;
+  const pins = JSON.parse(fs.readFileSync(new URL('./manifest-terminal.json',import.meta.url)));
+  if (Object.keys(pins).length !== terminalTransforms.size) fail('Unexpected terminal inventory');
+  for (const file of terminalTransforms.keys()) {
+    const row = data.files.find(x=>x.file===file);
+    if (!row || !hex(pins[file]) || row.after===pins[file]) fail(`Invalid terminal postimage: ${file}`);
+    row.previous=row.after; row.after=pins[file];
+    row.refreshPrevious = [priorTerminal[file]].flat();
+  }
+  if (refresh) {
+    const pins = JSON.parse(fs.readFileSync(new URL('./manifest-refresh.json', import.meta.url)));
+    if (Object.keys(pins).length !== refreshTransforms.size) fail('Unexpected refresh inventory');
+    for (const file of refreshTransforms.keys()) {
+      const row = [...data.files, ...tui.files].find(x => x.file === file);
+      if (!row || !hex(pins[file]) || row.after === pins[file]) fail(`Invalid refresh postimage: ${file}`);
+      row.refreshBase = row.after;
+      row.refreshPrevious = [...(row.refreshPrevious ?? []), priorRefresh[file] ?? []].flat();
+      row.after = pins[file];
+    }
+  }
   // This receipt authenticates the original stock backups; neither their
   // hashes nor their order changed in the follow-up.
   return { digest: sha(Buffer.concat([raw, Buffer.from('\0'), tuiRaw, Buffer.from('\0' + mirrors.map(x => x.file).join('\0'))])), files: [...data.files, ...tui.files, ...mirrors] };
@@ -114,10 +151,35 @@ function hideAutocomplete(entry, previous) {
   if (sha(result) !== entry.after) fail(`Autocomplete patch hash mismatch: ${entry.file}`);
   return result;
 }
+function upgradeImage(entry, previous) {
+  if(entry.file===autocomplete.file) return hideAutocomplete(entry,previous);
+  let result = previous;
+  if (entry.previous === sha(result)) {
+    const transform = terminalTransforms.get(entry.file);
+    if (!transform) fail(`Unexpected previous bytes: ${entry.file}`);
+    result = Buffer.from(transform(result.toString('utf8')));
+    if (sha(result) !== (entry.refreshBase ?? entry.after)) fail(`Terminal patch hash mismatch: ${entry.file}`);
+  }
+  if (entry.refreshBase) {
+    if (sha(result) !== entry.refreshBase) fail(`Refresh base mismatch: ${entry.file}`);
+    result = Buffer.from(refreshTransforms.get(entry.file)(result.toString('utf8')));
+  }
+  if (sha(result) !== entry.after) fail(`Overlay patch hash mismatch: ${entry.file}`);
+  return result;
+}
+export function buildRefreshPins(packageRoot) {
+  const root = assertStockVersion(packageRoot);
+  const { files } = loadManifest(false);
+  return Object.fromEntries([...refreshTransforms].map(([file, transform]) => {
+    const entry = files.find(e => e.file === file);
+    return [file, sha(transform(postimage(entry, bytes(root, file)).toString('utf8')))];
+  }));
+}
 function postimage(entry, base) {
   const { file, before, after, spans, added } = entry;
   if ((base === null ? null : sha(base)) !== before) fail(`Stock hash mismatch: ${file}`);
-  if (before === null) return Buffer.from(added);
+  const transform = entry.previous || entry.refreshBase;
+  if (before === null) return transform ? upgradeImage(entry,Buffer.from(added)) : Buffer.from(added);
   const lines = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(base).match(/[^\n]*\n|[^\n]+$/g) ?? [];
   let cursor = 0, out = '';
   for (const { at, remove, lines: replacement } of spans) {
@@ -126,14 +188,14 @@ function postimage(entry, base) {
     cursor = at + remove;
   }
   const result = Buffer.from(out + lines.slice(cursor).join(''));
-  if (sha(result) !== (entry.previous ?? after)) fail(`Patched hash mismatch: ${file}`);
-  return entry.previous ? hideAutocomplete(entry, result) : result;
+  if (sha(result) !== (entry.previous ?? entry.refreshBase ?? after)) fail(`Patched hash mismatch: ${file}`);
+  return transform ? upgradeImage(entry, result) : result;
 }
 function snapshot(root, files) {
   return files.map(entry => {
     const value = bytes(root, entry.file);
     const digest = value === null ? null : sha(value);
-    const state = digest === entry.before ? 'stock' : digest === entry.after ? 'patched' : digest === entry.previous ? 'previous' : fail(`Refusing unknown bytes: ${entry.file}`);
+    const state = digest === entry.before ? 'stock' : digest === entry.after ? 'patched' : (digest === entry.previous || digest === entry.refreshBase || entry.refreshPrevious?.includes(digest)) ? 'previous' : fail(`Refusing unknown bytes: ${entry.file}`);
     return { entry, value, state, digest };
   });
 }
@@ -164,20 +226,23 @@ function restoreRows(root, plan, digest) {
     return pre;
   });
 }
-export function run(action, packageRoot) {
+export async function run(action, packageRoot) {
   const root = assertStockVersion(packageRoot);
   const { files, digest } = loadManifest();
   const plan = snapshot(root, files);
   const have = state => plan.every(row => row.state === state);
   const original = have('stock'), applied = have('patched');
   const upgrade = !applied && plan.every(row => row.state === 'previous' || row.state === 'patched');
+  const rebuild = plan.some(row => row.entry.refreshPrevious?.includes(row.digest)) ? restoreRows(root, plan, digest) : undefined;
+  const nextImage = ({ entry, value, state, digest }, n) => state === 'stock' ? postimage(entry, value)
+    : state !== 'previous' ? value : entry.refreshPrevious?.includes(digest) ? postimage(entry, rebuild[n]) : upgradeImage(entry, value);
   if (action === 'verify') { if (!applied) fail('Overlay is not fully applied'); return 'Verified 94 overlay files (including pi-ai mirrors and pi-tui)'; }
   if (action === 'check') {
     if (!original && !applied && !upgrade) fail('Mixed state: inspect or undo before applying');
     if (original) for (const { entry, value } of plan) postimage(entry, value);
     if (upgrade) {
-      for (const { entry, value, state } of plan) if (state === 'previous') hideAutocomplete(entry, value);
-      return 'Previous overlay verified; bundled autocomplete update available';
+      plan.forEach(nextImage);
+      return 'Previous overlay verified; pinned overlay update available';
     }
     return original ? 'Stock Pi 0.87.1 verified; all 94 postimages build' : 'All 94 overlay files already applied';
   }
@@ -185,12 +250,18 @@ export function run(action, packageRoot) {
   if (action === 'apply' && applied) return 'All 94 overlay files already applied';
   if (action === 'undo' && original) return 'All 94 targets are stock';
   if (action === 'apply' && !original && !upgrade) fail('Mixed state: inspect or undo before applying');
-  const to = action === 'apply' ? plan.map(({ entry, value, state }) => state === 'previous' ? hideAutocomplete(entry, value) : state === 'stock' ? postimage(entry, value) : value) : restoreRows(root, plan, digest);
+  const to = action === 'apply' ? plan.map(nextImage) : restoreRows(root, plan, digest);
   const stateDir = locate(root, storage, 'directory');
   fs.mkdirSync(stateDir, { recursive: true });
-  const lock = locate(root, `${storage}/lock`, 'directory');
-  fs.mkdirSync(lock);
+  const release = await fence.tryInstallationFence(root);
+  if (!release) fail('Pi installation fence busy (legacy orphan requires offline verification)');
   try {
+    // The older overlay installer uses a mkdir lock. Leave a permanent marker
+    // directory so it cannot publish concurrently with the new installer.
+    const legacyOverlay = locate(root, `${storage}/lock`, 'directory');
+    const blocker = locate(root, `${storage}/lock/os-fence`, 'file');
+    if (!read(legacyOverlay)) { fs.mkdirSync(legacyOverlay); saveNew(blocker, Buffer.from('piNen OS fence v1\n')); }
+    else if (bytes(root, `${storage}/lock/os-fence`)?.toString() !== 'piNen OS fence v1\n') fail('Previous overlay writer lock requires offline inspection');
     if (snapshot(root, files).some((row, n) => row.state !== plan[n].state)) fail('Target changed before writing');
     if (action === 'apply') {
       const keep = locate(root, `${storage}/backup`, 'directory');
@@ -210,12 +281,18 @@ export function run(action, packageRoot) {
     }
     if (!snapshot(root, files).every(row => row.state === (action === 'apply' ? 'patched' : 'stock'))) fail('Readback mismatch');
     return action === 'apply' ? 'Applied and verified 94 overlay files; originals retained' : 'Restored and verified all stock hashes; originals retained';
-  } finally { fs.rmdirSync(lock); }
+  } finally { await release(); }
 }
 if (process.argv[1] && samePath(path.resolve(process.argv[1]), fileURLToPath(import.meta.url))) {
   try {
     const [, , action, root, ...extra] = process.argv;
-    if (!action || !root || extra.length) fail('Usage: node install.mjs check|apply|verify|undo <Pi package root>');
-    console.log(run(action, root));
+    if (!action || !root) fail('Usage: node install.mjs check|apply|verify|undo <Pi package root>');
+    if (action === 'legacy-lock-identity' && extra.length === 0) console.log(fence.getLegacyIdentity(assertStockVersion(root)) ?? 'absent');
+    else if (action === 'quarantine-offline-legacy-lock' && extra.length === 1) {
+      const release = await fence.tryInstallationFence(assertStockVersion(root), { offlineLegacyIdentity: extra[0] });
+      if (!release) fail('Legacy lock could not be verified');
+      await release(); console.log('Offline legacy fence quarantined');
+    } else if (extra.length === 0) console.log(await run(action, root));
+    else fail('Unexpected installer arguments');
   } catch (error) { console.error(`Pi overlay: ${error.message}`); process.exitCode = 1; }
 }

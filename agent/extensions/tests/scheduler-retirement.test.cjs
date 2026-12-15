@@ -19,6 +19,7 @@ for (const lifecycle of [false, true]) {
     const notifications = [], cleared = [];
     const native = {
       guardedSchedulerFileSystem: fsp => fsp,
+      registerSettleReceiver() {},
       registerSchedulerCleanup(_capability, cleanup) { nativeCleanup = cleanup; },
     };
     const context = vm.createContext({

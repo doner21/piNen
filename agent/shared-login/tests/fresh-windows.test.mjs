@@ -28,7 +28,7 @@ const errors=[];let touches=0;
 const originals=[];
 async function check(name,fn){try{await fn();console.log('PASS '+name);}catch(e){errors.push(name);console.error('FAIL '+name+': '+e.message);}}
 try{
- const graphs=prepareGraphs(path.join(root,'sdk'));
+ const graphs=await prepareGraphs(path.join(root,'sdk'));
  const sdk=await import(graphs.sdk),catalog=await sdk.ModelRuntime.create({modelsPath:null,refreshOnCreate:false});
  const model=catalog.getModels('openai-codex')[0];assert.ok(model);
  for(const shape of ['head','live']){

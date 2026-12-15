@@ -18,7 +18,7 @@ const restoreTransport = installFixtureTransport(async (url, options) => {
   return new Response(JSON.stringify({ error: { message: 'fixture diagnostic ' + access, type: 'invalid_request_error', code: 'invalid_request_error' } }), { status: 400, headers: { 'content-type': 'application/json' } });
 });
 try {
-  const graphs = prepareGraphs(path.join(root, 'sdk'));
+  const graphs = await prepareGraphs(path.join(root, 'sdk'));
   const sdk = await import(graphs.sdk);
   const runtime = await sdk.ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
   const model = runtime.getModel('openai-codex', 'gpt-6-astra'); assert.ok(model);

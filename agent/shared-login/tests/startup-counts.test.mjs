@@ -28,7 +28,7 @@ async function run(name,sdkRoot,script,args=[]){
  return result;
 }
 try{
- const graphs=prepareGraphs(path.join(root,'sdk'));
+ const graphs=await prepareGraphs(path.join(root,'sdk'));
  for(const [shape,cli]of [['modular',graphs.modularCli],['bundle',graphs.cli]]){
   await run(shape+'-list',graphs.root,cli,['--list-models','openai-codex']);
   const json=await run(shape+'-json',graphs.root,cli,['--mode','json','-p','--no-session','--no-extensions','--no-skills','--no-prompt-templates','--no-themes','--no-context-files','--offline']);
@@ -38,7 +38,7 @@ try{
  // including the REAL substrate prompt/session preparation and SDK dependency.
  const host=path.join(root,'host');fs.mkdirSync(host);
  for(const rel of ['node_modules','pi-orchestrator-extension/src','pi-orchestrator-extension/package.json','agent/shared-login'])fs.cpSync(path.join(tree,rel),path.join(host,rel),{recursive:true,errorOnExist:true,force:false,filter(p){if(fs.lstatSync(p).isSymbolicLink())throw Error('LINK_REFUSED');return path.resolve(p)!==path.resolve(path.join(tree,'node_modules/@earendil-works/pi-coding-agent'));}});
- const hostSdk=path.join(host,'node_modules/@earendil-works/pi-coding-agent');prepareGraphs(hostSdk);
+ const hostSdk=path.join(host,'node_modules/@earendil-works/pi-coding-agent');await prepareGraphs(hostSdk);
  const driver=path.join(root,'host-startup.mjs');
  fs.writeFileSync(driver,`import path from 'node:path';import {pathToFileURL} from 'node:url';import {createRequire} from 'node:module';globalThis.fixtureMetricPhase='SDK-session';const sdk=await import(pathToFileURL(${JSON.stringify(hostSdk+'/dist/index.js')}).href);const modelRuntime=await sdk.ModelRuntime.create({modelsPath:null,allowModelNetwork:false});const settingsManager=sdk.SettingsManager.inMemory({transport:'sse',cacheWarming:'off',compaction:{enabled:false},retry:{enabled:false,provider:{maxRetries:0}}});const services=await sdk.createAgentSessionServices({cwd:process.cwd(),modelRuntime,settingsManager,resourceLoaderOptions:{noExtensions:true,noSkills:true,noPromptTemplates:true,noThemes:true,noContextFiles:true}});const made=await sdk.createAgentSessionFromServices({services,sessionManager:sdk.SessionManager.inMemory(process.cwd()),model:modelRuntime.getModel('openai-codex','gpt-6-astra'),noTools:'all'});made.session.dispose();globalThis.fixtureMetricPhase='actual-helper-prompt';process.env.PI_CLI_PATH=${JSON.stringify(hostSdk+'/dist/cli.js')};const require=createRequire(${JSON.stringify(hostSdk+'/package.json')});const jiti=require('jiti')(import.meta.url,{fsCache:false,moduleCache:false});const substrate=await jiti.import(${JSON.stringify(host+'/pi-orchestrator-extension/src/substrate.ts')});const result=await substrate.resolveCompleteWorkerLaunchPrompt({cwd:process.cwd(),profile:{name:'fixture',provider:'openai-codex',model:'gpt-6-astra:high',tools:[]},appendedSystemPrompt:'fixture'});if(result.provider!=='openai-codex'||result.thinkingLevel!=='high')throw Error('ROUTE_CHANGED');console.log(JSON.stringify({prepared:true}));`);
  await run('session-and-real-helper',hostSdk,driver);

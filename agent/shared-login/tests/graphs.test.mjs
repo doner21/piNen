@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { prepareGraphs } from './graphs.mjs';
+import { hash } from '../patches/transform.mjs';
 import { startService } from '../service.mjs';
 const root = process.env.SHARED_LOGIN_TEST_ROOT;
 const red = process.env.SHARED_LOGIN_RED === '1';
@@ -15,7 +16,10 @@ const service = await startService({ directory: dir, fixture: true, initialCrede
   type: 'oauth', access: 'fake-access-canary', refresh: 'fake-refresh-canary', accountId: 'fake-account', expires: 1,
 }, adapter: { refresh: async () => { renewals++; return { type: 'oauth', access: 'renewed-access', refresh: 'renewed-refresh', accountId: 'fake-account', expires: Date.now() + 3600000 }; } } });
 try {
-  const graphs = prepareGraphs(path.join(root, 'graphs'), !red);
+  const graphs = await prepareGraphs(path.join(root, 'graphs'), !red);
+  if (!red) for (const { rel, after } of graphs.manifest.entries) {
+    assert.equal(hash(fs.readFileSync(path.join(graphs.root, rel))), after, `${rel}: graph returned before installation finished`);
+  }
   const runtimes = [];
   const selectedGraphs = process.env.SHARED_LOGIN_BUNDLE_ONLY === '1' ? [['bundledCLI', graphs.bundle]] : [['modular', graphs.modular], ['bundledCLI', graphs.bundle]];
   for (const [name, url] of selectedGraphs) {

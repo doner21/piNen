@@ -55,6 +55,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	type ExtensionContext,
+	type SessionEntry,
 	type ExtensionCommandContext,
 	type SessionStartEvent,
 	type AgentBeforeSettleEvent,
@@ -73,6 +74,7 @@ const nativeRequire = createRequire(__filename);
 const canonicalOwnerPath = realpathSync(join(dirname(__filename), "store-owner.cjs"));
 const storeOwner: typeof import('./store-owner.cjs') = nativeRequire(canonicalOwnerPath);
 const fsp = storeOwner.guardedSchedulerFileSystem(rawFsp);
+const { isRefreshRequestId, outcomePath } = nativeRequire('../agent-new-session/outcome-path.cjs');
 import { Type, type Static } from "typebox";
 
 // ---------------------------------------------------------------------------
@@ -94,6 +96,9 @@ const MAX_PENDING_PER_CWD = 200;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 /** Hard cap on total stored records (oldest terminal dropped first). */
 const MAX_RECORDS = 1000;
+/** Bound the exact-request lookups in one read-only refresh wake. */
+const MAX_REFRESH_RUNS = 32;
+const TERMINAL_STATUS_MESSAGE = 'Read-only terminal check-in: report current status only. No task, tool or worker replay.';
 /** A `delivering` record older than this is considered crashed -> failed. */
 const STUCK_DELIVERING_MS = 10 * 60 * 1000;
 /** Bounded backoff for transient Windows contention while atomically replacing
@@ -120,7 +125,8 @@ export type ScheduleStatus =
 export type ScheduleCreatedBy = "tool" | "slash";
 
 export interface ScheduleRecord {
-	kind?: "watchdog-v1";
+	kind?: "watchdog-v1" | "settle-inspection-v1";
+	incident?: { sessionId: string; branchEntry: string; run: string; statusRoute?: string; refresh?: true; additionalRefreshRuns?: string[] };
 	watchdogOwner?: { sessionKey: string; sessionId: string; workId: string };
 	/** Explicit ownership, never inferred from a label. */
 	recoveryOwner?: { sessionKey: string; workId: string };
@@ -147,6 +153,8 @@ export interface ScheduleRecord {
 	originSessionFile?: string;
 	/** Explicit destination session; takes precedence over the origin fallback. */
 	targetSessionFile?: string;
+	/** Target session id stamped by a confirmed `/new` for a locally owned wake. */
+	localRetargetSessionId?: string;
 	/** Whether the schedule was created via the tool or a slash command. */
 	createdBy?: ScheduleCreatedBy;
 	/** Epoch ms when the record was last mutated. */
@@ -157,6 +165,8 @@ export interface ScheduleRecord {
 	triggeredAt?: number;
 	/** Epoch ms when the message was actually delivered. */
 	deliveredAt?: number;
+	/** Unique persisted user entry observed during confirmation; never backfill legacy records. */
+	deliveryEntryId?: string;
 	/** Epoch ms when cancelled. */
 	cancelledAt?: number;
 	/** Reason for failure. */
@@ -266,7 +276,10 @@ interface PendingDeliveryConfirmation {
 	previousOverdue?: boolean;
 	envelope?: string;
 	work?: WorkState;
+	incident?: ScheduleRecord['incident'];
 	sent: boolean;
+	preflight?: 'pending' | 'admitted' | 'rejected';
+	inspectionEnded?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +709,7 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 			store.schedules[id] = {
 				id: r.id,
 				kind: r.kind,
+				incident: r.incident,
 				watchdogOwner: r.watchdogOwner,
 				recoveryOwner: r.recoveryOwner,
 				recoveryConditional: r.recoveryConditional === true,
@@ -712,11 +726,13 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 				originCwd: r.originCwd,
 				originSessionFile: r.originSessionFile,
 				targetSessionFile: r.targetSessionFile,
+				localRetargetSessionId: typeof r.localRetargetSessionId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(r.localRetargetSessionId) ? r.localRetargetSessionId : undefined,
 				createdBy: r.createdBy,
 				updatedAt: r.updatedAt,
 				claimToken: r.claimToken,
 				triggeredAt: r.triggeredAt,
 				deliveredAt: r.deliveredAt,
+				deliveryEntryId: r.status === 'delivered' && typeof r.deliveryEntryId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(r.deliveryEntryId) ? r.deliveryEntryId : undefined,
 				cancelledAt: r.cancelledAt,
 				failureReason: r.failureReason,
 				overdue: r.overdue,
@@ -728,10 +744,23 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 				|| ![r.targetSessionFile, r.originSessionFile].some(value => typeof value === "string" && value.trim().length > 0));
 			const invalidIdentity = [r.successorId, r.predecessorId].some(value => value !== undefined
 				&& (typeof value !== "string" || !value.trim() || value.trim() !== value || value === r.id));
-			const invalidCheck = (r.kind !== undefined || r.watchdogOwner !== undefined) && (r.kind !== "watchdog-v1" || !r.watchdogOwner
+			const settle = id.startsWith('settle-') || r.kind === 'settle-inspection-v1' || r.incident !== undefined;
+			const invalidSettle = settle && !(id === r.id && id.startsWith('settle-') && r.kind === 'settle-inspection-v1'
+				&& typeof r.targetSessionFile === 'string' && !!r.targetSessionFile && r.targetSessionFile === r.originSessionFile
+				&& (r.incident?.refresh === true ? r.recoveryOwner === undefined && r.incident.statusRoute === undefined :
+					r.incident?.refresh === undefined && r.recoveryOwner?.sessionKey === normalizeSessionFileKey(r.targetSessionFile) && typeof r.recoveryOwner.workId === 'string' && !!r.recoveryOwner.workId)
+				&& r.incident && [r.incident.sessionId,r.incident.branchEntry,r.incident.run].every(v => typeof v === 'string' && v.length > 0 && v.length <= 128)
+				&& (r.incident.additionalRefreshRuns === undefined || ((r.incident.refresh === true || r.incident.statusRoute !== undefined)
+					&& Array.isArray(r.incident.additionalRefreshRuns)
+					&& r.incident.additionalRefreshRuns.length + Number(r.incident.refresh === true) <= MAX_REFRESH_RUNS
+					&& r.incident.additionalRefreshRuns.every(run => typeof run === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(run))
+					&& new Set([r.incident.run, ...r.incident.additionalRefreshRuns]).size === r.incident.additionalRefreshRuns.length + 1))
+				&& (r.incident.statusRoute === undefined || (typeof r.incident.statusRoute === 'string' && r.incident.statusRoute.length > 0 && r.incident.statusRoute.length <= 8192))
+				&& r.watchdogOwner === undefined && r.coordinatorOwner === undefined && r.successorInMinutes === undefined && r.successorId === undefined && r.predecessorId === undefined);
+			const invalidCheck = !settle && (r.kind !== undefined || r.watchdogOwner !== undefined) && (r.kind !== "watchdog-v1" || !r.watchdogOwner
 				|| ![r.watchdogOwner.sessionKey, r.watchdogOwner.sessionId, r.watchdogOwner.workId].every(v => typeof v === "string" && !!v)
 				|| !deliveryTargetSessionFile(r) || r.recoveryOwner !== undefined || r.successorInMinutes !== undefined);
-			if (invalidDelay || invalidIdentity || invalidCheck) {
+			if (invalidDelay || invalidIdentity || invalidCheck || invalidSettle) {
 				normalized.status = "failed";
 				normalized.failureReason = [r.failureReason, "Invalid persisted successor contract; delivery refused."].filter(Boolean).join("; ");
 				delete normalized.successorInMinutes;
@@ -987,8 +1016,8 @@ async function readStoreRaw(readOnly = false, recoveryObservation?: { available:
 	const { store: storePath, dir } = storeOwner.storagePaths();
 	if (!readOnly) try {
 		await fsp.mkdir(dir, { recursive: true });
-	} catch {
-		/* ignore */
+	} catch (error) {
+		if (storeOwner.isStaleSchedulerEpoch(error)) throw error;
 	}
 	try {
 		const raw = await fsp.readFile(storePath, "utf8");
@@ -1016,6 +1045,7 @@ async function readStoreRaw(readOnly = false, recoveryObservation?: { available:
 		return readOnly ? parsed : normalized;
 	} catch (e) {
 		const err = e as NodeJS.ErrnoException;
+		if (storeOwner.isStaleSchedulerEpoch(e)) throw e;
 		if (!readOnly && err.code === "ENOENT") return emptyStore();
 		// An established unreadable/corrupt store is NOT first use. Never replace
 		// it with fresh recovery authority (or destroy ordinary schedules).
@@ -1058,8 +1088,8 @@ async function writeStoreAtomic(store: SchedulerStore, committed?: () => void): 
 		committed?.();
 	} finally {
 		// A successful rename consumes the temp path. On failure, remove only our
-		// private temp file; the existing destination is never unlinked.
-		await fsp.unlink(tmp);
+		// private temp file; refusal before acquisition has nothing to clean up.
+		await fsp.discardStoreTemp(tmp);
 	}
 }
 
@@ -1167,6 +1197,9 @@ class SchedulerRuntime {
 	/** Set as soon as ordinary input begins. A due timer must then wait for
 	 *  agent_settled instead of starting an overlapping prompt during tool work. */
 	private boundaryBlocked = false;
+	private pendingInputs = new Set<object>();
+	private wakeBoundary?: PendingDeliveryConfirmation;
+	private get boundaryReserved(): boolean { return this.boundaryBlocked || !!this.wakeBoundary || this.pendingInputs.size !== 0; }
 	private switchHeld: SchedulerGeneration | undefined;
 	/** Claimed records remain here until their wake user entry is observable in
 	 *  the durable session tree. Calling sendUserMessage is not confirmation. */
@@ -1179,7 +1212,7 @@ class SchedulerRuntime {
 	private inputRevision = 0;
 	private closed = false;
 
-	private recoveryGuard: { generation: number; inputRevision: number; work: WorkState } | undefined;
+	private recoveryGuard: { generation: number; inputRevision: number; work: WorkState; terminal?: boolean; claim?: PendingDeliveryConfirmation } | undefined;
 	private finalAssistant: { stopReason?: string; errorMessage?: string } | undefined;
 	private established = new Set<string>();
 	private recoveryUnavailable = false;
@@ -1233,12 +1266,193 @@ class SchedulerRuntime {
 			this.recoveryUnavailable = true;
 			const g = this.participation;
 			if (g) { g.known = false; g.uncertain = true; g.revision++; }
-		}, () => this.holdForSwitch());
+		}, (signal?: AbortSignal) => this.holdForSwitch(signal));
+		if (capability !== undefined) storeOwner.registerSettleReceiver(capability, signal => this.ensureTerminalCheck(signal), run => this.readArmedCoverage(run));
+	}
+
+	private terminalPending?: { key: string; result: Promise<'accepted' | 'unavailable' | 'ineligible'> };
+
+	private refreshRuns(incident: NonNullable<ScheduleRecord['incident']>): string[] {
+		return [...(incident.refresh ? [incident.run] : []), ...(Array.isArray(incident.additionalRefreshRuns) ? incident.additionalRefreshRuns : [])];
+	}
+
+	private refreshMessage(runs: string[]): string {
+		const lookups = runs.map(run => {
+			const file = outcomePath(run);
+			return file ? `Refresh request: ${run}\nRead this exact outcome first: ${JSON.stringify(file)}.` :
+				'Exact refresh request ID unavailable; its outcome is unknown. Do not substitute the shared diagnostics.';
+		});
+		return `Read-only refresh check-in: report status only.\n${lookups.join('\n')}\nVerify each record's requestId before reporting veto, publication and kickoff separately. Missing or mismatched evidence is unknown.\nShutdown does not establish kickoff or resumed work. No retry, kickoff or work replay.`;
+	}
+	private isLocalOrdinaryWake(rec: ScheduleRecord, ctx: ExtensionContext): boolean {
+		const file = ctx.sessionManager.getSessionFile();
+		return !!file && !rec.kind && !rec.incident && !rec.watchdogOwner && !rec.recoveryOwner && !rec.coordinatorOwner
+			&& (rec.targetSessionFile ?? rec.originSessionFile) === file
+			&& (rec.originSessionFile === file || rec.localRetargetSessionId === ctx.sessionManager.getSessionId())
+			&& this.matchesCurrentSession(rec);
+	}
+
+	private confirmedOrdinaryWake(store: SchedulerStore, ctx: ExtensionContext, entry: SessionEntry | undefined): ScheduleRecord | undefined {
+		if (entry?.type !== 'message' || entry.message.role !== 'user' || !entry.id) return;
+		const text = this.messageText(entry.message), id = /^\[Agent Scheduler Wake-Up\]\nSchedule: #(sched-[a-z0-9]+-[a-f0-9]{6})(?:\s|$)/.exec(text)?.[1];
+		const rec = id && store.schedules[id];
+		if (rec && rec.id === id && rec.status === 'delivered' && rec.deliveryEntryId === entry.id
+			&& rec.claimToken && rec.triggeredAt && rec.deliveredAt && this.isLocalOrdinaryWake(rec, ctx)
+			&& text === buildWakeEnvelope(rec, rec.triggeredAt)) return rec;
+	}
+
+	// The envelope is a lookup hint, not a grant. Match the latest user entry
+	// to an ordinary, confirmed delivery and separately verify current work.
+	private scheduledSource(store: SchedulerStore, ctx: ExtensionContext): string | undefined {
+		const identity = this.identity(ctx);
+		const work = identity && store.recovery?.works[identity.sessionKey];
+		if (!work || store.recovery?.blocked || this.recoveryUnavailable || work.state !== 'active' || work.consumed || !this.eligible(work, ctx)
+			|| !(work.remainingObligation?.task.trim() || work.nextTask.trim()) || work.worker !== 'none' || work.mutation !== 'clear') return;
+		const entry = ctx.sessionManager.getBranch().slice().reverse().find(e => e.type === 'message' && e.message.role === 'user');
+		const rec = this.confirmedOrdinaryWake(store, ctx, entry);
+		if (rec) return JSON.stringify([work.workId,rec.deliveryEntryId,rec.id,rec.claimToken]);
+	}
+
+	private ensureTerminalCheck({run, reason, startedByCustomMessage}: import('./store-owner.cjs').SchedulerSettleSignal): Promise<'accepted' | 'unavailable' | 'ineligible'> {
+		const scheduled = reason === 'uncovered-work', refresh = reason === 'refresh-error';
+		const customFailure = startedByCustomMessage === true && (reason === 'provider-error' || reason === 'settle-error');
+		const allowed = (ctx: ExtensionContext) => customFailure || this.terminalCheckAllowed(ctx, refresh);
+		const g = this.participation;
+		if (!g || !this.valid(g) || this.recoveryGuard || this.switchHeld || !allowed(g.ctx)) return Promise.resolve('ineligible');
+		const ctx = g.ctx, leaf = () => ctx.sessionManager.getBranch().at(-1)?.id ?? (refresh ? 'empty' : undefined), branchEntry = leaf();
+		const key = JSON.stringify([this.generation,g.id,branchEntry,run,reason,customFailure]);
+		if (this.terminalPending) return this.terminalPending.key === key ? this.terminalPending.result : Promise.resolve('unavailable');
+		const stable = () => this.valid(g) && !this.switchHeld && !g.uncertain && !this.firing && !this.pendingConfirmations.size && !this.recoveryGuard
+			&& !ctx.signal?.aborted && allowed(ctx) && leaf() === branchEntry;
+		const result = (async (): Promise<'accepted' | 'unavailable' | 'ineligible'> => {
+			const source = scheduled ? await this.track(ctx, async owner => {
+				const store = await readStoreRaw(true); this.check(owner);
+				return stable() ? this.scheduledSource(store,ctx) : undefined;
+			}) : undefined;
+			if (scheduled && !source) return 'ineligible';
+			if (await this.readArmedCoverage(run, refresh)) return stable() ? 'accepted' : 'unavailable';
+			if (!stable() || !branchEntry || !g.file) return 'unavailable';
+			const id = await this.track(ctx, async owner => {
+				const booked = await this.persistCurrentMutation(owner, store => {
+					if (!stable()) return;
+					if (scheduled && this.scheduledSource(store,ctx) !== source) return false;
+					const records = Object.values(store.schedules);
+					const identity = this.identity(ctx);
+					const exactUnclaimed = (s: ScheduleRecord) => s.status === 'pending' && !s.claimToken && !s.triggeredAt
+						&& !s.coordinatorOwner && !s.watchdogOwner && !s.successorInMinutes && !s.predecessorId && !s.successorId
+						&& s.originSessionFile === g.file && s.targetSessionFile === g.file && this.matchesCurrentSession(s);
+					const staleInspection = (s: ScheduleRecord) => exactUnclaimed(s) && s.kind === 'settle-inspection-v1'
+						&& s.incident?.sessionId === g.id && !this.inspectionCurrent(store, s, ctx);
+					const w = identity && store.recovery?.works[identity.sessionKey];
+					// Legacy coverage has no incident fence. Only the exact unclaimed
+					// inspection of this session's work may be replaced, not an ordinary wake.
+					const legacy = records.filter(s => w && w.sessionId === g.id && w.sessionKey === identity?.sessionKey
+						&& exactUnclaimed(s) && !s.kind && !s.incident
+						&& s.recoveryOwner?.sessionKey === w.sessionKey && s.recoveryOwner.workId === w.workId);
+					const superseded = new Set([...legacy, ...records.filter(staleInspection)]);
+					const retire = (rows: Set<ScheduleRecord>, now: number) => {
+						for (const s of rows) { s.status = 'cancelled'; s.cancelledAt = s.updatedAt = now; }
+					};
+					const now = Date.now();
+					const competingWake = (s: ScheduleRecord) => s.kind !== 'watchdog-v1' && this.matchesCurrentSession(s)
+						&& (s.status === 'delivering' || s.status === 'pending' && ((!refresh && s.recoveryOwner) || s.dueAt <= now + 300_000));
+					if (refresh) {
+						const inspections = records.filter(s => s.kind === 'settle-inspection-v1' && s.targetSessionFile === g.file
+							&& this.matchesCurrentSession(s) && s.incident?.sessionId === g.id);
+						const prior = inspections.find(s => this.refreshRuns(s.incident!).includes(run));
+						if (prior) return prior.status === 'pending' ? prior.id : false;
+						const open = inspections.find(s => exactUnclaimed(s) && s.dueAt > now && s.dueAt <= now + 300_000
+							&& !!(s.incident!.refresh || s.incident!.statusRoute) && this.inspectionCurrent(store, s, ctx));
+						// Ordinary tasks keep their own deadlines and cannot report an exact
+						// refresh outcome. Only a refresh-only row can cross those turns.
+						const ordinaryPending = (s: ScheduleRecord) => s.status === 'pending' && this.isLocalOrdinaryWake(s, ctx);
+						if (legacy.length > 1 || records.some(s => s !== open && !superseded.has(s) && competingWake(s) && !ordinaryPending(s))) return;
+						if (open && (open.incident!.refresh || !records.some(s => ordinaryPending(s) && s.dueAt <= open.dueAt))) {
+							const incident = open.incident!;
+							if (this.refreshRuns(incident).length >= MAX_REFRESH_RUNS) return;
+							retire(superseded, now);
+							incident.additionalRefreshRuns = [...(incident.additionalRefreshRuns ?? []), run];
+							const refreshMessage = this.refreshMessage(this.refreshRuns(incident));
+							open.message = incident.refresh ? refreshMessage : `${TERMINAL_STATUS_MESSAGE}\n\n${refreshMessage}`;
+							open.updatedAt = now;
+							return open.id; // Preserve the primary incident, original deadline and single delivery.
+						}
+						retire(superseded, now);
+						const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
+						store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,refresh:true},
+							message:this.refreshMessage([run]), status:'pending', createdAt:now, dueAt:now+300000,
+							originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };
+						return id;
+					}
+					const r = this.recoveryState(store, ctx);
+					if (r.blocked) return;
+					if (!identity || !w || w.sessionId !== identity.sessionId || w.sessionKey !== identity.sessionKey || !identity.branch.some(e => e.id === w.anchor)) return false;
+					if (scheduled ? (w.consumed || !this.eligible(w, ctx)) : !this.statusWork(w)) return false;
+					const prior = records.find(s => s.incident?.run === run && s.incident.sessionId === g.id && s.incident.branchEntry === branchEntry && s.targetSessionFile === g.file);
+					if (prior) return prior.status === 'pending' && prior.recoveryOwner?.workId === w.workId ? prior.id : undefined;
+					// Retire only these exact unclaimed inspections in the replacement write.
+					if (legacy.length > 1 || records.some(s => !superseded.has(s) && competingWake(s))) return;
+					retire(superseded, now);
+					const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
+					store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,statusRoute:identity.route}, recoveryOwner:{sessionKey:w.sessionKey,workId:w.workId},
+						message:TERMINAL_STATUS_MESSAGE, status:'pending', createdAt:now, dueAt:now+300000,
+						originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };
+					return id;
+				});
+				if (stable() && booked) await this.armTimer(owner, ctx);
+				return booked;
+			});
+			if (id === false) return 'ineligible';
+			if (!stable() || !id) return 'unavailable';
+			return stable() && (await this.readArmedCoverage(run, refresh))?.id === id && stable() ? 'accepted' : 'unavailable';
+		})();
+		this.terminalPending = {key,result};
+		const clear = () => { if (this.terminalPending?.result === result) this.terminalPending = undefined; };
+		void result.then(clear,clear); return result;
+	}
+
+	// Receipt for existing coverage only. Do not arm a second timer, create
+	// work, or consume a claim while checking whether a near-term wake exists.
+	private async readArmedCoverage(run: string, refresh = isRefreshRequestId(run) || run.startsWith('refresh-')): Promise<{id: string; dueAt: number} | undefined> {
+		const g = this.participation, timer = this.timer, id = this.armedId, revision = this.armRevision;
+		if (!g || !g.file || !timer || !id) return;
+		const branchEntry = g.ctx.sessionManager.getBranch().at(-1)?.id ?? 'empty';
+		// Run admission is separate: readback can verify an armed incident on
+		// this branch even if the latest user entry was an earlier check-in.
+		const stable = () => this.valid(g) && !this.closed && !this.switchHeld && !g.uncertain && !this.firing
+			&& !this.pendingConfirmations.size && !this.recoveryGuard && (!refresh || this.terminalCheckAllowed(g.ctx, true))
+			&& this.armRevision === revision && this.timer === timer && this.armedId === id;
+		if (!stable()) return;
+		const covered = await this.track(g.ctx, async owner => {
+			const store = await readStoreRaw(true);
+			this.check(owner);
+			const armed = this.timerCandidates(store, g.ctx);
+			if (armed[0]?.id !== id) return; // Prove the current timer still covers this chain.
+			// Refresh readback follows the exact incident through the timer queue.
+			// Watchdogs and preceding ordinary tasks are not themselves proof.
+			const rec = refresh ? armed.find(r => r.kind === 'settle-inspection-v1' && r.incident && this.refreshRuns(r.incident).includes(run))
+				: armed.find(r => r.kind !== 'watchdog-v1');
+			const now = Date.now();
+			if (!rec || store.schedules[rec.id] !== rec || rec.coordinatorOwner
+				|| rec.dueAt <= now || rec.dueAt > now + 300_000) return;
+			const needsIncident = refresh || !!rec.kind || !!rec.recoveryOwner;
+			// An ordinary wake defaults to its origin for delivery. Cwd-only rows
+			// are not session-fenced coverage, and inspections keep their explicit target.
+			const target = needsIncident ? rec.targetSessionFile : (rec.targetSessionFile ?? rec.originSessionFile);
+			if (target !== g.file) return;
+			if (needsIncident) {
+				const incident = rec.incident;
+				if (!incident || (refresh ? !this.refreshRuns(incident).includes(run) : incident.refresh || incident.run !== run)
+					|| !this.inspectionCurrent(store, rec, g.ctx)) return;
+			}
+			return {id:rec.id, dueAt:rec.dueAt};
+		});
+		return stable() && (g.ctx.sessionManager.getBranch().at(-1)?.id ?? 'empty') === branchEntry ? covered : undefined;
 	}
 
 	// Hold new wake dispatch while previously admitted Scheduler work drains
 	// against the still-live generation. Cancellation re-arms the same owner.
-	private async holdForSwitch(): Promise<() => void> {
+	private async holdForSwitch(signal?: AbortSignal): Promise<() => void> {
 		const g = this.participation;
 		if (!g || !this.valid(g) || this.switchHeld) throw new Error("Scheduler switch hold unavailable");
 		this.switchHeld = g;
@@ -1247,11 +1461,18 @@ class SchedulerRuntime {
 			this.switchHeld = undefined;
 			if (this.valid(g)) void this.external("switchResume", g.ctx, owner => this.armTimer(owner, g.ctx));
 		};
+		let cancel: (() => void) | undefined;
 		try {
-			const results = await Promise.allSettled([...g.owned]);
+			signal?.throwIfAborted();
+			const joined = Promise.allSettled([...g.owned]);
+			const results = signal ? await Promise.race([joined, new Promise<never>((_, reject) => {
+				cancel = () => reject(new Error('Scheduler switch drain expired'));
+				signal.addEventListener('abort', cancel, { once: true });
+			})]) : await joined;
 			if (results.some(row => row.status === "rejected") || !this.valid(g) || g.uncertain || g.owned.size || this.pendingConfirmations.size || !this.contextIsIdle(g.ctx)) throw new Error("Scheduler switch drain not idle");
 			return release;
 		} catch (error) { release(); throw error; }
+		finally { if (cancel) signal?.removeEventListener('abort', cancel); }
 	}
 
 	// -- lifecycle ---------------------------------------------------------
@@ -1275,9 +1496,23 @@ class SchedulerRuntime {
 			await this.initialize(owner, event, ctx);
 			return this.valid(g) && g.known ? "completed" as const : "unknown" as const;
 		});
-		if (g.lease?.startup) return g.lease.startup.run(() => initialize());
-		const end = g.lease?.beginActivity();
-		return initialize(end);
+		const activate = () => {
+			if (g.lease?.startup) return g.lease.startup.run(() => initialize());
+			return initialize(g.lease?.beginActivity());
+		};
+		if (event.managedRefresh) {
+			// Register the exact successor now. Lease publication, branch
+			// reconciliation and timer dispatch need the published generation.
+			const { signal } = event.managedRefresh;
+			const cancel = () => g.lease?.dispose();
+			event.managedRefresh.deferActivation(async () => {
+				signal.removeEventListener('abort', cancel);
+				if (await activate() !== 'completed') throw Error('Scheduler receiver unavailable');
+			}, 0);
+			signal.addEventListener('abort', cancel, { once: true });
+			return Promise.resolve();
+		}
+		return activate();
 	}
 
 	private async initialize(owner: SchedulerOwner, event: SessionStartEvent, ctx: ExtensionContext): Promise<void> {
@@ -1302,6 +1537,8 @@ class SchedulerRuntime {
 		this.cwd = ctx.cwd;
 		this.sessionFile = sessionFileOf(ctx);
 		const generation = this.generation;
+		this.pendingInputs.clear();
+		this.wakeBoundary = undefined;
 		this.boundaryBlocked = !this.contextIsIdle(ctx);
 		const startedAt = Date.now();
 		// A successful `new` is the only lifecycle event that authoritatively links
@@ -1356,6 +1593,7 @@ class SchedulerRuntime {
 		g.retiring = true; g.known = false; g.revision++;
 		try { g.lease?.dispose(); } catch (error) { errors.push(error); }
 		this.closed = true;
+		this.pendingInputs.clear();
 		// Native retirement has no live extension invocation; only invalidate local state there.
 		try { this.invalidateWatchdog(true, ctx !== undefined); } catch (error) { errors.push(error); }
 		this.operations.clear();
@@ -1379,6 +1617,7 @@ class SchedulerRuntime {
 			this.cwd = undefined;
 			this.sessionFile = undefined;
 			this.boundaryBlocked = false;
+			this.wakeBoundary = undefined;
 			this.pendingConfirmations.clear();
 			this.firing = undefined;
 			this.suppressOverdueDueAtOrBefore = undefined;
@@ -1404,13 +1643,19 @@ class SchedulerRuntime {
 	}
 
 	/** Ordinary input owns the next run. Do not race it with a due external wake. */
-	onInput(owner: SchedulerOwner, event: { text?: string; source?: string }, ctx: ExtensionContext): void {
-		const ownWake =
-			event.source === "extension" &&
-			[...this.pendingConfirmations.values()].some(
-				(pending) => pending.sent && pending.envelope === event.text,
-			);
-		if (ownWake) return;
+	onInput(owner: SchedulerOwner, event: { text?: string; source?: string; onPreflightDone?: (fn: (admitted: boolean) => void) => void }, ctx: ExtensionContext): void {
+		const wake = this.wakeBoundary;
+		if (wake?.sent && event.source === 'extension' && wake.envelope === event.text) {
+			const generation = owner.generation;
+			if (event.onPreflightDone && !wake.preflight) {
+				wake.preflight = 'pending';
+				event.onPreflightDone(admitted => {
+					if (admitted) wake.preflight = 'admitted';
+					else this.rejectWakePreflight(generation, wake);
+				});
+			}
+			return;
+		}
 		const stopping = /^(?:\/?stop|\/?pause|\/?done)[.!]?$/i.test(event.text?.trim() ?? "");
 		this.settledStopRequested = stopping;
 		this.invalidateWatchdog(stopping);
@@ -1419,7 +1664,17 @@ class SchedulerRuntime {
 		// A queued input must not unguard the still-running inspection. Clear the
 		// guard only when the new ordinary user entry is actually accepted below.
 		this.finalAssistant = undefined;
-		this.boundaryBlocked = true;
+		if (typeof event.onPreflightDone === 'function') {
+			const generation = owner.generation, reservation = {};
+			this.pendingInputs.add(reservation);
+			event.onPreflightDone(admitted => {
+				if (!this.pendingInputs.delete(reservation) || !this.valid(generation, ctx) || this.closed) return;
+				// Only admission hands this reservation to the run's settle latch.
+				// Rejection must not clear a different input or an in-flight run.
+				if (admitted) this.boundaryBlocked = true;
+				else if (!this.boundaryReserved) void this.external('inputPreflight', ctx, next => this.armTimer(next, ctx));
+			});
+		} else this.boundaryBlocked = true; // Older SDK: settlement is the only release signal.
 		this.rearm(owner, ctx);
 	}
 
@@ -1427,15 +1682,17 @@ class SchedulerRuntime {
 	 *  already queued continuations. A due external record may now start a run. */
 	async onAgentSettled(owner: SchedulerOwner, ctx: ExtensionContext): Promise<void> {
 		if (this.closed) return;
+		const inspection = this.isTerminalInspection(ctx);
 		this.recoveryGuard = undefined;
 		this.boundaryBlocked = false;
+		if (!this.wakeBoundary?.preflight || this.wakeBoundary.preflight === 'admitted') this.wakeBoundary = undefined;
 		const generation = this.generation;
 		const inputRevision = this.inputRevision;
 		const final = this.finalAssistant;
 		await this.safeAsync(owner, "settledBoundary", async () => {
 			// Only actual settlement closes successful provisional work. A later
 			// boundary handler may have continued after our before-settle handler.
-			if (final && final.stopReason !== "error" && final.stopReason !== "aborted") {
+			if (!inspection && final && final.stopReason !== "error" && final.stopReason !== "aborted") {
 				try { await this.mutate(owner, store => {
 					if (!this.current(generation, ctx) || inputRevision !== this.inputRevision) return;
 					const identity = this.identity(ctx);
@@ -1465,7 +1722,7 @@ class SchedulerRuntime {
 
 	private async warnMissingWake(owner: SchedulerOwner, ctx: ExtensionContext, generation: number, inputRevision: number): Promise<void> {
 		const g = owner.generation;
-		const healthy = () => !!g.binding && this.capability !== undefined && !this.boundaryBlocked && this.settledTui(ctx, generation, inputRevision)
+		const healthy = () => !!g.binding && this.capability !== undefined && !this.boundaryReserved && this.settledTui(ctx, generation, inputRevision)
 			&& !this.settledStopRequested && this.finalAssistant?.stopReason !== "aborted" && !this.recoveryUnavailable
 			&& !this.watchdogFailed && g.known && !g.uncertain && !g.reads && g.owned.size === 1
 			&& !this.firing && !this.pendingConfirmations.size;
@@ -1495,6 +1752,7 @@ class SchedulerRuntime {
 					&& rec.watchdogOwner?.sessionKey === work.sessionKey && rec.watchdogOwner.sessionId === work.sessionId
 					&& rec.watchdogOwner.workId === work.workId && work.watchdog.slots.length < 2
 					&& (work.watchdog.slots.length === 0 || work.watchdog.slots[0].outcome === "delivered");
+				if (rec.kind === 'settle-inspection-v1') return this.inspectionCurrent(store, rec, ctx);
 				return !rec.recoveryOwner || (!work.consumed && rec.recoveryOwner.sessionKey === work.sessionKey
 					&& rec.recoveryOwner.workId === work.workId);
 			});
@@ -1553,7 +1811,7 @@ class SchedulerRuntime {
 	}
 	private observe(g: SchedulerGeneration) {
 		return { idle: this.valid(g) && g.known && !g.reads && !g.owned.size && !g.uncertain && !g.delivering
-			&& !this.firing && !this.pendingConfirmations.size && !g.due.some(due => due <= Date.now()), revision: g.revision };
+			&& !this.firing && !this.pendingConfirmations.size && !this.pendingInputs.size && !g.due.some(due => due <= Date.now()), revision: g.revision };
 	}
 	private check(owner: SchedulerOwner): void {
 		storeOwner.assertStorage();
@@ -1592,7 +1850,11 @@ class SchedulerRuntime {
 				});
 			}
 			return value as T;
-		}, () => this.checkLocal(owner));
+		}, () => {
+			// A changed model/tree epoch is not by itself loss of the physical owner.
+			if (owner.active && owner.version !== this.generation && this.valid(g)) return false;
+			this.checkLocal(owner);
+		});
 		void result.then(value => { finish(); resolve(value); }, error => { this.unknown(g); finish(); reject(error); });
 		return operation;
 	}
@@ -1698,7 +1960,7 @@ class SchedulerRuntime {
 	}
 
 	private canInjectAtBoundary(ctx?: ExtensionContext): boolean {
-		return !this.closed && !this.switchHeld && !this.boundaryBlocked && this.contextIsIdle(ctx);
+		return !this.closed && !this.switchHeld && !this.boundaryReserved && this.contextIsIdle(ctx);
 	}
 
 	private async publishSessionLease(owner: SchedulerOwner): Promise<void> {
@@ -1889,14 +2151,20 @@ class SchedulerRuntime {
 					!fence ||
 					normalizeSessionFileKey(fence) !== normalizeSessionFileKey(previous)
 				) continue;
-				if (rec.recoveryOwner || rec.kind === "watchdog-v1") {
+				if (rec.recoveryOwner || rec.incident?.refresh || rec.kind === "watchdog-v1") {
 					rec.status = "cancelled";
 					rec.cancelledAt = now;
 					rec.updatedAt = now;
 					continue;
 				}
 				if (replacement) {
+					// Preserve the historical origin. Only a wake already local to the
+					// predecessor can inherit local provenance, not an explicit foreign target.
+					const origin = rec.originSessionFile;
+					const local = rec.localRetargetSessionId || (typeof origin === 'string' && normalizeSessionFileKey(origin) === normalizeSessionFileKey(fence));
 					rec.targetSessionFile = replacement;
+					rec.localRetargetSessionId = contextReplacement && local && !rec.kind && !rec.incident && !rec.watchdogOwner && !rec.coordinatorOwner
+						? owner.generation.id : undefined;
 					rec.updatedAt = now;
 					retargeted.push(rec.id);
 				} else {
@@ -2018,10 +2286,11 @@ class SchedulerRuntime {
 			return;
 		}
 		if (entries.length === 0) return;
-		const observed = new Map<string, { at: number; text: string }>();
+		const observed = new Map<string, { at: number; text: string; entryId?: string }>();
 		for (const entry of entries) {
 			if (!entry || typeof entry !== "object") continue;
 			const candidate = entry as {
+				id?: string;
 				type?: string;
 				timestamp?: string;
 				message?: { role?: string; timestamp?: number; content?: unknown };
@@ -2034,7 +2303,7 @@ class SchedulerRuntime {
 			const entryTimestamp = candidate.timestamp ? Date.parse(candidate.timestamp) : Number.NaN;
 			observed.set(
 				id,
-				{ text, at: Math.max(
+				{ text, entryId: !observed.has(id) && typeof candidate.id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(candidate.id) ? candidate.id : undefined, at: Math.max(
 					Number.isFinite(entryTimestamp) ? entryTimestamp : 0,
 					typeof candidate.message.timestamp === "number" ? candidate.message.timestamp : 0,
 				) },
@@ -2053,6 +2322,7 @@ class SchedulerRuntime {
 					|| observation.text !== buildWakeEnvelope(rec, rec.triggeredAt)
 					|| (pending && (!pending.sent || pending.envelope !== observation.text))) continue;
 				rec.status = "delivered";
+				rec.deliveryEntryId = observation.entryId;
 				rec.deliveredAt = Math.max(Date.now(), observation.at);
 				rec.updatedAt = rec.deliveredAt;
 				confirmed.push({ id, pending });
@@ -2067,6 +2337,33 @@ class SchedulerRuntime {
 				this.unknown(owner.generation);
 			}
 		}
+	}
+
+	private rejectWakePreflight(g: SchedulerGeneration, wake: PendingDeliveryConfirmation): void {
+		const { id } = wake.claimed, ctx = g.ctx;
+		if (!this.valid(g) || this.closed || this.pendingConfirmations.get(id) !== wake || wake.preflight !== 'pending') return;
+		// The SDK did not start this run. Stop guarding tools immediately, but
+		// keep the wake's delivery reservation through durable reconciliation.
+		wake.preflight = 'rejected';
+		if (this.recoveryGuard?.claim === wake) this.recoveryGuard = undefined;
+		void this.external('wakePreflight', ctx, async owner => {
+			// The sending operation can already be closed. Use fresh authority
+			// to terminalize only the still-matching claim, never restore it.
+			await this.persistCurrentMutation(owner, store => {
+				const rec = store.schedules[id];
+				if (this.pendingConfirmations.get(id) !== wake || !rec || rec.status !== 'delivering'
+					|| rec.claimToken !== wake.claimToken || !rec.triggeredAt || !this.matchesCurrentSession(rec)
+					|| buildWakeEnvelope(rec, rec.triggeredAt) !== wake.envelope) return;
+				rec.status = 'failed'; rec.failureReason = 'scheduled delivery rejected before run'; rec.updatedAt = Date.now();
+			});
+			if (this.pendingConfirmations.get(id) === wake) this.pendingConfirmations.delete(id);
+		}).then(() => {
+			// An overlapping input or a later admitted wake owns its own latch.
+			if (this.wakeBoundary !== wake) return;
+			this.wakeBoundary = undefined;
+			if (!this.closed && this.valid(g) && !this.boundaryReserved)
+				void this.external('wakePreflightRearm', ctx, owner => this.armTimer(owner, ctx));
+		});
 	}
 
 	private async failClaim(owner: SchedulerOwner, id: string, pending: PendingDeliveryConfirmation): Promise<void> {
@@ -2105,17 +2402,22 @@ class SchedulerRuntime {
 			const rec = store.schedules[id];
 			if (!this.current(generation, ctx) || !this.canInjectAtBoundary(ctx)
 				|| inputRevision !== this.inputRevision || !rec || rec.status !== "pending" || !this.matchesCurrentSession(rec)) return null;
+			if (rec.kind === 'settle-inspection-v1' && (!ctx || !this.inspectionCurrent(store, rec, ctx))) {
+				rec.status = 'cancelled'; rec.cancelledAt = Date.now(); return null;
+			}
 			let work: WorkState | undefined;
 			if (rec.recoveryOwner) {
 				work = store.recovery?.works[rec.recoveryOwner.sessionKey];
-				if (!ctx || this.recoveryState(store, ctx).blocked || !work || work.workId !== rec.recoveryOwner.workId
-					|| work.consumed || !this.eligible(work, ctx)) {
+				if (!ctx || !work || (rec.kind !== 'settle-inspection-v1' && (this.recoveryState(store, ctx).blocked
+					|| work.workId !== rec.recoveryOwner.workId || work.consumed || !this.eligible(work, ctx)))) {
 					rec.status = "cancelled";
 					rec.cancelledAt = Date.now();
 					return null;
 				}
-				work.consumed = 1;
-				work.status = "inspection wake claimed; result may be unknown";
+				if (!rec.incident?.statusRoute) {
+					work.consumed = 1;
+					work.status = "inspection wake claimed; result may be unknown";
+				}
 			}
 			const previousAttempt = rec.attempt;
 			const previousOverdue = rec.overdue;
@@ -2135,7 +2437,8 @@ class SchedulerRuntime {
 					dueAt: Date.now() + rec.successorInMinutes * 60_000,
 					message: `FIRST read owner messages, URGENT first; then replenish the check-in. Inspect prior wake ${rec.id} and report any failure; do not silently idle.\n${rec.message}`,
 					label: rec.label, coordinatorOwner: rec.coordinatorOwner, originCwd: rec.originCwd, originCwdKey: rec.originCwdKey,
-					originSessionFile: rec.originSessionFile, targetSessionFile: rec.targetSessionFile, createdBy: rec.createdBy,
+					originSessionFile: rec.originSessionFile, targetSessionFile: rec.targetSessionFile,
+					localRetargetSessionId: rec.localRetargetSessionId, createdBy: rec.createdBy,
 				};
 				rec.successorId = successorId;
 			}
@@ -2153,6 +2456,8 @@ class SchedulerRuntime {
 					targetSessionFile: rec.targetSessionFile,
 					claimToken,
 				} satisfies WakeEnvelopeInput,
+				incident: rec.incident,
+				refreshLeaf: rec.incident?.refresh ? ctx?.sessionManager.getBranch().at(-1)?.id : undefined,
 				previousAttempt,
 				previousOverdue,
 			};
@@ -2167,34 +2472,51 @@ class SchedulerRuntime {
 		};
 		this.pendingConfirmations.set(id, pending);
 		if (!this.current(generation, ctx) || inputRevision !== this.inputRevision || !this.canInjectAtBoundary(ctx)
-			|| (claim.work && (!ctx || !this.eligible(claim.work, ctx)))) {
-			// A consumed automatic claim is never refunded, including interrupted sends.
-			if (claim.work) await this.failClaim(owner, id, pending);
+			// The claim already verified the refresh branch against durable wake
+			// receipts. Release an unsent claim if that branch moved during the write.
+			|| (claim.incident?.refresh && (!ctx || ctx.signal?.aborted || claim.refreshLeaf !== ctx.sessionManager.getBranch().at(-1)?.id))
+			|| (claim.work && (!ctx || !(claim.incident?.statusRoute ? this.statusWorkCurrent(claim.work, claim.incident, ctx) : this.eligible(claim.work, ctx))))) {
+			// An unsent status check can retain its deadline through a switch. A
+			// consumed automatic claim is never refunded, including interrupted sends.
+			if (claim.work && !claim.incident?.statusRoute) await this.failClaim(owner, id, pending);
 			else await this.releaseUnsentClaim(owner, id, pending);
 			return false;
 		}
 
 		this.check(owner);
 		const envelope = buildWakeEnvelope(claim.claimed, claim.triggeredAt!);
-		if (claim.work) this.recoveryGuard = { generation, inputRevision, work: claim.work };
+		if (claim.work) this.recoveryGuard = { generation, inputRevision, work: claim.work, terminal: id.startsWith('settle-'), claim: pending };
 		pending.envelope = envelope;
 		pending.sent = true;
 		// Sending this wake consumes the current safe boundary. Keep all other
 		// due records pending until the resulting agent run settles.
-		this.boundaryBlocked = true;
+		this.wakeBoundary = pending;
 		try {
 			// ExtensionAPI deliberately returns void here. Do not interpret return
 			// from this fire-and-forget call as delivery acknowledgement.
 			this.pi.sendUserMessage(envelope, { deliverAs: "followUp" });
 		} catch (error) {
 			await this.failClaim(owner, id, pending);
-			this.boundaryBlocked = !this.contextIsIdle(ctx);
+			if (this.wakeBoundary === pending) this.wakeBoundary = undefined;
+			if (this.recoveryGuard?.claim === pending) this.recoveryGuard = undefined;
 			return false;
 		}
 		return true;
 	}
 
 	// -- timer -------------------------------------------------------------
+
+	private timerCandidates(store: SchedulerStore, ctx?: ExtensionContext, retryUnreservedBusy = false) {
+		const key = this.cwdKey(), now = Date.now(), canInject = this.canInjectAtBoundary(ctx);
+		if (!key) return [];
+		const wakeAt = (r: ScheduleRecord) => !canInject && r.kind !== 'watchdog-v1' && r.dueAt <= now
+			? now + MIN_DELAY_MS : r.dueAt;
+		return Object.values(store.schedules)
+			.filter(r => r.status === 'pending' && scheduleMatchesSession(r, key, this.sessionFile)
+				&& !this.isSuppressed(r.dueAt) && (r.kind === 'watchdog-v1' || r.dueAt > now || canInject
+					|| (retryUnreservedBusy && !this.boundaryReserved)))
+			.sort((a, b) => wakeAt(a) - wakeAt(b));
+	}
 
 	/** Arm the single session timer at the earliest pending schedule for cwd. */
 	private async armTimer(owner: SchedulerOwner, ctx?: ExtensionContext): Promise<void> {
@@ -2206,21 +2528,17 @@ class SchedulerRuntime {
 		if (!key) return;
 		const store = await this.readObservedStore(owner, ctx);
 		if (this.switchHeld || revision !== this.armRevision || !this.current(generation, ctx)) return;
-		const earliest = Object.values(store.schedules)
-			.filter(
-				(r) =>
-					r.status === "pending" &&
-					scheduleMatchesSession(r, key, this.sessionFile) &&
-					!this.isSuppressed(r.dueAt) && (r.kind === "watchdog-v1" || r.dueAt > Date.now() || this.canInjectAtBoundary(ctx)),
-			)
-			.sort((a, b) => a.dueAt - b.dueAt)[0];
+		const [earliest] = this.timerCandidates(store, ctx, true);
 		if (!earliest) return;
 		const now = Date.now();
 		const delta = earliest.dueAt - now;
-		// A due record discovered during input/tool work waits for agent_settled.
-		// Do not spin a zero-delay timer while the boundary is blocked.
-		if (delta <= 0 && earliest.kind !== "watchdog-v1" && !this.canInjectAtBoundary(ctx)) return;
-		const delay = delta <= 0 ? 0 : Math.min(delta, MAX_TIMER_MS);
+		// Ordinary busy turns re-arm at settlement. Standalone compaction can
+		// make an otherwise open boundary busy without another agent_settled.
+		// Retry the same overdue wake, including ordinary wakes reused as verified
+		// coverage. No claim or deadline change until the session can take input.
+		const blocked = delta <= 0 && earliest.kind !== 'watchdog-v1' && !this.canInjectAtBoundary(ctx);
+		if (blocked && this.boundaryReserved) return;
+		const delay = delta <= 0 ? (blocked ? MIN_DELAY_MS : 0) : Math.min(delta, MAX_TIMER_MS);
 		this.armedId = earliest.id;
 		const handle = setTimeout(() => {
 			if (this.switchHeld || !this.current(generation, ctx) || revision !== this.armRevision || this.timer !== handle) return;
@@ -2253,14 +2571,7 @@ class SchedulerRuntime {
 			if (!key) return;
 			const store = await this.readObservedStore(owner, ctx);
 			if (!this.current(generation, ctx) || revision !== this.armRevision) return;
-			const earliest = Object.values(store.schedules)
-				.filter(
-					(r) =>
-						r.status === "pending" &&
-						scheduleMatchesSession(r, key, this.sessionFile) &&
-						!this.isSuppressed(r.dueAt) && (r.kind === "watchdog-v1" || r.dueAt > Date.now() || this.canInjectAtBoundary(ctx)),
-				)
-				.sort((a, b) => a.dueAt - b.dueAt)[0];
+			const [earliest] = this.timerCandidates(store, ctx);
 			if (!earliest) return;
 			const now = Date.now();
 			if (earliest.dueAt > now) {
@@ -2449,9 +2760,18 @@ class SchedulerRuntime {
 		if ("error" in created) {
 			return textResult(`Error: ${created.error}`);
 		}
-		if (!this.canForward(owner)) return textResult(`Scheduled #${created.id}; committed, forward work retired.`, { ...created, committed: true });
-		// Re-arm so the new earliest schedule is targeted.
-		await this.armTimer(owner, ctx);
+		// A model change can finish arming from the old store while this write
+		// publishes. Read the committed store under fresh authority for this
+		// same participation only; never retry creation or adopt a new session.
+		let refreshed = false;
+		if (this.valid(owner.generation, ctx) && !this.switchHeld) {
+			await this.external('afterScheduleCommit', ctx, async fresh => {
+				if (fresh.generation !== owner.generation || this.switchHeld) return;
+				await this.armTimer(fresh, ctx);
+				refreshed = this.canForward(fresh);
+			});
+		}
+		if (!refreshed) return textResult(`Scheduled #${created.id}; committed, timer refresh not confirmed.`, { ...created, committed: true });
 		const iso = new Date(created.dueAt).toISOString();
 		const inStr = formatDelay(created.dueAt - now);
 		return textResult(
@@ -2530,7 +2850,15 @@ class SchedulerRuntime {
 		});
 		if (result.ok) {
 			if (!this.canForward(owner)) return textResult(`Cancelled schedule #${result.id}; committed, forward work retired.`, { id: result.id, committed: true });
-			await this.armTimer(owner, ctx);
+			// A confirmed cancellation is not permission to repeat a mutation. Give
+			// the following timer discovery its own storage operation so an epoch
+			// change during its read is not classified as an ambiguous rename.
+			let armed = false;
+			await this.external('afterCancelCommit', ctx, async fresh => {
+				if (fresh.generation !== owner.generation || fresh.version !== owner.version) return;
+				await this.armTimer(fresh, ctx); armed = this.canForward(fresh);
+			});
+			if (!armed) return textResult(`Cancelled schedule #${result.id}; timer refresh not confirmed.`, {id:result.id, committed:true});
 			if (this.canForward(owner)) this.notify(ctx, `Cancelled schedule #${result.id}.`, "info");
 			return textResult(`Cancelled schedule #${result.id}.`, { id: result.id });
 		}
@@ -2575,7 +2903,7 @@ class SchedulerRuntime {
 			const w = work, wd = w.watchdog!;
 			const valid = () => this.current(generation, ctx) && revision === this.watchdogRevision && !this.watchdogSuppressed
 				&& w.state === "active" && this.eligible(w, ctx) && !!(w.remainingObligation?.task.trim() || w.nextTask.trim())
-				&& ctx.isIdle() === true && ctx.hasPendingMessages() === false && !this.boundaryBlocked && !this.recoveryGuard && w.worker === "none" && w.mutation === "clear";
+				&& ctx.isIdle() === true && ctx.hasPendingMessages() === false && !this.boundaryReserved && !this.recoveryGuard && w.worker === "none" && w.mutation === "clear";
 			if (!valid()) return;
 			const observation = await this.bridge("observe", { sessionId: w.sessionId, sessionFile: sessionFileOf(ctx), facts: wd });
 			if (!observation || !valid() || !observation.valid() || observation.quietMs < 30 * 60_000 || wd.slots.length >= 2
@@ -2663,6 +2991,60 @@ class SchedulerRuntime {
 			route: JSON.stringify([model.provider, model.id, model.api, model.baseUrl, ctx.thinkingLevel ?? this.pi.getThinkingLevel()]) };
 	}
 
+	// An incident may report on an exhausted work item or a provisional item
+	// just closed by the settle handler. Explicit owner revocation still wins.
+	private statusWork(w: WorkState): boolean {
+		return w.state === 'active' || w.state === 'provisional' || (w.state === 'done' && w.status === 'provisional work settled');
+	}
+
+	// Compaction appends to the raw branch. The tool's tagged continuation
+	// (context-awareness.ts) can add its own turn, but not new owner input.
+	private incidentCurrent(incident: NonNullable<ScheduleRecord['incident']>, ctx: ExtensionContext, store?: SchedulerStore): boolean {
+		if (incident.sessionId !== ctx.sessionManager.getSessionId() || ctx.signal?.aborted) return false;
+		const branch = ctx.sessionManager.getBranch();
+		const anchor = branch.findIndex(entry => entry.id === incident.branchEntry);
+		if (anchor < 0 && !(incident.refresh && incident.branchEntry === 'empty')) return false;
+		let routeChanged = false, continuation = false, ordinaryWake = false;
+		const continuationOutputs = new Set<string>();
+		for (const entry of branch.slice(anchor + 1)) {
+			if (entry.type === 'model_change' || entry.type === 'thinking_level_change') { routeChanged = true; continue; }
+			if (entry.type === 'compaction' || entry.type === 'session_info' || entry.type === 'label') continue;
+			// agent-reload appends this diagnostic with triggerTurn:false.
+			if (entry.type === 'custom_message' && entry.customType === 'session-switch-status') continue;
+			if (entry.type === 'custom_message' && entry.customType === 'context-awareness-compaction-resume') { continuation = true; continue; }
+			if (entry.type === 'message' && entry.message.role === 'system') continue;
+			// Only a confirmed local schedule, not a pasted envelope or owner
+			// follow-up, can intervene without superseding a refresh-only report.
+			if (incident.refresh && store && this.confirmedOrdinaryWake(store, ctx, entry)) { ordinaryWake = true; continue; }
+			if (ordinaryWake && (entry.type === 'custom' || entry.type === 'usage')) continue;
+			if ((continuation || ordinaryWake) && entry.type === 'message' && (entry.message.role === 'assistant' || entry.message.role === 'toolResult')) {
+				continuationOutputs.add(entry.id); continue;
+			}
+			// Pi omits failed provider attempts during retries; do not allow edits
+			// to the original incident or to unrelated inputs.
+			if (entry.type === 'context_edit' && entry.replacement === null && continuationOutputs.has(entry.targetId)) continue;
+			return false;
+		}
+		return routeChanged || !incident.statusRoute || this.identity(ctx)?.route === incident.statusRoute;
+	}
+
+	// Use the same branch/work proof for counting coverage and taking the claim.
+	private inspectionCurrent(store: SchedulerStore, rec: ScheduleRecord, ctx: ExtensionContext): boolean {
+		const incident = rec.incident;
+		if (rec.kind !== 'settle-inspection-v1' || !incident) return false;
+		if (incident.refresh) return this.incidentCurrent(incident, ctx, store);
+		const owner = rec.recoveryOwner, w = owner && store.recovery?.works[owner.sessionKey];
+		return !!w && w.workId === owner?.workId && !this.recoveryState(store, ctx).blocked
+			&& (incident.statusRoute ? this.statusWorkCurrent(w, incident, ctx)
+				: !w.consumed && this.eligible(w, ctx) && this.incidentCurrent(incident, ctx));
+	}
+
+	private statusWorkCurrent(w: WorkState, incident: NonNullable<ScheduleRecord['incident']>, ctx: ExtensionContext): boolean {
+		const i = this.identity(ctx);
+		return !!i && this.statusWork(w) && w.sessionKey === i.sessionKey && w.sessionId === i.sessionId
+			&& i.branch.some(e => e.id === w.anchor) && this.incidentCurrent(incident, ctx);
+	}
+
 	private eligible(w: WorkState, ctx: ExtensionContext): boolean {
 		const identity = this.identity(ctx);
 		return Boolean(identity && !ctx.signal?.aborted && (w.state === "active" || w.state === "provisional")
@@ -2723,6 +3105,11 @@ class SchedulerRuntime {
 		const recovery = this.recoveryState(store, ctx);
 		const w = identity && recovery.works[identity.sessionKey];
 		if (!w) return;
+		const matching = Object.values(store.schedules).filter(r => (r.status === 'pending' || r.status === 'delivering')
+			&& r.kind !== 'watchdog-v1' && this.matchesCurrentSession(r)
+			&& (r.status === 'delivering' || r.kind !== 'settle-inspection-v1' || this.inspectionCurrent(store, r, ctx)));
+		const ownedInspection = (r: ScheduleRecord) => r.kind === 'settle-inspection-v1' && r.recoveryOwner?.workId === w.workId;
+		if (matching.some(r => r.status === 'pending' && ownedInspection(r))) return;
 		const conditional = Object.values(store.schedules).some(rec => rec.status === "pending" && rec.recoveryConditional
 			&& rec.recoveryOwner?.sessionKey === w.sessionKey && rec.recoveryOwner.workId === w.workId);
 		if (recovery.blocked || !this.eligible(w, ctx) || w.consumed
@@ -2730,8 +3117,7 @@ class SchedulerRuntime {
 			this.retireOwned(store, w);
 			return;
 		}
-		const matching = Object.values(store.schedules).filter(r => (r.status === "pending" || r.status === "delivering")
-			&& r.kind !== "watchdog-v1" && this.matchesCurrentSession(r));
+		if (matching.some(ownedInspection)) return;
 		if (matching.some(r => !r.recoveryOwner)) { this.retireOwned(store, w); return; }
 		if (matching.length) {
 			// Refresh only an unclaimed owned inspection's context, not its due time,
@@ -2774,6 +3160,18 @@ class SchedulerRuntime {
 		if (!entry || entry.type !== "message" || entry.id === this.lastAcceptedUserId) return;
 		this.lastAcceptedUserId = entry.id;
 		const text = this.messageText(entry.message);
+		const wake = this.wakeBoundary;
+		// The SDK can append a queued owner follow-up before agent_settled.
+		// Release only this inspection's tool guard, and only once its exact
+		// envelope precedes a persisted ordinary input on this branch. Keep the
+		// delivery reservation/receipt independent of tool admission.
+		if (wake?.sent && wake.envelope && wake.claimed.id.startsWith('settle-') && !wake.inspectionEnded
+			&& wake.preflight !== 'rejected' && !text.startsWith('[Agent Scheduler Wake-Up]\n')
+			&& identity.branch.some(e => e.type === 'message' && e.message.role === 'user' && this.messageText(e.message) === wake.envelope)) {
+			wake.inspectionEnded = true;
+			if (this.recoveryGuard?.claim === wake) this.recoveryGuard = undefined;
+		}
+		if (this.isTerminalInspection(ctx, true)) return; // status-only input never reopens work
 		const watchdogResponse = !!(await this.bridge("owned", { text }));
 		this.check(owner);
 		this.watchdogResponse = watchdogResponse;
@@ -2792,7 +3190,7 @@ class SchedulerRuntime {
 			if (rec?.recoveryOwner && rec.triggeredAt && this.matchesCurrentSession(rec) && text === buildWakeEnvelope(rec, rec.triggeredAt)) {
 				const work = store.recovery?.works[rec.recoveryOwner.sessionKey];
 				if (work && rec.recoveryOwner.workId === work.workId)
-					this.recoveryGuard = { generation, inputRevision: this.inputRevision, work: { ...work } };
+					this.recoveryGuard = { generation, inputRevision: this.inputRevision, work: { ...work }, terminal: rec.kind === 'settle-inspection-v1' };
 				return false;
 			}
 			// An ordinary scheduler receipt is ordinary accepted work, not an
@@ -2951,7 +3349,7 @@ class SchedulerRuntime {
 		const generation = this.generation;
 		const inputRevision = this.inputRevision;
 		const identity = this.identity(ctx);
-		if (!identity || this.closed) return;
+		if (!identity || this.closed || this.isTerminalInspection(ctx)) return;
 		// Entering this boundary is not settlement: other handlers can continue.
 		const final = this.finalAssistant;
 		const claim = await this.mutate(owner, store => {
@@ -2962,13 +3360,16 @@ class SchedulerRuntime {
 			if (event.outcome === "aborted" || final?.stopReason === "aborted" || ctx.signal?.aborted) {
 				w.state = "paused"; w.status = "aborted; automatic action suppressed"; this.retireOwned(store, w); return;
 			}
-			if (!this.eligible(w, ctx)) { this.retireOwned(store, w); return; }
+			// A real managed observer makes the decision after final settlement. Never
+			// spend a legacy continuation or its budget on an intermediate boundary.
+			if (event.outcome === 'error' && final?.stopReason === 'error' && storeOwner.hasTerminalObserver(this.capability, ctx.sessionManager)) return;
 			if (event.outcome !== "error" || final?.stopReason !== "error") {
 				// Preserve existing conditional coverage through chained boundaries;
 				// successful provisional authority is retired at agent_settled.
 				this.ensureCoverage(store, ctx);
 				return;
 			}
+			if (!this.eligible(w, ctx)) { this.retireOwned(store, w); return; }
 			if (w.consumed) { w.status = "exhausted; inspect explicitly"; this.retireOwned(store, w); return; }
 			// Narrow categories only; raw provider payload is never persisted/reported.
 			const text = final.errorMessage ?? "";
@@ -2990,7 +3391,32 @@ class SchedulerRuntime {
 			content: this.inspectionText(claim), details: { workId: claim.workId } }], continue: true };
 	}
 
+	private terminalCheckAllowed(ctx: ExtensionContext, refresh: boolean): boolean {
+		// A fresh host refresh failure may follow a settled inspection without
+		// appending a user entry. History still restricts tools and run reports.
+		return !this.isTerminalInspection(ctx) || (refresh && !this.recoveryGuard
+			&& !this.boundaryReserved && this.contextIsIdle(ctx) && !ctx.hasPendingMessages());
+	}
+
+	isTerminalInspection(ctx: ExtensionContext, acceptingUserEntry = false): boolean {
+		if (this.recoveryGuard?.terminal || [...this.pendingConfirmations.values()].some(p => p.incident?.refresh && p.sent
+			&& p.preflight !== 'rejected' && !p.inspectionEnded)) return true;
+		// On reload the accepted entry can outlive all in-memory guards, and
+		// the store may no longer be readable. A reserved inspection envelope
+		// can narrow tool admission, never grant it. Do not wait for I/O to
+		// restore the restriction or infer ordinary authority from a missing row.
+		const entry = ctx.sessionManager?.getBranch?.().slice().reverse().find(e => e.type === 'message' && e.message.role === 'user');
+		return entry?.type === 'message' && /^\[Agent Scheduler Wake-Up\]\r?\nSchedule: #settle-/.test(this.messageText(entry.message))
+			&& (acceptingUserEntry || !storeOwner.isJobWatchRunAfter(this.capability, ctx.sessionManager, entry.id));
+	}
+
 	guardTool(event: ToolCallEvent, ctx: ExtensionContext) {
+		if (this.isTerminalInspection(ctx)) {
+			const readOnly = ['read','grep','find','ls'].includes(event.toolName)
+				|| (event.toolName === 'agent_scheduler' && event.input.action === 'inspect' && Object.keys(event.input).length === 1);
+			if (!readOnly) return {block:true, reason:'Terminal check-in is read-only; no work or tool replay.', terminate:true};
+			return; // Status-only admission does not grant authority on the work item's original route.
+		}
 		const guard = this.recoveryGuard;
 		if (!guard) return;
 		const valid = this.current(guard.generation, ctx) && guard.inputRevision === this.inputRevision && this.eligible(guard.work, ctx);
@@ -3001,6 +3427,29 @@ class SchedulerRuntime {
 					&& (event.input.workState ? ["paused", "stopped", "done"].includes(String(event.input.workState))
 						: Object.keys(event.input).every(key => ["action", "workId"].includes(key))))));
 		if (!valid || !inspect) return { block: true, reason: "Owned recovery is read-only inspection/status only; no tool/worker replay.", terminate: true };
+	}
+
+	async onToolCall(event: ToolCallEvent, ctx: ExtensionContext) {
+		// Enforce recovery restrictions independently of optional progress bookkeeping.
+		const refusal = this.guardTool(event, ctx);
+		if (refusal) return refusal;
+		if (event.toolName === "agent_scheduler") return; // executeTool has its own admission; inspect stays read-only.
+		// Inspecting or compacting model context does not change work's mutation disposition.
+		if (["read", "grep", "find", "ls", "context_usage", "agent_compact"].includes(event.toolName)) return;
+		const guard = this.recoveryGuard, generation = this.participation;
+		try {
+			await this.track(ctx, async owner => {
+				await this.captureOperation(owner, event, ctx);
+				await this.noteMutation(owner, ctx);
+			});
+		} catch {
+			// Failed bookkeeping is not evidence of progress or a clean mutation.
+			this.operations.delete(event.toolCallId);
+			if (generation === this.participation) this.recoveryUnavailable = true;
+		}
+		if (guard !== this.recoveryGuard || generation !== this.participation)
+			return { block: true, reason: "Scheduler participation changed during tool admission.", terminate: true };
+		return this.guardTool(event, ctx);
 	}
 
 	async noteMutation(owner: SchedulerOwner, ctx: ExtensionContext): Promise<void> {
@@ -3078,8 +3527,8 @@ function registerAgentScheduler(
 	});
 
 	// Another process can insert a schedule while this runtime has no timer for
-	// it. Input discovers that state but reserves the current run for the input;
-	// agent_settled is the only busy->idle injection boundary. `context` confirms
+	// it. Input reserves the boundary through preflight and, if admitted, through
+	// agent_settled. A rejected input releases only its reservation. `context` confirms
 	// that a scheduler wake user turn was actually appended before finalization.
 	pi.on("input", (event, ctx) => runtime.track(ctx, owner => runtime.onInput(owner, event, ctx)));
 	pi.on("message_end", (event, ctx) => runtime.track(ctx, owner => runtime.onMessageEnd(owner, event.message, ctx)));
@@ -3087,18 +3536,7 @@ function registerAgentScheduler(
 	pi.on("session_tree", (_event, ctx) => runtime.track(ctx, owner => { runtime.invalidate(owner); runtime.rearm(owner, ctx); }));
 	pi.on("model_select", (_event, ctx) => runtime.track(ctx, owner => { runtime.invalidate(owner); runtime.rearm(owner, ctx); }));
 	pi.on("thinking_level_select", (_event, ctx) => runtime.track(ctx, owner => { runtime.invalidate(owner); runtime.rearm(owner, ctx); }));
-	pi.on("tool_call", (event, ctx) => {
-		// Public observation owns no mutation-capable Scheduler frame, including
-		// discovery in own()'s suffix. Keep the actual owned-recovery restriction:
-		// inspect is not newly admitted as an automatic recovery tool.
-		if (event.toolName === "agent_scheduler" && event.input.action === "inspect") return runtime.guardTool(event, ctx);
-		return runtime.track(ctx, async owner => {
-			const refusal = runtime.guardTool(event, ctx);
-			if (refusal) return refusal;
-			await runtime.captureOperation(owner, event, ctx);
-			if (!["read", "grep", "find", "ls", "agent_scheduler"].includes(event.toolName)) await runtime.noteMutation(owner, ctx);
-		});
-	});
+	pi.on("tool_call", (event, ctx) => runtime.onToolCall(event, ctx));
 	pi.on("turn_end", (_event, ctx) => runtime.track(ctx, owner => runtime.rearm(owner, ctx)));
 	pi.on("context", (_event, ctx) => runtime.track(ctx, owner => runtime.onContext(owner, ctx)));
 	pi.on("agent_settled", (_event, ctx) => runtime.settledEvent(ctx));
@@ -3130,7 +3568,11 @@ function registerAgentScheduler(
 				if (Object.keys(params).some(k => k !== "action")) throw new Error("Observation accepts no mutation or routing fields");
 				return runtime.inspectReadOnly(ctx, _signal);
 			}
-			return runtime.track(ctx, owner => runtime.executeTool(owner, params, ctx));
+			if (runtime.isTerminalInspection(ctx)) throw new Error('Terminal check-in permits only read-only scheduler inspect');
+			return runtime.track(ctx, owner => {
+				if (runtime.isTerminalInspection(ctx)) throw new Error('Terminal check-in permits only read-only scheduler inspect');
+				return runtime.executeTool(owner, params, ctx);
+			});
 		},
 	});
 

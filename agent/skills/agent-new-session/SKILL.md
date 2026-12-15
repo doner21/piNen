@@ -63,7 +63,7 @@ cwd: <working directory>
 State: <finished work, essential decisions, remaining constraints>
 Next task: <one concrete next action>
 Essential paths/run IDs: <source, evidence, handoff>
-First action: Read <PI_HOME>/agent/agent-new-session-diagnostics.json (default ~/.pi/agent/agent-new-session-diagnostics.json); recover the exact returned requestId from the originating tool result and correlate it before interpreting phase/confirmation. Other IDs are UNKNOWN; cancellation gets no automatic replay.
+First action: Recover the exact returned requestId from the originating tool result, or from the host refresh check-in. Read <PI_HOME>/agent/agent-new-session-outcomes/<requestId>.json (PI_HOME defaults to ~/.pi). Verify the ID before interpreting veto, publication and kickoff separately.
 ```
 
 ### 2. Schedule the continuation first
@@ -74,14 +74,12 @@ The continuation travels in two ways:
   `agent_new_session` (step 3). It is delivered into the new session at the
   moment of the switch, however late that is.
 - **Fallback: one scheduled wake.** Call `agent_scheduler` in a separate tool
-  call with `delayMinutes: 30` and confirm it succeeds. Its message says: read
-  the diagnostics first and recover the exact returned request ID from the
-  originating tool result (the fallback is scheduled before that ID exists).
-  Interpret only matching diagnostics: `polling` means end the turn for idle;
-  `done` confirms shutdown, and if kickoff work already resumed, do nothing
-  more; `cancelled` means report once with no automatic replay or override;
-  `failed` means report the unconfirmed outcome once, not forced recovery.
-  A missing ID or another request's diagnostics is UNKNOWN for this request.
+  call with `delayMinutes: 30` and confirm it succeeds. The fallback is scheduled
+  before the ID exists, so recover it from the originating tool result and read
+  the exact outcome first. Matching shared diagnostics can supplement bridge
+  phase: `polling` means end the turn for idle; `cancelled` or `failed` means
+  report once, without replay or override. A missing ID or another request's
+  diagnostics is UNKNOWN. Shutdown is not evidence of kickoff or resumed work.
 
 Never batch scheduling and `agent_new_session` in parallel.
 
@@ -119,17 +117,11 @@ The old session is about to be destroyed.
 
 ## Diagnostics
 
-Canonical path:
-
-```text
-<PI_HOME>/agent/agent-new-session-diagnostics.json
-```
-
-Default on this host:
-
-```text
-C:/Users/you/.pi/agent/agent-new-session-diagnostics.json
-```
+Exact outcome: `<PI_HOME>/agent/agent-new-session-outcomes/<requestId>.json`.
+It distinguishes veto, publication (`apply` / `committed`) and kickoff;
+`actualWork: "unobserved"` is not proof of resumption. If it is unavailable or
+incomplete, the shared `<PI_HOME>/agent/agent-new-session-diagnostics.json` can
+supply bridge phase for that ID only.
 
 Interpretation:
 
@@ -161,11 +153,10 @@ continuation. Only confirmed bridge commands create records; duplicate or late
 updates do not rewrite them. Failed/unconfirmed requests stay in diagnostics.
 Recording is best-effort, not a transaction/fsync guarantee: a crash or write
 failure can leave a missing/partial record; an existing file is not repaired.
-Read latest diagnostics first and correlate the exact ID. A valid exact-ID
-confirmation record may confirm that request's shutdown even when global
-latest diagnostics name another request. Absence or a partial record is
-inconclusive. Neither diagnostics nor a shutdown record alone proves successor
-kickoff; check request-owned resumed-work evidence before resuming fallback work.
+A valid exact-ID confirmation record may confirm that request's shutdown even
+when shared diagnostics name another request. Absence or a partial record is
+inconclusive. Neither shared diagnostics nor a shutdown record proves successor
+kickoff or resumed work, and neither authorizes replaying the kickoff.
 
 ## Recovery
 

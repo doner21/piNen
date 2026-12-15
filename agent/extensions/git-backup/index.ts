@@ -350,7 +350,9 @@ async function statusText(cwd: string): Promise<string> {
 }
 
 export default function gitBackupExtension(pi: ExtensionAPI): void {
-  pi.on("session_start", async (_event, ctx) => {
+  let started = false;
+  const start = async (ctx: ExtensionContext) => {
+    started = true;
     await ensureRuntimeFiles();
     lastKnownCwd = ctx.cwd;
     const [globalConfig, state] = await Promise.all([readConfig(), readState()]);
@@ -366,6 +368,10 @@ export default function gitBackupExtension(pi: ExtensionAPI): void {
         await scheduleBackup(repoRoot, "startup catch-up", index === 0 ? ctx : undefined, false, effective.startupCatchUpSeconds + index * 5);
       }
     }
+  };
+  pi.on("session_start", (event, ctx) => {
+    if (event.managedRefresh) event.managedRefresh.deferActivation(() => start(ctx));
+    else return start(ctx);
   });
 
   pi.on("tool_result", async (event, ctx) => {
@@ -382,6 +388,7 @@ export default function gitBackupExtension(pi: ExtensionAPI): void {
   });
 
   pi.events.on("graphify:maintenance-complete", (data: unknown) => {
+    if (!started) return;
     const event = (data ?? {}) as { cwd?: string; ok?: boolean; mode?: string; reason?: string };
     const cwd = event.cwd ?? lastKnownCwd;
     if (!cwd) return;
@@ -406,7 +413,10 @@ export default function gitBackupExtension(pi: ExtensionAPI): void {
     return { systemPrompt: event.systemPrompt + advisory };
   });
 
-  pi.on("session_shutdown", async (_event, ctx) => {
+  pi.on("session_shutdown", async (event, ctx) => {
+    // A discarded candidate never owned the shared timers or shutdown catch-up.
+    if (event.reason === 'refresh-discard') return;
+    started = false;
     for (const timer of settleTimers.values()) clearTimeout(timer);
     for (const timer of remoteCatchupTimers.values()) clearTimeout(timer);
     settleTimers.clear();
