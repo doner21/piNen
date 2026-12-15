@@ -14,9 +14,11 @@ async function load(){
  throw Error('Use the installed piNen SDK with the terminal overlay applied');
 }
 const jobWatchRegressions=['job-watch-busy-write','job-watch-busy-error','job-watch-compact-write'].map(s=>'scheduled-success-last-wake-'+s);
-const retargetRegressions=['new-session-last-wake','new-session-last-wake-with-backup','new-session-foreign-wake-with-backup'];
+const retargetRegressions=['new-session-last-wake','new-session-last-wake-with-backup',
+ 'new-session-last-wake-length','new-session-last-wake-length-with-backup','new-session-foreign-wake-with-backup'];
 for(const scenario of [...retargetRegressions,...jobWatchRegressions, 'scheduled-success-last-wake-job-watch-write', 'scheduled-success-last-wake-job-watch', 'available','provider-sse-before-settle','provider-sse-before-settle-follow-up','provider-sse-watchdog','provider-sse-twice','provider-sse-switch-route','provider-sse-idle-switch','provider-sse-after-refresh','provider-sse-exhausted','provider-sse-exhausted-manual-compact','provider-sse-exhausted-manual-compact-overdue','provider-sse-exhausted-manual-compact-overdue-ordinary','provider-sse-then-refresh','provider-sse-then-refresh-idle-rename','provider-sse-old-route','provider-sse-last-wake-in-turn-switch','late-settle-failure','retry-success','retry-abort','refresh-refused','refresh-refused-idle-switch','refresh-refused-legacy','refresh-refused-two-requests','refresh-refused-watchdog','refresh-refused-kickoff-rejected','refresh-refused-kickoff-rejected-overlap','refresh-refused-kickoff-rejected-checkin-rejected','refresh-refused-kickoff-rejected-checkin-rejected-overlap','refresh-refused-after-checkin','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-last-wake-compact-tool','scheduled-success-last-wake-then-refresh','scheduled-success-last-wake-after-checkin','scheduled-success-last-wake-idle-switch','scheduled-success-last-wake-idle-rename','scheduled-success-last-wake-follow-up','scheduled-success-last-wake-watchdog','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
  const retarget=scenario.startsWith('new-session-'), foreignWake=scenario.includes('-foreign-'), backupWake=scenario.endsWith('-with-backup');
+ const initialLengthLimit=retarget&&scenario.includes('-length');
  const jobWatchBusy=scenario.includes('-job-watch-busy-'), jobWatchError=scenario.endsWith('-job-watch-busy-error');
  const jobWatchCompact=scenario.endsWith('-job-watch-compact-write'), jobWatchWrite=scenario.endsWith('-job-watch-write')||jobWatchBusy||jobWatchCompact;
  const jobWatch=scenario.endsWith('-job-watch');
@@ -64,7 +66,7 @@ for(const scenario of [...retargetRegressions,...jobWatchRegressions, 'scheduled
  if(!rejectedKickoff)manager.appendMessage({role:'user',content:[{type:'text',text:'fixture task'}],timestamp:Date.now()});
  if(toolCompact||manualCompact||jobWatchCompact)manager.appendMessage({role:'user',content:[{type:'text',text:'fixture history '.repeat(200)}],timestamp:Date.now()});
  const offline=await require('./fixture-terminal-sdk.cjs')(sdkRoot,manager,root,{
-  initialTool:toolCompact?'agent_compact':inTurnSwitch?'switch_fixture_model':undefined,
+  initialTool:toolCompact?'agent_compact':inTurnSwitch?'switch_fixture_model':undefined,initialLengthLimit,
   ...(retarget||rejectedCheckin||followUp||jobWatchWrite?{tools:['write',...(jobWatchCompact?['agent_compact']:[])]}:{}),
   terminalFailures:scenario==='retry-success'?1:!retarget&&!success&&!late&&!refresh&&!inTurnSwitch?Infinity:0,
   stopReason:scenario==='retry-abort'?'aborted':'error', errorMessage:retry?'Codex SSE response headers timed out after 30000ms':undefined,
@@ -129,6 +131,11 @@ for(const scenario of [...retargetRegressions,...jobWatchRegressions, 'scheduled
   const savedUsers=()=>sdk.SessionManager.open(session.sessionFile,p.join(root,'sessions'),root).getBranch().filter(e=>e.message?.role==='user');
   assert.equal(captured.length,1);
   assert.equal(offline.calls(),1);
+  if(initialLengthLimit){
+   const response=manager.getBranch().at(-1).message;
+   assert.equal(response.stopReason,'length');
+   assert.equal(response.usage.output,session.model.maxTokens);
+  }
   assert.equal(delivered.status,'delivered');assert.equal(delivered.attempt,1);
   assert.deepEqual(savedUsers().filter(e=>e.message.content[0].text===captured[0]).map(e=>e.id),[delivered.deliveryEntryId]);
   const backup=settled.schedules[delivered.successorId];

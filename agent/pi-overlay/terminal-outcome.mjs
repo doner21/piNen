@@ -180,8 +180,10 @@ export function withTerminalRun(source){
         try { this._flushPendingCustomMessages(); } catch(e) {cleanup.push(e);}
         const finalModel = this.model, finalThinking = this.thinkingLevel;
         try { await this._emitAgentSettled(); } catch(e) {cleanup.push(e);}
+        // A response cut off at its output limit can still leave scheduled work uncovered.
+        const finishedResponse = disposition==='stop' || disposition==='length';
         // A reporter failure must not mask the original run or settle outcome.
-        try { await report?.(disposition==='aborted' ? undefined : cleanup.length || beforeSettle ? 'settle-error' : !failed && disposition==='error' ? 'provider-error' : !failed && disposition==='stop' ? 'uncovered-work' : undefined, finalModel, finalThinking); } catch {}
+        try { await report?.(disposition==='aborted' ? undefined : cleanup.length || beforeSettle ? 'settle-error' : !failed && disposition==='error' ? 'provider-error' : !failed && finishedResponse ? 'uncovered-work' : undefined, finalModel, finalThinking); } catch {}
         const failures = failed ? [original,...cleanup] : cleanup;
         if(failures.length===1) throw failures[0];
         if(failures.length) throw new AggregateError(failures,'Agent run and cleanup failed',{cause:failures[0]});

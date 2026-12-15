@@ -1,6 +1,6 @@
 {
   "dist/core/cooperative-participation.js": "24d356133d05fbc7a861c3dc528d1da3912577ad66bedc5b4677ceb7719b6939",
-  "dist/core/agent-session.js": "18f116a28c770c31c13fb2065501dc31379511752d6f5bd9822b2aa66149f7c8",
+  "dist/core/agent-session.js": "2a167b47f0c1356538a5cee4f7129ede9e7072a7570b28b137205a39ee017a53",
   "dist/core/agent-session-runtime.js": "85024f0906fe6eb13aa78946be7bc604f2a3b788611fb51f70dfba75a59f93a2",
   "dist/core/extensions/host-binding.js": "875b936e1b4038b743bd7f6720f102d0cc25241ec37470e5d5d2f55b7b7ae6b4",
   "dist/core/extensions/runner.js": "bd638f6b562e350e26a68cbb351c332ec54f64f8d14b8d78e0ca49022586a82f",

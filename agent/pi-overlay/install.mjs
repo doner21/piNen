@@ -12,12 +12,12 @@ const aiPrefix = 'node_modules/@earendil-works/pi-ai/';
 const tuiPrefix = 'node_modules/@earendil-works/pi-tui/';
 // Known extended overlay preimages; rebuild from the authenticated stock originals.
 const priorTerminal = {
-  'dist/core/agent-session.js': ['32ae1b90f72daae11ebcfd57320005702ada38f1c42ee4c1de5646ed556291e9', '3820629f29f99dd12ef0807b91e4f6a4ec57ad345e0ccc4f0e2ae2433c4e092f'],
+  'dist/core/agent-session.js': ['32ae1b90f72daae11ebcfd57320005702ada38f1c42ee4c1de5646ed556291e9', '3820629f29f99dd12ef0807b91e4f6a4ec57ad345e0ccc4f0e2ae2433c4e092f', 'c01eaf4e415411886ab58fb6235687f6e99eda53e4b04fa66e1fe6146ead3ac4'],
   'dist/core/extensions/runner.js': ['ded267e3ccc52044010d276895a8bbcd33a652344fc448a5dd560e8619c64cd3', '1e71e5feacb94ac0d4eab00e4e918bbe65bb820ca2b13879be5c6d96eb68444e'],
   'dist/core/host-work.js': ['4e2056e2e6a456557c2df6f0fb02579bb5642312cac9d04051fde3da86300716', '0c02b7551196e980977b3d5896079a356ee356c92ededaf3e9173978e2a940a2', '7c087311f511996a4ff1ae758234d679678b02c260ab81c9fcdfac80c2652ac6', '047c934b4c37f07377519ee5fd834359421bbe00ba67171ae02072eacffecba4'],
 };
 const priorRefresh = {
-  'dist/core/agent-session.js': ['938cf43ae51951a8c295b048a5416e9f97e1a323cceb46b714a626835f1039e6', 'd941033b134e3978bdae7d092905d35edf0556553d5cae091c72f1f2041b3388'],
+  'dist/core/agent-session.js': ['938cf43ae51951a8c295b048a5416e9f97e1a323cceb46b714a626835f1039e6', 'd941033b134e3978bdae7d092905d35edf0556553d5cae091c72f1f2041b3388', '18f116a28c770c31c13fb2065501dc31379511752d6f5bd9822b2aa66149f7c8'],
   'dist/core/agent-session-runtime.js': ['98615736fcfeb5c0779347af66ae85484fc3596417113305a1277c8a14a75403', 'ae89b3729f0911b3219ff4506397ee02553c9b7c8e83fc8f376cd2470d16cee5', '0fd9282463ebfcc09b5bdb964a9fbe8fc6b1b85010c8f73eaf17df249f494954'],
   'dist/core/extensions/runner.js': ['26fc9d021c7055188597e21d074cf292d38573d8e104fa59fd11bb91613c3319', '3ccd10bd238422e08fd5b7fc20d23fe6a02dea1a17a6411cc5e805d01c51f58e', 'e433512123724beaa7ce639ccc5d98bdfc9fc11a0d29097b2c5c900f3fa35caf', '980ebf8e65734874fe5aa4608aa237ec85c74b52ea046687c08d66bf13b53938'],
   'dist/core/extensions/types.d.ts': ['3dac26dc7644e4531f200a3fed3baf01d943ef16f4f8a0fbe870e8d56713cb24', '0b2abb200df3e36244bafcaa6b5c0cf8ccd92ce6d0ec661ac3a2c988d02f8753', '3dc41e6b9470b0c433649a05b3aad69c41c12f3a6ba9792ccddb0dea9f7885cf'],

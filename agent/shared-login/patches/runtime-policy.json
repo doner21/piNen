@@ -15,7 +15,7 @@
     "node_modules/@earendil-works/pi-ai/dist/auth/resolve.js": "6a5d642b992569cad27b1c9261390a3569472b77c1a3559b81a3450462a223e2",
     "dist/bundle/chunks/chunk-OJP47DM6.js": "46ef6047529c07cd495b35505d075e4338b592d3da7e75df215405ff74bcb39f",
     "dist/bundle/chunks/chunk-RCZIEVGO.js": "9c5633702b97bb5f5b0d9cc1a5620443939c4a38de89470a635e41492a7a556d",
-    "dist/core/agent-session.js": "18f116a28c770c31c13fb2065501dc31379511752d6f5bd9822b2aa66149f7c8",
+    "dist/core/agent-session.js": "2a167b47f0c1356538a5cee4f7129ede9e7072a7570b28b137205a39ee017a53",
     "dist/core/extensions/runner.js": "bd638f6b562e350e26a68cbb351c332ec54f64f8d14b8d78e0ca49022586a82f",
     "dist/core/agent-session-runtime.js": "85024f0906fe6eb13aa78946be7bc604f2a3b788611fb51f70dfba75a59f93a2",
     "dist/core/cooperative-replacement.js": "af3769225d27e0c21880143e8a0386f4d9630fd98c3f61fde194653975423348",
