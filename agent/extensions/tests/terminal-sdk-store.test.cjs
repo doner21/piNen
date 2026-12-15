@@ -19,9 +19,12 @@ const retargetRegressions=['new-session-last-wake','new-session-last-wake-with-b
 const review14Regressions=['scheduled-success-last-wake-switch-status','provider-sse-exhausted-switch-status',
  'refresh-refused-kickoff-rejected-switch-status','scheduled-success-last-wake-tree-label',
  'scheduled-success-last-wake-tree-label-navigate','provider-sse-exhausted-default-backup','scheduled-success-default-backup'];
-for(const scenario of [...review14Regressions,...retargetRegressions,...jobWatchRegressions, 'scheduled-success-last-wake-job-watch-write', 'scheduled-success-last-wake-job-watch', 'available','provider-sse-before-settle','provider-sse-before-settle-follow-up','provider-sse-watchdog','provider-sse-twice','provider-sse-switch-route','provider-sse-idle-switch','provider-sse-after-refresh','provider-sse-exhausted','provider-sse-exhausted-manual-compact','provider-sse-exhausted-manual-compact-overdue','provider-sse-exhausted-manual-compact-overdue-ordinary','provider-sse-then-refresh','provider-sse-then-refresh-idle-rename','provider-sse-old-route','provider-sse-last-wake-in-turn-switch','late-settle-failure','retry-success','retry-abort','refresh-refused','refresh-refused-idle-switch','refresh-refused-legacy','refresh-refused-two-requests','refresh-refused-watchdog','refresh-refused-kickoff-rejected','refresh-refused-kickoff-rejected-overlap','refresh-refused-kickoff-rejected-checkin-rejected','refresh-refused-kickoff-rejected-checkin-rejected-overlap','refresh-refused-after-checkin','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-last-wake-compact-tool','scheduled-success-last-wake-then-refresh','scheduled-success-last-wake-after-checkin','scheduled-success-last-wake-idle-switch','scheduled-success-last-wake-idle-rename','scheduled-success-last-wake-follow-up','scheduled-success-last-wake-watchdog','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
+const review15Regressions=['new-session-last-wake-context-usage','new-session-last-wake-context-usage-with-backup',
+ 'refresh-refused-near-term-wake','refresh-refused-kickoff-rejected-near-term-wake','refresh-refused-pasted-near-term-wake'];
+for(const scenario of [...review15Regressions,...review14Regressions,...retargetRegressions,...jobWatchRegressions, 'scheduled-success-last-wake-job-watch-write', 'scheduled-success-last-wake-job-watch', 'available','provider-sse-before-settle','provider-sse-before-settle-follow-up','provider-sse-watchdog','provider-sse-twice','provider-sse-switch-route','provider-sse-idle-switch','provider-sse-after-refresh','provider-sse-exhausted','provider-sse-exhausted-manual-compact','provider-sse-exhausted-manual-compact-overdue','provider-sse-exhausted-manual-compact-overdue-ordinary','provider-sse-then-refresh','provider-sse-then-refresh-idle-rename','provider-sse-old-route','provider-sse-last-wake-in-turn-switch','late-settle-failure','retry-success','retry-abort','refresh-refused','refresh-refused-idle-switch','refresh-refused-legacy','refresh-refused-two-requests','refresh-refused-watchdog','refresh-refused-kickoff-rejected','refresh-refused-kickoff-rejected-overlap','refresh-refused-kickoff-rejected-checkin-rejected','refresh-refused-kickoff-rejected-checkin-rejected-overlap','refresh-refused-after-checkin','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-last-wake-compact-tool','scheduled-success-last-wake-then-refresh','scheduled-success-last-wake-after-checkin','scheduled-success-last-wake-idle-switch','scheduled-success-last-wake-idle-rename','scheduled-success-last-wake-follow-up','scheduled-success-last-wake-watchdog','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
  const retarget=scenario.startsWith('new-session-'), foreignWake=scenario.includes('-foreign-'), backupWake=scenario.endsWith('-with-backup');
- const initialLengthLimit=retarget&&scenario.includes('-length');
+ const initialLengthLimit=retarget&&scenario.includes('-length'), contextUsage=scenario.includes('-context-usage');
+ const nearTermWake=scenario.endsWith('-near-term-wake'), pastedWake=scenario.includes('-pasted-');
  const jobWatchBusy=scenario.includes('-job-watch-busy-'), jobWatchError=scenario.endsWith('-job-watch-busy-error');
  const jobWatchCompact=scenario.endsWith('-job-watch-compact-write'), jobWatchWrite=scenario.endsWith('-job-watch-write')||jobWatchBusy||jobWatchCompact;
  const jobWatch=scenario.endsWith('-job-watch');
@@ -72,7 +75,7 @@ for(const scenario of [...review14Regressions,...retargetRegressions,...jobWatch
  if(toolCompact||manualCompact||jobWatchCompact)manager.appendMessage({role:'user',content:[{type:'text',text:'fixture history '.repeat(200)}],timestamp:Date.now()});
  const offline=await require('./fixture-terminal-sdk.cjs')(sdkRoot,manager,root,{
   initialTool:toolCompact?'agent_compact':inTurnSwitch?'switch_fixture_model':undefined,initialLengthLimit,
-  ...(retarget||rejectedCheckin||followUp||jobWatchWrite?{tools:['write',...(jobWatchCompact?['agent_compact']:[])]}:{}),
+  ...(retarget||rejectedCheckin||followUp||jobWatchWrite||nearTermWake?{tools:['write',...(nearTermWake?['read']:[]),...(contextUsage?['context_usage']:[]),...(jobWatchCompact?['agent_compact']:[])]}:{}),
   terminalFailures:scenario==='retry-success'?1:!retarget&&!success&&!late&&!refresh&&!inTurnSwitch?Infinity:0,
   stopReason:scenario==='retry-abort'?'aborted':'error', errorMessage:retry?'Codex SSE response headers timed out after 30000ms':undefined,
   ...(retry?{settingsManager:createWindowSettingsManager(sdk.SettingsManager,{cacheWarming:'off',compaction:{keepRecentTokens:1000}})}:{})});session=offline.session;
@@ -94,7 +97,7 @@ for(const scenario of [...review14Regressions,...retargetRegressions,...jobWatch
  const io={...fsp,async readFile(file,...args){if(deny && file===store)throw Object.assign(Error('fixture storage unavailable'),{code:'EIO'});return fsp.readFile(file,...args);},async rename(...args){if(args[1]===store)writes++;return fsp.rename(...args);}};
  const env=vm.createContext({Date:class extends Date{static now(){return Date.now()+clockShift;}},exports:{},__filename:entry,process,console,require(name){if(name==='node:fs')return {...fs,promises:io};if(name==='typebox')return {Type:new Proxy({},{get:()=>()=>({})})};if(name==='@earendil-works/pi-ai')return {StringEnum:()=>({})};if(name==='@earendil-works/pi-coding-agent')return {getAgentDir:()=>dir};return require(name);},setTimeout(fn,ms){const h={};timers.set(h,{fn,ms});return h;},clearTimeout(h){timers.delete(h);}});
  vm.runInContext(ts.transpileModule(src+'\nglobalThis.register=registerAgentScheduler;',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,env);
- env.register({sendUserMessage(text){captured.push(text);},on(n,fn){handlers[n]=fn;},registerTool(t){tool=t;},registerCommand(){},events:{on(){},emit(){}},appendEntry(){}},{},dir,grant);
+ env.register({sendUserMessage(text){captured.push(text);},on(n,fn){handlers[n]=fn;},registerTool(t){tool=t;},registerCommand(){},events:{on(){},emit(){}},appendEntry(type,data){if(nearTermWake)manager.appendCustomEntry(type,data);}},{},dir,grant);
  S.attachSchedulerRuntime(owner,{session});adapter.bindGeneration(grant,{id:session.sessionId,file:session.sessionFile,manager,extensionManager:view,runner,session});
  const initial={version:1,nextSeq:1,schedules:{}};
  let start={reason:'startup'};
@@ -111,9 +114,33 @@ for(const scenario of [...review14Regressions,...retargetRegressions,...jobWatch
  }
  fs.writeFileSync(store,JSON.stringify(initial));await handlers.session_start(start,ctx);
  const exec=params=>tool.execute('fixture',params,undefined,undefined,ctx);
+ const snapshot=()=>JSON.parse(fs.readFileSync(store,'utf8'));
+ const fire=async wake=>{
+  const [[handle,timer],...extra]=[...timers].filter(([,t])=>t.ms>250);
+  assert.equal(extra.length,0,'one scheduler timer');
+  assert.ok(Math.abs(timer.ms-(wake.dueAt-Date.now()-clockShift))<500,'the timer preserves the wake deadline');
+  clockShift=wake.dueAt-Date.now()+10;
+  const count=captured.length;
+  timers.delete(handle);await timer.fn();
+  assert.equal(captured.length,count+1,`wake ${wake.id} at its deadline; status ${snapshot().schedules[wake.id].status}`);
+  await session.sendUserMessage(captured[count],{deliverAs:'followUp'});
+ };
+ const compactionTimers=new Map();
+ const registerContextAwareness=async()=>{
+  const exports={},input=fs.readFileSync(p.resolve(__dirname,'../context-awareness.ts'),'utf8');
+  vm.runInNewContext(ts.transpileModule(input,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,{
+   exports,require:id=>id==='@sinclair/typebox'?{Type:require(require.resolve('typebox',{paths:[sdkRoot]})).Type}:require(id),
+   setTimeout(fn){const handle={};compactionTimers.set(handle,fn);return handle;},clearTimeout(handle){compactionTimers.delete(handle);},
+  });
+  const {loadExtensionFromFactory}=await import(url('extensions/loader.js'));
+  runner.extensions.push(await loadExtensionFromFactory(pi=>exports.default({...pi,
+   sendUserMessage(text,options){return continuation=session.sendUserMessage(text,options);},
+   sendMessage(message,options){return continuation=session.sendCustomMessage(message,options);},
+  }),root,sdk.createEventBus(),sdk.createExtensionRuntime(),'<inline:context-awareness>'));
+  session._refreshToolRegistry();
+ };
  if(retarget){
   await exec({action:'work',workState:'active',nextTask:'Finish successor work',worker:'none',mutation:'clear'});
-  const snapshot=()=>JSON.parse(fs.readFileSync(store,'utf8'));
   const {schedules,recovery}=snapshot(), inherited=schedules[inheritedId];
   assert.equal(inherited.targetSessionFile,session.sessionFile);
   assert.equal(inherited.originSessionFile,initial.schedules[inheritedId].originSessionFile);
@@ -121,21 +148,20 @@ for(const scenario of [...review14Regressions,...retargetRegressions,...jobWatch
   runner.extensions.push({path:'fixture-retarget-boundaries',handlers:new Map(['context','message_end','agent_before_settle','agent_settled','tool_call'].map(n=>[n,[e=>handlers[n](e,ctx)]])),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
   unbind=bindTerminalCheckin({session,owner,currentSession:()=>session,register:host.registerTerminalObserver,native:S,
    record:r=>logs.push(r),notifyUnavailable:r=>notices.push(r)});
-  const fire=async wake=>{
-   const [[handle,timer],...extra]=[...timers].filter(([,t])=>t.ms>250);
-   assert.equal(extra.length,0,'one scheduler timer');
-   assert.ok(Math.abs(timer.ms-(wake.dueAt-Date.now()-clockShift))<500,'timer is armed for this wake');
-   clockShift=wake.dueAt-Date.now()+10;
-   const count=captured.length;
-   timers.delete(handle);await timer.fn();
-   assert.equal(captured.length,count+1);
-   await session.sendUserMessage(captured[count],{deliverAs:'followUp'});
-  };
+  if(contextUsage){
+   await registerContextAwareness();
+   offline.useToolOnce('context_usage',{});
+  }
   await fire(inherited);
   const settled=snapshot(), delivered=settled.schedules[inheritedId];
   const savedUsers=()=>sdk.SessionManager.open(session.sessionFile,p.join(root,'sessions'),root).getBranch().filter(e=>e.message?.role==='user');
   assert.equal(captured.length,1);
-  assert.equal(offline.calls(),1);
+  assert.equal(offline.calls(),1+Number(contextUsage));
+  if(contextUsage){
+   const result=manager.getBranch().find(e=>e.message?.role==='toolResult'&&e.message.toolName==='context_usage')?.message;
+   assert.equal(result?.isError,false,result?.content[0]?.text??'the context usage tool did not run');
+   assert.equal(result.details.contextWindow,session.model.contextWindow);
+  }
   if(initialLengthLimit){
    const response=manager.getBranch().at(-1).message;
    assert.equal(response.stopReason,'length');
@@ -176,6 +202,8 @@ for(const scenario of [...review14Regressions,...retargetRegressions,...jobWatch
  }
  const later=await exec({action:'schedule',message:'preserved',delayMinutes:ordinaryCoverage||defaultBackup?2:rejectedKickoff||refreshAfter?30:9,
   ...(defaultBackup?{}:{targetSessionFile:'current'})});await handlers.context({},ctx);if(!late&&(!refresh||watchdog||legacy))await exec({action:'work',workState:'active',nextTask:'fixture',worker:'none',mutation:'clear'});
+ const near=nearTermWake?await exec({action:'schedule',message:'Independent ordinary task.',delayMinutes:2,
+  ...(rejectedKickoff?{targetSessionFile:'current'}:{})}):undefined;
  let legacyWake;
  if(legacy){
   await exec({action:'cancel',id:later.details.id});
@@ -206,21 +234,9 @@ for(const scenario of [...review14Regressions,...retargetRegressions,...jobWatch
   runner.extensions.push(ext);
   session._refreshToolRegistry();
  }
- const compactionTimers=new Map();
  if(toolCompact||jobWatchCompact){
-  const exports={}, input=fs.readFileSync(p.resolve(__dirname,'../context-awareness.ts'),'utf8');
-  vm.runInNewContext(ts.transpileModule(input,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,{
-   exports,require:id=>id==='@sinclair/typebox'?{Type:require(require.resolve('typebox',{paths:[sdkRoot]})).Type}:require(id),
-   setTimeout(fn){const handle={};compactionTimers.set(handle,fn);return handle;},clearTimeout(handle){compactionTimers.delete(handle);},
-  });
-  const {loadExtensionFromFactory}=await import(url('extensions/loader.js'));
-  const ext=await loadExtensionFromFactory(pi=>exports.default({...pi,
-   sendUserMessage(text,options){return continuation=session.sendUserMessage(text,options);},
-   sendMessage(message,options){return continuation=session.sendCustomMessage(message,options);},
-  }),root,sdk.createEventBus(),sdk.createExtensionRuntime(),'<inline:compact-during-scheduled-wake>');
-  runner.extensions.push(ext);
+  await registerContextAwareness();
   if(toolCompact)runner.extensions.push({path:'fixture-compaction-tool-admission',handlers:new Map([['tool_call',[e=>handlers.tool_call(e,ctx)]]]),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
-  session._refreshToolRegistry();
   assert.ok(session.getActiveToolNames().includes('agent_compact'));
  }
  let prompt='Offline terminal validation.';
@@ -328,6 +344,61 @@ for(const scenario of [...review14Regressions,...retargetRegressions,...jobWatch
  if(sse){const current=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).recovery.works)[0],prior=Object.values(JSON.parse(before).recovery.works)[0];assert.equal(current.consumed,prior.consumed);assert.equal(current.route,prior.route);}
  if(late){const work=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).recovery.works)[0];assert.equal(work.state,'done','a status notice cannot revive completed work');}
  assert.equal(offline.calls(),refresh?0:sse?4*runs+Number(inTurnSwitch):1+Number(toolCompact));
+ if(nearTermWake){
+  const original=JSON.parse(before), ordinary=original.schedules[near.details.id], backup=original.schedules[later.details.id];
+  const booked=snapshot(), inspections=Object.values(booked.schedules).filter(s=>s.kind==='settle-inspection-v1');
+  assert.equal(inspections.length,1,'ordinary work is not coverage for the exact refresh failure');
+  const [check]=inspections, receipt={status:'verified',id:check.id,dueAt:check.dueAt};
+  assert.ok(check.dueAt>ordinary.dueAt && check.dueAt-Date.now()<=300000);
+  // Reading and rewriting the store normalizes absent recoveryConditional to false.
+  const normalized=row=>({recoveryConditional:false,...row});
+  assert.deepEqual(booked.schedules[ordinary.id],normalized(ordinary));
+  assert.deepEqual(booked.schedules[backup.id],normalized(backup));
+  assert.deepEqual(await S.readTerminalCoverage(owner,session,refreshId),receipt);
+  assert.equal(await S.readTerminalCoverage(owner,session,'new-9-unknown'),undefined);
+  runner.extensions.push({path:'fixture-refresh-wake-delivery',handlers:new Map(['context','message_end','agent_before_settle','agent_settled','tool_call'].map(n=>[n,[e=>handlers[n](e,ctx)]])),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
+  await fire(ordinary);
+  assert.match(captured[0],/Independent ordinary task\./);
+  assert.doesNotMatch(captured[0],/Refresh request/);
+  const between=snapshot(), deliveredOrdinary=between.schedules[ordinary.id];
+  assert.equal(deliveredOrdinary.status,'delivered');assert.equal(deliveredOrdinary.attempt,1);
+  assert.equal(deliveredOrdinary.dueAt,ordinary.dueAt);
+  assert.deepEqual(between.schedules[check.id],normalized(check),'ordinary delivery preserves the report and its deadline');
+  assert.deepEqual(await S.readTerminalCoverage(owner,session,refreshId),receipt);
+  if(pastedWake){
+   await session.prompt(captured[0]);
+   assert.equal(await S.readTerminalCoverage(owner,session,refreshId),undefined,'a copy has no matching delivery entry ID');
+   const [handle,timer]=[...timers].find(([,t])=>t.ms>250);
+   clockShift=check.dueAt-Date.now()+10;
+   timers.delete(handle);await timer.fn();
+   assert.equal(snapshot().schedules[check.id].status,'cancelled');
+   assert.equal(captured.length,1);
+   return;
+  }
+  offline.useToolOnce('read',{path:outcomeFile});
+  await fire(check);
+  const after=snapshot(), deliveredCheck=after.schedules[check.id];
+  assert.equal(deliveredCheck.status,'delivered');assert.equal(deliveredCheck.attempt,1);
+  const branch=sdk.SessionManager.open(session.sessionFile,p.join(root,'sessions'),root).getBranch();
+  const users=branch.filter(e=>e.message?.role==='user');
+  assert.deepEqual(users.slice(-2).map(e=>[e.id,e.message.content[0].text]),
+   [[deliveredOrdinary.deliveryEntryId,captured[0]],[deliveredCheck.deliveryEntryId,captured[1]]]);
+  assert.equal(users.length,rejectedKickoff?2:3,'the kickoff was not replayed');
+  const [,id,lookup]=/^Refresh request: (\S+)\nRead this exact outcome first: (".*?\.json")\./m.exec(captured[1]);
+  assert.equal(id,refreshId);assert.equal(JSON.parse(lookup),outcomeFile);
+  assert.match(captured[1],/read-only|Read-only/);assert.match(captured[1],/No retry, kickoff or work replay/);
+  const result=branch.find(e=>e.message?.role==='toolResult'&&e.message.toolName==='read').message;
+  assert.equal(result.isError,false);
+  const outcome=JSON.parse(result.content[0].text);
+  assert.equal(outcome.requestId,refreshId);
+  assert.equal(outcome.kickoff,rejectedKickoff?'failed':'unobserved');
+  assert.deepEqual(after.schedules[ordinary.id],deliveredOrdinary);
+  assert.deepEqual(after.schedules[backup.id],normalized(backup));
+  assert.deepEqual(after.recovery,between.recovery);
+  assert.deepEqual(logs.map(({reason,status})=>({reason,status})),[{reason:'refresh-error',status:'durable'}]);
+  assert.equal(fallback.length+notices.length,0);
+  return;
+ }
  if(inTurnSwitch){
   assert.equal(switches,1);
   const result=manager.getBranch().findLast(e=>e.message?.role==='assistant').message;

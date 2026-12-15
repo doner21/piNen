@@ -21,7 +21,11 @@ function fixture(){
  return {call:(name,input={})=>handlers.tool_call({toolName:name,input},{hasUI:false}),guard:()=>{guard=true;},change:()=>{guardAtFailure=true;},attempts:()=>attempts};
 }
 test('optional scheduler bookkeeping rejection does not reject an ordinary call',async()=>{
- const f=fixture(); assert.equal(await f.call('context_usage'),undefined);assert.equal(f.attempts(),1);
+ const f=fixture(); assert.equal(await f.call('write'),undefined);assert.equal(f.attempts(),1);
+});
+test('context usage skips mutation bookkeeping, not the recovery guard',async()=>{
+ const f=fixture();assert.equal(await f.call('context_usage'),undefined);assert.equal(f.attempts(),0);
+ f.guard();assert.equal((await f.call('context_usage')).block,true);assert.equal(f.attempts(),0);
 });
 test('recovery restrictions precede bookkeeping and are checked again after asynchronous refusal',async()=>{
  const f=fixture();f.guard();assert.equal((await f.call('write')).block,true);assert.equal(f.attempts(),0);

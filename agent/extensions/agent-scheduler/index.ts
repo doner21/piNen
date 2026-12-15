@@ -55,6 +55,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	type ExtensionContext,
+	type SessionEntry,
 	type ExtensionCommandContext,
 	type SessionStartEvent,
 	type AgentBeforeSettleEvent,
@@ -1283,22 +1284,33 @@ class SchedulerRuntime {
 		});
 		return `Read-only refresh check-in: report status only.\n${lookups.join('\n')}\nVerify each record's requestId before reporting veto, publication and kickoff separately. Missing or mismatched evidence is unknown.\nShutdown does not establish kickoff or resumed work. No retry, kickoff or work replay.`;
 	}
-	// The envelope is a lookup hint, not a grant. Match the latest user entry
-	// to an ordinary, confirmed delivery and separately verify current work.
-	private scheduledSource(store: SchedulerStore, ctx: ExtensionContext): string | undefined {
-		const identity = this.identity(ctx), file = ctx.sessionManager.getSessionFile();
-		const work = identity && store.recovery?.works[identity.sessionKey];
-		if (!file || !work || store.recovery?.blocked || this.recoveryUnavailable || work.state !== 'active' || work.consumed || !this.eligible(work, ctx)
-			|| !(work.remainingObligation?.task.trim() || work.nextTask.trim()) || work.worker !== 'none' || work.mutation !== 'clear') return;
-		const entry = ctx.sessionManager.getBranch().slice().reverse().find(e => e.type === 'message' && e.message.role === 'user');
+	private isLocalOrdinaryWake(rec: ScheduleRecord, ctx: ExtensionContext): boolean {
+		const file = ctx.sessionManager.getSessionFile();
+		return !!file && !rec.kind && !rec.incident && !rec.watchdogOwner && !rec.recoveryOwner && !rec.coordinatorOwner
+			&& (rec.targetSessionFile ?? rec.originSessionFile) === file
+			&& (rec.originSessionFile === file || rec.localRetargetSessionId === ctx.sessionManager.getSessionId())
+			&& this.matchesCurrentSession(rec);
+	}
+
+	private confirmedOrdinaryWake(store: SchedulerStore, ctx: ExtensionContext, entry: SessionEntry | undefined): ScheduleRecord | undefined {
 		if (entry?.type !== 'message' || entry.message.role !== 'user' || !entry.id) return;
 		const text = this.messageText(entry.message), id = /^\[Agent Scheduler Wake-Up\]\nSchedule: #(sched-[a-z0-9]+-[a-f0-9]{6})(?:\s|$)/.exec(text)?.[1];
 		const rec = id && store.schedules[id];
-		if (!rec || rec.id !== id || rec.kind || rec.incident || rec.watchdogOwner || rec.recoveryOwner || rec.coordinatorOwner || rec.status !== 'delivered'
-			|| rec.deliveryEntryId !== entry.id || !rec.claimToken || !rec.triggeredAt || !rec.deliveredAt || (rec.targetSessionFile ?? rec.originSessionFile) !== file
-			|| (rec.originSessionFile !== file && rec.localRetargetSessionId !== ctx.sessionManager.getSessionId())
-			|| !this.matchesCurrentSession(rec) || text !== buildWakeEnvelope(rec, rec.triggeredAt)) return;
-		return JSON.stringify([work.workId,entry.id,rec.id,rec.claimToken]);
+		if (rec && rec.id === id && rec.status === 'delivered' && rec.deliveryEntryId === entry.id
+			&& rec.claimToken && rec.triggeredAt && rec.deliveredAt && this.isLocalOrdinaryWake(rec, ctx)
+			&& text === buildWakeEnvelope(rec, rec.triggeredAt)) return rec;
+	}
+
+	// The envelope is a lookup hint, not a grant. Match the latest user entry
+	// to an ordinary, confirmed delivery and separately verify current work.
+	private scheduledSource(store: SchedulerStore, ctx: ExtensionContext): string | undefined {
+		const identity = this.identity(ctx);
+		const work = identity && store.recovery?.works[identity.sessionKey];
+		if (!work || store.recovery?.blocked || this.recoveryUnavailable || work.state !== 'active' || work.consumed || !this.eligible(work, ctx)
+			|| !(work.remainingObligation?.task.trim() || work.nextTask.trim()) || work.worker !== 'none' || work.mutation !== 'clear') return;
+		const entry = ctx.sessionManager.getBranch().slice().reverse().find(e => e.type === 'message' && e.message.role === 'user');
+		const rec = this.confirmedOrdinaryWake(store, ctx, entry);
+		if (rec) return JSON.stringify([work.workId,rec.deliveryEntryId,rec.id,rec.claimToken]);
 	}
 
 	private ensureTerminalCheck({run, reason, startedByCustomMessage}: import('./store-owner.cjs').SchedulerSettleSignal): Promise<'accepted' | 'unavailable' | 'ineligible'> {
@@ -1351,8 +1363,11 @@ class SchedulerRuntime {
 						if (prior) return prior.status === 'pending' ? prior.id : false;
 						const open = inspections.find(s => exactUnclaimed(s) && s.dueAt > now && s.dueAt <= now + 300_000
 							&& !!(s.incident!.refresh || s.incident!.statusRoute) && this.inspectionCurrent(store, s, ctx));
-						if (legacy.length > 1 || records.some(s => s !== open && !superseded.has(s) && competingWake(s))) return;
-						if (open) {
+						// Ordinary tasks keep their own deadlines and cannot report an exact
+						// refresh outcome. Only a refresh-only row can cross those turns.
+						const ordinaryPending = (s: ScheduleRecord) => s.status === 'pending' && this.isLocalOrdinaryWake(s, ctx);
+						if (legacy.length > 1 || records.some(s => s !== open && !superseded.has(s) && competingWake(s) && !ordinaryPending(s))) return;
+						if (open && (open.incident!.refresh || !records.some(s => ordinaryPending(s) && s.dueAt <= open.dueAt))) {
 							const incident = open.incident!;
 							if (this.refreshRuns(incident).length >= MAX_REFRESH_RUNS) return;
 							retire(superseded, now);
@@ -1413,9 +1428,11 @@ class SchedulerRuntime {
 			this.check(owner);
 			const armed = this.timerCandidates(store, g.ctx);
 			if (armed[0]?.id !== id) return; // Prove the current timer still covers this chain.
-			// A watchdog ahead of a model wake only re-arms the single timer. It
-			// neither supplies model coverage nor takes the delivery boundary.
-			const rec = armed.find(r => r.kind !== 'watchdog-v1'), now = Date.now();
+			// Refresh readback follows the exact incident through the timer queue.
+			// Watchdogs and preceding ordinary tasks are not themselves proof.
+			const rec = refresh ? armed.find(r => r.kind === 'settle-inspection-v1' && r.incident && this.refreshRuns(r.incident).includes(run))
+				: armed.find(r => r.kind !== 'watchdog-v1');
+			const now = Date.now();
 			if (!rec || store.schedules[rec.id] !== rec || rec.coordinatorOwner
 				|| rec.dueAt <= now || rec.dueAt > now + 300_000) return;
 			const needsIncident = refresh || !!rec.kind || !!rec.recoveryOwner;
@@ -2440,6 +2457,7 @@ class SchedulerRuntime {
 					claimToken,
 				} satisfies WakeEnvelopeInput,
 				incident: rec.incident,
+				refreshLeaf: rec.incident?.refresh ? ctx?.sessionManager.getBranch().at(-1)?.id : undefined,
 				previousAttempt,
 				previousOverdue,
 			};
@@ -2454,7 +2472,9 @@ class SchedulerRuntime {
 		};
 		this.pendingConfirmations.set(id, pending);
 		if (!this.current(generation, ctx) || inputRevision !== this.inputRevision || !this.canInjectAtBoundary(ctx)
-			|| (claim.incident?.refresh && (!ctx || !this.incidentCurrent(claim.incident, ctx)))
+			// The claim already verified the refresh branch against durable wake
+			// receipts. Release an unsent claim if that branch moved during the write.
+			|| (claim.incident?.refresh && (!ctx || ctx.signal?.aborted || claim.refreshLeaf !== ctx.sessionManager.getBranch().at(-1)?.id))
 			|| (claim.work && (!ctx || !(claim.incident?.statusRoute ? this.statusWorkCurrent(claim.work, claim.incident, ctx) : this.eligible(claim.work, ctx))))) {
 			// An unsent status check can retain its deadline through a switch. A
 			// consumed automatic claim is never refunded, including interrupted sends.
@@ -2979,12 +2999,12 @@ class SchedulerRuntime {
 
 	// Compaction appends to the raw branch. The tool's tagged continuation
 	// (context-awareness.ts) can add its own turn, but not new owner input.
-	private incidentCurrent(incident: NonNullable<ScheduleRecord['incident']>, ctx: ExtensionContext): boolean {
+	private incidentCurrent(incident: NonNullable<ScheduleRecord['incident']>, ctx: ExtensionContext, store?: SchedulerStore): boolean {
 		if (incident.sessionId !== ctx.sessionManager.getSessionId() || ctx.signal?.aborted) return false;
 		const branch = ctx.sessionManager.getBranch();
 		const anchor = branch.findIndex(entry => entry.id === incident.branchEntry);
 		if (anchor < 0 && !(incident.refresh && incident.branchEntry === 'empty')) return false;
-		let routeChanged = false, continuation = false;
+		let routeChanged = false, continuation = false, ordinaryWake = false;
 		const continuationOutputs = new Set<string>();
 		for (const entry of branch.slice(anchor + 1)) {
 			if (entry.type === 'model_change' || entry.type === 'thinking_level_change') { routeChanged = true; continue; }
@@ -2993,7 +3013,11 @@ class SchedulerRuntime {
 			if (entry.type === 'custom_message' && entry.customType === 'session-switch-status') continue;
 			if (entry.type === 'custom_message' && entry.customType === 'context-awareness-compaction-resume') { continuation = true; continue; }
 			if (entry.type === 'message' && entry.message.role === 'system') continue;
-			if (continuation && entry.type === 'message' && (entry.message.role === 'assistant' || entry.message.role === 'toolResult')) {
+			// Only a confirmed local schedule, not a pasted envelope or owner
+			// follow-up, can intervene without superseding a refresh-only report.
+			if (incident.refresh && store && this.confirmedOrdinaryWake(store, ctx, entry)) { ordinaryWake = true; continue; }
+			if (ordinaryWake && (entry.type === 'custom' || entry.type === 'usage')) continue;
+			if ((continuation || ordinaryWake) && entry.type === 'message' && (entry.message.role === 'assistant' || entry.message.role === 'toolResult')) {
 				continuationOutputs.add(entry.id); continue;
 			}
 			// Pi omits failed provider attempts during retries; do not allow edits
@@ -3008,7 +3032,7 @@ class SchedulerRuntime {
 	private inspectionCurrent(store: SchedulerStore, rec: ScheduleRecord, ctx: ExtensionContext): boolean {
 		const incident = rec.incident;
 		if (rec.kind !== 'settle-inspection-v1' || !incident) return false;
-		if (incident.refresh) return this.incidentCurrent(incident, ctx);
+		if (incident.refresh) return this.incidentCurrent(incident, ctx, store);
 		const owner = rec.recoveryOwner, w = owner && store.recovery?.works[owner.sessionKey];
 		return !!w && w.workId === owner?.workId && !this.recoveryState(store, ctx).blocked
 			&& (incident.statusRoute ? this.statusWorkCurrent(w, incident, ctx)
@@ -3410,8 +3434,8 @@ class SchedulerRuntime {
 		const refusal = this.guardTool(event, ctx);
 		if (refusal) return refusal;
 		if (event.toolName === "agent_scheduler") return; // executeTool has its own admission; inspect stays read-only.
-		// Compaction changes model context, not the work's mutation disposition.
-		if (["read", "grep", "find", "ls", "agent_compact"].includes(event.toolName)) return;
+		// Inspecting or compacting model context does not change work's mutation disposition.
+		if (["read", "grep", "find", "ls", "context_usage", "agent_compact"].includes(event.toolName)) return;
 		const guard = this.recoveryGuard, generation = this.participation;
 		try {
 			await this.track(ctx, async owner => {
