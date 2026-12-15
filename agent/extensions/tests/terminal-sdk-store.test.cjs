@@ -13,14 +13,17 @@ async function load(){
  if(typeof host.registerTerminalObserver==='function')return [await import(pathToFileURL(p.join(sdkRoot,'dist/index.js')).href),host];
  throw Error('Use the installed piNen SDK with the terminal overlay applied');
 }
-for(const scenario of ['available','provider-sse-before-settle','provider-sse-watchdog','provider-sse-twice','provider-sse-switch-route','provider-sse-after-refresh','provider-sse-exhausted','provider-sse-old-route','late-settle-failure','retry-success','retry-abort','refresh-refused','refresh-refused-watchdog','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-last-wake-watchdog','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
+for(const scenario of ['available','provider-sse-before-settle','provider-sse-watchdog','provider-sse-twice','provider-sse-switch-route','provider-sse-idle-switch','provider-sse-after-refresh','provider-sse-exhausted','provider-sse-old-route','late-settle-failure','retry-success','retry-abort','refresh-refused','refresh-refused-idle-switch','refresh-refused-legacy','refresh-refused-two-requests','refresh-refused-watchdog','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-last-wake-idle-switch','scheduled-success-last-wake-watchdog','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
  const late=scenario==='late-settle-failure',sse=scenario.startsWith('provider-sse-'), retry=sse||scenario.startsWith('retry-');
  const switchRoute=scenario==='provider-sse-switch-route', afterRefresh=scenario==='provider-sse-after-refresh';
- const refresh=scenario.startsWith('refresh-refused'),watchdog=scenario.endsWith('-watchdog'),lastWake=scenario.startsWith('scheduled-success-last-wake'), twice=scenario==='provider-sse-twice'||switchRoute, runs=twice?2:1, incidents=runs+Number(afterRefresh), delays=[];
+ const refresh=scenario.startsWith('refresh-refused'),watchdog=scenario.endsWith('-watchdog'),lastWake=scenario.startsWith('scheduled-success-last-wake'), twice=scenario==='provider-sse-twice'||switchRoute;
+ const idleSwitch=scenario.endsWith('-idle-switch'),legacy=scenario.endsWith('-legacy'),twoRequests=scenario.endsWith('-two-requests');
+ const runs=twice?2:1, incidents=runs+Number(afterRefresh)+Number(twoRequests), delays=[];
  const unavailable=scenario.startsWith('unavailable'),scheduled=scenario.startsWith('scheduled-'),success=scenario.startsWith('scheduled-success-');
  const [sdk,host]=await load(),root=fs.realpathSync(fs.mkdtempSync(p.join(os.tmpdir(),'offline-terminal-')));let session,owner,unbind,expectQuarantine=false,disposed=false;
  const previousHome=process.env.PI_HOME;process.env.PI_HOME=root;
- const refreshId='new-1-refused', outcomeFile=p.join(root,'agent','agent-new-session-outcomes',`${refreshId}.json`), shared=p.join(root,'agent','agent-new-session-diagnostics.json');
+ const refreshId='new-1-refused', secondRefreshId='new-2-another', outcomeFile=p.join(root,'agent','agent-new-session-outcomes',`${refreshId}.json`), shared=p.join(root,'agent','agent-new-session-diagnostics.json');
+ const secondOutcomeFile=p.join(p.dirname(outcomeFile),`${secondRefreshId}.json`);
  try{if(refresh){
   const {createJiti}=require(require.resolve('jiti',{paths:[sdkRoot]}));
   const {createReplacementObservation,writeDiagnostics}=await createJiti(__filename,{fsCache:false}).import('../agent-new-session/diagnostics.ts');
@@ -28,6 +31,11 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
   for(const stage of ['host','guard','before-switch']) onProgress({stage,outcome:'pending'});
   onProgress({stage:'before-switch',outcome:'cancelled',veto:{extension:'fixture/veto',handler:2}});
   onProgress({stage:'host',outcome:'cancelled',failure:{code:'veto',committed:false}});
+  if(twoRequests){
+   const observation=createReplacementObservation(secondRefreshId,true);
+   observation.onProgress({stage:'host',outcome:'rejected',failure:{code:'topic-refused',committed:false}});
+   assert.equal(JSON.parse(fs.readFileSync(secondOutcomeFile)).requestId,secondRefreshId);
+  }
   await writeDiagnostics({requestId:'new-2-other',phase:'done',newSessionConfirmed:true,confirmedBy:'session_shutdown:new',confirmedAt:2},root,{resetForRequest:true});
   assert.equal(JSON.parse(fs.readFileSync(shared)).requestId,'new-2-other');
  }
@@ -50,7 +58,15 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
  S.attachSchedulerRuntime(owner,{session});adapter.bindGeneration(grant,{id:session.sessionId,file:session.sessionFile,manager,extensionManager:view,runner,session});
  fs.writeFileSync(store,JSON.stringify({version:1,nextSeq:1,schedules:{}}));await handlers.session_start({reason:'startup'},ctx);
  const exec=params=>tool.execute('fixture',params,undefined,undefined,ctx);
- const later=await exec({action:'schedule',message:'preserved',delayMinutes:9,targetSessionFile:'current'});await handlers.context({},ctx);if(!late&&(!refresh||watchdog))await exec({action:'work',workState:'active',nextTask:'fixture',worker:'none',mutation:'clear'});
+ const later=await exec({action:'schedule',message:'preserved',delayMinutes:9,targetSessionFile:'current'});await handlers.context({},ctx);if(!late&&(!refresh||watchdog||legacy))await exec({action:'work',workState:'active',nextTask:'fixture',worker:'none',mutation:'clear'});
+ let legacyWake;
+ if(legacy){
+  await exec({action:'cancel',id:later.details.id});
+  const pending=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).schedules).filter(r=>r.status==='pending');
+  assert.equal(pending.length,1);[legacyWake]=pending;
+  assert.ok(legacyWake.recoveryOwner);assert.equal(legacyWake.kind,undefined);
+  assert.ok(legacyWake.dueAt-Date.now()<=5000);
+ }
  unbind=bindTerminalCheckin({session,owner,currentSession:()=>session,register:host.registerTerminalObserver,native:{bindTerminalObserverOwner:S.bindTerminalObserverOwner,submitTerminalCheck(...a){submits++;return S.submitTerminalCheck(...a);},readTerminalCoverage(...a){reads++;return S.readTerminalCoverage(...a);}},record:r=>logs.push(r),notifyUnavailable:r=>notices.push(r),setTimer:(cb)=>{fallback.push(cb);return cb;},clearTimer(h){cleared.push(h);}});
  // Keep direct native contract tests independent of the automatic caller.
  if(success && !lastWake && !['scheduled-success-uncovered','scheduled-success-default-target'].includes(scenario) && !scenario.includes('-auto-'))unbind();
@@ -60,7 +76,7 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
   if(late)events.get('agent_settled').push(()=>{if(!captured.length)throw lateError;});
   runner.extensions.push({path:'fixture-registered-boundaries',handlers:events,tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
  }
- if(twice||afterRefresh)runner.extensions.push({path:'fixture-route-and-input',handlers:new Map(['input','model_select'].map(n=>[n,[e=>handlers[n](e,ctx)]])),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
+ if(twice||afterRefresh||idleSwitch)runner.extensions.push({path:'fixture-route-and-input',handlers:new Map(['input','model_select','thinking_level_select'].map(n=>[n,[e=>handlers[n](e,ctx)]])),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
  let prompt='Offline terminal validation.';
  if(scheduled){
   // Historical ordinary delivery in this disposable store, not a live claim or a new grant.
@@ -98,7 +114,20 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
  const realTimer=global.setTimeout;
  if(retry)global.setTimeout=(fn,ms,...args)=>{if([2000,4000,8000].includes(ms)){delays.push(ms);return realTimer(fn,0,...args);}return realTimer(fn,ms,...args);};
  try {
-  if(refresh||afterRefresh) await Promise.all([unbind.notify({run:refreshId,reason:'refresh-error'}),unbind.notify({run:refreshId,reason:'refresh-error'})]);
+  if(refresh||afterRefresh){
+   const report=run=>unbind.notify({run,reason:'refresh-error'});
+   if(twoRequests){
+    const first=report(refreshId);
+    const firstReceipt=first.then(()=>JSON.parse(fs.readFileSync(store,'utf8')));
+    await Promise.all([first,report(refreshId),report(secondRefreshId)]);
+    const original=Object.values((await firstReceipt).schedules).find(r=>r.kind==='settle-inspection-v1');
+    const receipt=await S.readTerminalCoverage(owner,session,secondRefreshId);
+    assert.deepEqual(receipt,{status:'verified',id:original.id,dueAt:original.dueAt});
+    assert.deepEqual(await S.readTerminalCoverage(owner,session,refreshId),receipt);
+    assert.equal(await S.readTerminalCoverage(owner,session,'new-9-unknown'),undefined);
+    assert.deepEqual(logs.map(r=>r.status),['durable','durable']);
+   } else await Promise.all([report(refreshId),report(refreshId)]);
+  }
   else if(late)await assert.rejects(session.sendUserMessage(prompt),e=>e===lateError);
   else await session.sendUserMessage(prompt);
   if(twice||afterRefresh){
@@ -159,13 +188,26 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
   const after=JSON.parse(fs.readFileSync(store,'utf8')),old=JSON.parse(before);assert.deepEqual(after.schedules,old.schedules);assert.deepEqual(after.recovery.works,old.recovery.works);assert.equal(fallback.length+logs.length+notices.length,0);return;
  }
  assert.equal(submits,incidents,'one decision per incident for eligible uncovered work');assert.equal(logs.length,incidents);assert.equal(logs[0].reason,refresh||afterRefresh?'refresh-error':late?'settle-error':success?'uncovered-work':'provider-error');
- const pending=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).schedules).filter(r=>r.status==='pending');if(lastWake){
+ const savedStore=JSON.parse(fs.readFileSync(store,'utf8'));
+ const pending=Object.values(savedStore.schedules).filter(r=>r.status==='pending');if(lastWake||legacy){
   const wakes=pending.filter(r=>r.kind!=='watchdog-v1');assert.equal(wakes.length,1);assert.equal(wakes[0].kind,'settle-inspection-v1');assert.ok(wakes[0].dueAt-Date.now()>240000);
  }
  else assert.ok(pending.some(r=>r.id===later.details.id));
+ if(legacy){
+  assert.equal(savedStore.schedules[legacyWake.id].status,'cancelled');
+  assert.deepEqual(savedStore.recovery.works,JSON.parse(before).recovery.works);
+ }
  if(!unavailable){assert.equal(logs[0].status,'durable');const incident=pending.filter(r=>r.kind==='settle-inspection-v1');assert.equal(incident.length,1);const r=incident[0];assert.equal(r.targetSessionFile,session.sessionFile);assert.equal(r.incident.branchEntry,manager.getLeafId());assert.deepEqual(await S.readTerminalCoverage(owner,session,r.incident.run),{status:'verified',id:r.id,dueAt:r.dueAt});assert.equal([...timers.values()].filter(t=>t.ms>5000).length,1);assert.equal(fallback.length,0);
   if(sse||late||refresh||scenario==='scheduled-success-default-target'||lastWake){
    const work=JSON.parse(fs.readFileSync(store,'utf8')).recovery?.works;
+   if(idleSwitch){
+    const size=manager.getBranch().length;
+    await session.setModel({...session.model,id:'offline-idle-switch'});
+    assert.deepEqual(manager.getBranch().slice(size).map(e=>e.type),['model_change']);
+    assert.deepEqual(await S.readTerminalCoverage(owner,session,r.incident.run),{status:'verified',id:r.id,dueAt:r.dueAt});
+    assert.deepEqual(JSON.parse(fs.readFileSync(store,'utf8')).recovery?.works,work);
+    assert.equal(captured.length,0,'switching models does not inject an early wake');
+   }
    if(watchdog){
     const [handle,head]=[...timers].find(([,timer])=>timer.ms>5000);
     assert.ok(head.ms>60000 && head.ms<=120000,`watchdog owns the earliest timer, got ${head.ms} ms`);
@@ -178,14 +220,25 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-wa
     assert.equal(after.schedules[r.id].status,'pending');assert.equal(captured.length,0);assert.deepEqual(after.recovery.works,work);
    }
    assert.ok(r.dueAt-Date.now()<=300000,'the read-only check-in was booked within five minutes');
+   if(legacy){
+    clockShift=legacyWake.dueAt-Date.now();
+    assert.ok([...timers.values()].every(t=>t.ms>5000 || t.ms===250),'legacy five-second timer was replaced');
+    assert.equal(captured.length,0);
+   }
    clockShift=r.dueAt-Date.now();await [...timers.values()].find(t=>t.ms>5000).fn();
    const d=JSON.parse(fs.readFileSync(store,'utf8'));assert.equal(d.schedules[r.id].status,'delivering');assert.equal(captured.length,1);assert.deepEqual(d.recovery?.works,work);
    if(refresh){
-    const text=captured[0];assert.match(text,new RegExp(`Refresh request: ${refreshId}`));
-    const lookup=JSON.parse(/Read this exact outcome first: (.+?)\. Verify/.exec(text)[1]);
-    assert.equal(lookup,outcomeFile);assert.doesNotMatch(text,/new-2-other/);
-    const observed=JSON.parse(fs.readFileSync(lookup));assert.equal(observed.requestId,refreshId);assert.equal(observed.failureCode,'veto');
-    assert.equal(observed.committed,false);assert.equal(observed.kickoff,'unobserved');assert.match(text,/Shutdown does not establish kickoff or resumed work/);
+    const text=captured[0];assert.doesNotMatch(text,/new-2-other/);
+    const lookups=[...text.matchAll(/Refresh request: (\S+)\nRead this exact outcome first: (.+?)\./g)];
+    // Use the complete line: paths may themselves contain dots.
+    const pairs=[...text.matchAll(/^Refresh request: (\S+)\nRead this exact outcome first: (".*?\.json")\./gm)].map(([,id,file])=>[id,JSON.parse(file)]);
+    assert.equal(lookups.length,twoRequests?2:1);
+    assert.deepEqual(pairs,twoRequests?[[refreshId,outcomeFile],[secondRefreshId,secondOutcomeFile]]:[[refreshId,outcomeFile]]);
+    for(const [id,lookup] of pairs){
+     const observed=JSON.parse(fs.readFileSync(lookup));assert.equal(observed.requestId,id);assert.equal(observed.failureCode,id===refreshId?'veto':'topic-refused');
+     assert.equal(observed.committed,false);assert.equal(observed.kickoff,'unobserved');
+    }
+    assert.match(text,/Shutdown does not establish kickoff or resumed work/);assert.match(text,/No retry, kickoff or work replay/);
    }
    assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true);
    offline.allowSuccess();

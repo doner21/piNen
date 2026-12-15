@@ -6,7 +6,7 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
  // Managed windows may start on the preceding SDK during an upgrade. Keep
  // ordinary scheduling intact; a missing observer cannot promise a check-in.
  if(typeof register !== 'function') return ()=>{};
- let incident,scheduledDecision,releaseBinding,closed=false;
+ let incident,scheduledDecision,releaseBinding,closed=false,refreshQueue=Promise.resolve();
  const retire=()=>{if(closed)return;closed=true;releaseBinding?.();incident?.boundary.close();};
  const notify=async signal=>{
   if(closed || currentSession()!==session || !signal || !['provider-error','settle-error','uncovered-work','refresh-error'].includes(signal.reason)) return;
@@ -33,21 +33,30 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
     if(isCurrent() && receipt?.status==='verified')record({key:receipt.id,reason:signal.reason,dueAt:receipt.dueAt,status:'durable'});
    });return row.promise;
   }
-  if(incident?.run===signal.run)return incident.promise;
-  incident?.boundary.close();
-  const boundary=createCheckinBoundary({now:Date.now,isCurrent,isIdle:()=>session.isIdle===true && !session.agent.hasQueuedMessages(),record,notifyUnavailable,setTimer,clearTimer,
-   ensure:async(_e,{readOnly})=>{
-    if(!isCurrent())return {status:'ineligible'};
-    const result=readOnly?'unknown':await native.submitTerminalCheck(owner,session,signal);
-    if(result==='ineligible' || !isCurrent())return {status:'ineligible'};
-    const receipt=await native.readTerminalCoverage(owner,session,signal.run);
-    if(!isCurrent())return {status:'ineligible'};
-    return receipt ?? {status:result==='not-written'?'not-written':'unknown'};
-   }});
-  const row={run:signal.run,boundary};incident=row;
-  // No work authority is inferred from a host signal; native eligibility is decisive.
-  row.promise=boundary.observe({session:file,branch:leaf ?? 'empty',run:signal.run,reason:signal.reason,origin:text.startsWith('[Agent Scheduler Wake-Up]\n')?'scheduled':'ordinary',work:'none',final:true});
-  return row.promise;
+  const decide=()=>{
+   if(!isCurrent())return;
+   if(incident?.run===signal.run)return incident.promise;
+   incident?.boundary.close();
+   const boundary=createCheckinBoundary({now:Date.now,isCurrent,isIdle:()=>session.isIdle===true && !session.agent.hasQueuedMessages(),record,notifyUnavailable,setTimer,clearTimer,
+    ensure:async(_e,{readOnly})=>{
+     if(!isCurrent())return {status:'ineligible'};
+     const result=readOnly?'unknown':await native.submitTerminalCheck(owner,session,signal);
+     if(result==='ineligible' || !isCurrent())return {status:'ineligible'};
+     const receipt=await native.readTerminalCoverage(owner,session,signal.run);
+     if(!isCurrent())return {status:'ineligible'};
+     return receipt ?? {status:result==='not-written'?'not-written':'unknown'};
+    }});
+   const row={run:signal.run,boundary};incident=row;
+   // No work authority is inferred from a host signal; native eligibility is decisive.
+   row.promise=boundary.observe({session:file,branch:leaf ?? 'empty',run:signal.run,reason:signal.reason,origin:text.startsWith('[Agent Scheduler Wake-Up]\n')?'scheduled':'ordinary',work:'none',final:true});
+   return row.promise;
+  };
+  if(signal.reason!=='refresh-error')return decide();
+  // A second command refusal can arrive while the first is writing. Keep its
+  // captured session fence and let native admission coalesce exact requests.
+  const decision=refreshQueue.then(decide);
+  refreshQueue=decision.catch(()=>{});
+  return decision;
  };
  const unregister=register(session,notify,retire);
  try { if(!closed)releaseBinding=native.bindTerminalObserverOwner?.(owner,session); }

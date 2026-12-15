@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -24,8 +24,13 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
   let attempts = 0, startup = 0, afterStartup = 0;
   const binderFault = /^(binder|startup)-/.test(fault);
   const topicFault = fault.startsWith('topic-');
-  let topicCancelled = false;
+  let topicCancelled = false, candidateShutdowns = 0, candidateMaintenance = 0, predecessorMaintenance = 0;
+  let candidateTimer, predecessorTimer, discardReason;
+  t.after(() => { clearTimeout(candidateTimer); clearTimeout(predecessorTimer); });
   const events = [], failures = [], seen = [];
+  if (topicFault) predecessor.extensionRunner.extensions.push({ path: 'predecessor-maintenance', handlers: new Map([
+   ['session_shutdown', [() => clearTimeout(predecessorTimer)]],
+  ]), tools: new Map(), commands: new Map(), shortcuts: new Map(), flags: new Map() });
   const nativeDispose = predecessor.dispose.bind(predecessor);
   predecessor.dispose = () => { retired++; return nativeDispose(); };
   const gate = () => new Promise(resolve => { release = resolve; });
@@ -41,11 +46,23 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
     startup++;
     if (attempts === 1 && fault === 'startup-rejected') throw Error('fixture startup error');
     if (attempts === 1 && fault === 'startup-late') await gate();
-   }, () => { afterStartup++; }]]]), tools: new Map(), commands: new Map(), shortcuts: new Map(), flags: new Map() });
+   }, () => {
+    afterStartup++;
+    if (topicFault) candidateTimer = setTimeout(() => { candidateMaintenance++; }, 50);
+   }]], ['session_shutdown', [event => {
+    if (!topicFault) return;
+    candidateShutdowns++;
+    clearTimeout(candidateTimer);
+    discardReason = event.reason;
+   }]]]), tools: new Map(), commands: new Map(), shortcuts: new Map(), flags: new Map() });
    return { session: candidate, services, diagnostics: [] };
   };
   runtime = new AgentSessionRuntime(predecessor, services, factory);
-  runtime.setManagedRefresh({ deadlineMs: fault.endsWith('-late') ? 200 : 5000, failure(session, id, why) { failures.push({ session, id, why }); } });
+  let unlockedAtReport;
+  runtime.setManagedRefresh({ deadlineMs: fault.endsWith('-late') ? 200 : 5000, failure(session, id, why) {
+   unlockedAtReport = unlocked;
+   failures.push({ session, id, why });
+  } });
   runtime.setSessionSwitchGuard(async () => fault === 'guard-refused' ? { code: 'installation-busy' } : () => { unlocked++; });
   if (fault === 'veto') runtime.emitBeforeSwitch = async () => ({ cancelled: true, veto: { extension: 'fixture/index.ts', handler: 2 } });
   const ops = new HostOperations(() => true, () => undefined);
@@ -68,6 +85,8 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
     binding.confirmReceiver(async () => {
      assert.equal(runtime.session, predecessor);
      assert.equal(retired + published + kickoff, 0);
+     assert.equal(afterStartup, 1);
+     predecessorTimer = setTimeout(() => { predecessorMaintenance++; }, 50);
      return fault === 'topic-refused' ? 'refused' : () => false;
     });
    }
@@ -96,6 +115,12 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
   if (fault !== 'success') assert.equal(failures[0].id, 'new-1-fixture');
   if (topicFault) {
    assert.equal(topicCancelled, true);
+   assert.equal(candidateShutdowns, 1);
+   assert.equal(discardReason, 'refresh-discard');
+   assert.equal(unlockedAtReport, 1, 'failure notification is admitted only after the switch hold releases');
+   await delay(75);
+   assert.equal(candidateMaintenance, 0, 'discarded candidate cannot run its startup timer');
+   assert.equal(predecessorMaintenance, 1, 'candidate rollback does not stop the predecessor timer');
    assert.deepEqual(result.failure, { stage: 'receiver', code: fault, committed: false });
    assert.deepEqual(failures[0], { session: predecessor, id: 'new-1-fixture', why: result.failure });
    assert.deepEqual(events.at(-1), { stage: 'host', outcome: 'rejected', veto: undefined, failure: result.failure });
@@ -121,6 +146,46 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
   await runtime.dispose();
  });
 }
+
+test('installed runtime defers shipped maintenance startup until a successor is published', async t => {
+ const cwd = mkdtempSync(join(tmpdir(), 'managed-refresh-maintenance-'));
+ const agentDir = join(cwd, 'agent');
+ const previous = process.env.PI_CODING_AGENT_DIR;
+ process.env.PI_CODING_AGENT_DIR = agentDir;
+ t.after(() => {
+  if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+  rmSync(cwd, { recursive: true, force: true });
+ });
+ const { loadExtensions } = await load('core/extensions/loader.js');
+ const { createEventBus } = await load('index.js');
+ const extensions = ['git-backup', 'autonomous-graphify'].map(name => fileURLToPath(new URL(`../extensions/${name}/index.ts`, import.meta.url)));
+ const predecessor = (await offline(pkg, SessionManager.inMemory(cwd), cwd)).session;
+ const stateFiles = ['git-backup', 'graphify-autonomy'].map(dir => join(agentDir, dir, 'state.json'));
+ let allow = false;
+ const runtime = new AgentSessionRuntime(predecessor, { cwd, agentDir }, async ({ sessionManager }) => {
+  const { session } = await offline(pkg, sessionManager, cwd);
+  const result = await loadExtensions(extensions, cwd, createEventBus(), session.extensionRunner.runtime);
+  assert.deepEqual(result.errors, []);
+  session.extensionRunner.extensions.push(...result.extensions);
+  return { session, services: { cwd, agentDir }, diagnostics: [] };
+ });
+ runtime.setManagedRefresh({ deadlineMs: 5000 });
+ runtime.setSessionSwitchGuard(() => () => {});
+ runtime.setRebindSession(async (session, _participation, _ownership, { binding }) => {
+  await session.bindExtensions({ mode: 'tui', managedRefresh: binding });
+  binding.confirmReceiver(async () => allow ? () => true : 'refused');
+  return () => {};
+ });
+ try {
+  assert.equal((await runtime.newSession()).failure?.code, 'topic-refused');
+  assert.equal(runtime.session, predecessor);
+  assert.ok(stateFiles.every(file => !existsSync(file)), 'discarded backup and Graphify startup/shutdown do not touch maintenance state');
+  allow = true;
+  assert.deepEqual(await runtime.newSession(), { cancelled: false });
+  assert.notEqual(runtime.session, predecessor);
+  assert.ok(stateFiles.every(existsSync), 'both extensions start after a successful refresh');
+ } finally { await runtime.dispose(); }
+});
 
 test('named inline veto and handler ordinal survive the installed runner and exact-request receipt', async t => {
  const cwd = mkdtempSync(join(tmpdir(), 'managed-veto-'));

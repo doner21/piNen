@@ -242,7 +242,11 @@ export default function (pi) {
       if (inboundSent && ended?.inbound && !inboundConfirmed) {
         const ticket = router.state.tickets['tg-1'];
         if (['accepted', 'replied'].includes(ticket?.status)) {
-          const entries = (await fs.readFile(ended.successor, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+          // The receiver can acknowledge ingress before Pi persists the first turn.
+          const transcript = await fs.readFile(ended.successor, 'utf8').catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+          });
+          const entries = transcript?.trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) ?? [];
           const inputs = entries.filter(e => e.message?.role === 'user' && e.message.content.some(p => p.text?.includes('smoke-topic-ingress')));
           if (inputs.length) {
             assert.equal(inputs.length, 1);

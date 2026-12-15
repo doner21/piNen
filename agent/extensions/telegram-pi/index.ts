@@ -1599,6 +1599,8 @@ export default function telegramPi(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async (event) => {
+		// Staged receiver rollback is owned by the refresh abort signal.
+		if (event.reason === 'refresh-discard') return;
 		if (topics) await topics.shutdown(event);
 		else await runtime.onSessionShutdown();
 	});

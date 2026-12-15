@@ -1209,8 +1209,8 @@ function notify(ctx: ExtensionContext, text: string, level: "info" | "warning" |
 // ---------------------------------------------------------------------------
 
 export default function autonomousGraphify(pi: ExtensionAPI): void {
-	graphifyMaintenanceEmitter = (event) => pi.events.emit("graphify:maintenance-complete", event);
-	pi.on("session_start", async (_event, ctx) => {
+	const start = async (ctx: ExtensionContext) => {
+		graphifyMaintenanceEmitter = (event) => pi.events.emit("graphify:maintenance-complete", event);
 		await ensureRuntimeFiles();
 		lastKnownCwd = ctx.cwd;
 		const [config, state, lock] = await Promise.all([readConfig(), readState(), readLockMeta()]);
@@ -1238,9 +1238,15 @@ export default function autonomousGraphify(pi: ExtensionAPI): void {
 			armSemanticDebounce(ctx.cwd, state.semanticPendingReason ?? "Re-armed pending semantic graphify run.", delayMs);
 		}
 		notify(ctx, "Autonomous Graphify loaded (Phase 3 semantic runs enabled).", "info");
+	};
+	pi.on("session_start", (event, ctx) => {
+		if (event.managedRefresh) event.managedRefresh.deferActivation(() => start(ctx));
+		else return start(ctx);
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event) => {
+		// Staged startup never acquired the shared debounce timers or emitter.
+		if (event.reason === 'refresh-discard') return;
 		clearDebounce();
 		graphifyMaintenanceEmitter = undefined;
 	});

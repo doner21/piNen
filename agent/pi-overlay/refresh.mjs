@@ -21,7 +21,7 @@ export function withRefreshRuntime(source) {
         const current = () => !abort.signal.aborted && this.session === old && this.services === services &&
             old.extensionRunner === runner && old.sessionManager === manager && old.model === model && old.thinkingLevel === thinking &&
             runner.participationGeneration === generation && manager.getLeafId() === leaf;
-        let candidate, release, drain, committed = false, stage = 'guard';
+        let candidate, release, drain, failureReceipt, committed = false, stage = 'guard';
         const activations = [];
         let accepting = false, confirmReceiver;
         const refresh = {
@@ -49,13 +49,24 @@ export function withRefreshRuntime(source) {
             if (abort.signal.aborted) throw timeout;
             return work();
         }).then(value => {
-            if (abort.signal.aborted && discard) discard(value);
+            if (abort.signal.aborted && discard) void discard(value);
             return value;
         })]);
-        const discard = value => { try { value?.session?.dispose(); } catch {} };
+        const discard = async value => {
+            const session = value?.session;
+            if (!session || session === old || this.session === session) return;
+            let limit;
+            try {
+                const cleanup = session.extensionRunner.finishRefreshStartup(true);
+                if (cleanup) await Promise.race([cleanup, new Promise(resolve => { limit = setTimeout(resolve, 1000); })]);
+            } catch {} finally {
+                clearTimeout(limit);
+                try { session.dispose(); } catch {}
+            }
+        };
         const report = (code, extra) => {
             const failure = { stage, code, committed, ...extra };
-            try { Promise.resolve(policy.failure?.(this.session, options?.refreshRequestId, failure)).catch(() => {}); } catch {}
+            failureReceipt = { session: this.session, failure };
             return { cancelled: !committed, failure };
         };
         const enter = next => { stage = next; progress?.(next, 'pending'); };
@@ -131,6 +142,7 @@ export function withRefreshRuntime(source) {
             // Neither the predecessor nor its live grants were retired to get here.
             this.apply(candidate);
             committed = true;
+            successor.extensionRunner.finishRefreshStartup();
             const failures = [];
             done();
             enter('retirement');
@@ -171,8 +183,16 @@ export function withRefreshRuntime(source) {
             clearTimeout(deadline);
             accepting = false;
             activations.length = 0;
-            if (!committed) { abort.abort(); discard(candidate); }
-            try { await release?.(); } finally { drain?.(); }
+            if (!committed) { abort.abort(); await discard(candidate); }
+            try { await release?.(); } finally {
+                try { drain?.(); } finally {
+                    // Status coverage needs the live scheduler after its switch
+                    // hold is released, not while candidate cleanup is pending.
+                    if (failureReceipt) {
+                        try { Promise.resolve(policy.failure?.(failureReceipt.session, options?.refreshRequestId, failureReceipt.failure)).catch(() => {}); } catch {}
+                    }
+                }
+            }
         }
     }`);
  source = replace(source, 'try { release?.(); } finally { ready?.(); }', 'try { await release?.(); } finally { ready?.(); }');
@@ -373,6 +393,21 @@ export function withRefreshSession(source) {
  .replace('        if (skillPaths.length === 0 && promptPaths.length === 0 && themePaths.length === 0) {', '        signal?.throwIfAborted();\n        if (skillPaths.length === 0 && promptPaths.length === 0 && themePaths.length === 0) {');
 }
 export function withRefreshRunner(source) {
+ source = replace(source, '    async #emit(event, owner) {', `    #refreshStarted = new Set();
+    finishRefreshStartup(discard = false) {
+        const started = this.#refreshStarted;
+        this.#refreshStarted = new Set();
+        if (!discard || !started.size || this.isInvalidated) return;
+        const ctx = this.createContext(), event = Object.freeze({ type: 'session_shutdown', reason: 'refresh-discard' });
+        // Only a candidate extension whose startup was entered may clean up.
+        // This is not a published shutdown: issue no host shutdown invocation.
+        // Start all cleanups before joining, so a stuck handler cannot keep a
+        // sibling's timers running. The host bounds the async join separately.
+        return Promise.allSettled(snapshotEventHandlers(this.extensions, 'session_shutdown')
+            .filter(({ ext }) => started.has(ext))
+            .flatMap(({ handlers }) => handlers.map(async handler => invokeCooperativeHandler(this, undefined, handler, event, ctx))));
+    }
+    async #emit(event, owner) {`);
  source = replace(source, `                            return result;
                         }
                     }
@@ -394,7 +429,8 @@ export function withRefreshRunner(source) {
         const refresh = event.type === 'session_start' ? event.managedRefresh : undefined;
         for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
             for (const handler of handlers) {
-                refresh?.signal.throwIfAborted();`);
+                refresh?.signal.throwIfAborted();
+                if (refresh) this.#refreshStarted.add(ext);`);
  return replace(source, '                    // Preserve failure before ordinary reporting consumes the handler error.', `                    if (refresh) throw err;
                     // Preserve failure before ordinary reporting consumes the handler error.`);
 }
@@ -421,8 +457,9 @@ export function withRefreshTypes(source) {
     readonly outcome: "pending" | "fulfilled" | "rejected" | "cancelled" | "warning";
     readonly veto?: RefreshVeto;
     readonly failure?: RefreshFailure;`);
+ source = replace(source, '    reason: "quit" | "reload" | "new" | "resume" | "fork";', '    reason: "quit" | "reload" | "new" | "resume" | "fork" | "refresh-discard";');
  source = replace(source, 'export interface SessionStartEvent {', `export interface SessionStartEvent {
-    /** Managed /new stages startup; a reversible receiver may confirm before publication. */
+    /** Staged /new startup. Observe abort during async setup; defer background work until publication. */
     readonly managedRefresh?: {
         readonly signal: AbortSignal;
         readonly predecessorManager: ExtensionContext['sessionManager'];

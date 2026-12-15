@@ -95,6 +95,8 @@ const MAX_PENDING_PER_CWD = 200;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 /** Hard cap on total stored records (oldest terminal dropped first). */
 const MAX_RECORDS = 1000;
+/** Bound the exact-request lookups in one read-only refresh wake. */
+const MAX_REFRESH_RUNS = 32;
 /** A `delivering` record older than this is considered crashed -> failed. */
 const STUCK_DELIVERING_MS = 10 * 60 * 1000;
 /** Bounded backoff for transient Windows contention while atomically replacing
@@ -122,7 +124,7 @@ export type ScheduleCreatedBy = "tool" | "slash";
 
 export interface ScheduleRecord {
 	kind?: "watchdog-v1" | "settle-inspection-v1";
-	incident?: { sessionId: string; branchEntry: string; run: string; statusRoute?: string; refresh?: true };
+	incident?: { sessionId: string; branchEntry: string; run: string; statusRoute?: string; refresh?: true; additionalRefreshRuns?: string[] };
 	watchdogOwner?: { sessionKey: string; sessionId: string; workId: string };
 	/** Explicit ownership, never inferred from a label. */
 	recoveryOwner?: { sessionKey: string; workId: string };
@@ -740,6 +742,10 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 				&& (r.incident?.refresh === true ? r.recoveryOwner === undefined && r.incident.statusRoute === undefined :
 					r.incident?.refresh === undefined && r.recoveryOwner?.sessionKey === normalizeSessionFileKey(r.targetSessionFile) && typeof r.recoveryOwner.workId === 'string' && !!r.recoveryOwner.workId)
 				&& r.incident && [r.incident.sessionId,r.incident.branchEntry,r.incident.run].every(v => typeof v === 'string' && v.length > 0 && v.length <= 128)
+				&& (r.incident.additionalRefreshRuns === undefined || (r.incident.refresh === true && Array.isArray(r.incident.additionalRefreshRuns)
+					&& r.incident.additionalRefreshRuns.length < MAX_REFRESH_RUNS
+					&& r.incident.additionalRefreshRuns.every(run => typeof run === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(run))
+					&& new Set([r.incident.run, ...r.incident.additionalRefreshRuns]).size === r.incident.additionalRefreshRuns.length + 1))
 				&& (r.incident.statusRoute === undefined || (typeof r.incident.statusRoute === 'string' && r.incident.statusRoute.length > 0 && r.incident.statusRoute.length <= 8192))
 				&& r.watchdogOwner === undefined && r.coordinatorOwner === undefined && r.successorInMinutes === undefined && r.successorId === undefined && r.predecessorId === undefined);
 			const invalidCheck = !settle && (r.kind !== undefined || r.watchdogOwner !== undefined) && (r.kind !== "watchdog-v1" || !r.watchdogOwner
@@ -1253,6 +1259,15 @@ class SchedulerRuntime {
 	}
 
 	private terminalPending?: { key: string; result: Promise<'accepted' | 'unavailable' | 'ineligible'> };
+
+	private refreshMessage(runs: string[]): string {
+		const lookups = runs.map(run => {
+			const file = outcomePath(run);
+			return file ? `Refresh request: ${run}\nRead this exact outcome first: ${JSON.stringify(file)}.` :
+				'Exact refresh request ID unavailable; its outcome is unknown. Do not substitute the shared diagnostics.';
+		});
+		return `Read-only refresh check-in: report status only.\n${lookups.join('\n')}\nVerify each record's requestId before reporting veto, publication and kickoff separately. Missing or mismatched evidence is unknown.\nShutdown does not establish kickoff or resumed work. No retry, kickoff or work replay.`;
+	}
 	// The envelope is a lookup hint, not a grant. Match the latest user entry
 	// to an ordinary, confirmed delivery and separately verify current work.
 	private scheduledSource(store: SchedulerStore, ctx: ExtensionContext): string | undefined {
@@ -1294,10 +1309,16 @@ class SchedulerRuntime {
 					const identity = this.identity(ctx);
 					const exactUnclaimed = (s: ScheduleRecord) => s.status === 'pending' && !s.claimToken && !s.triggeredAt
 						&& !s.coordinatorOwner && !s.watchdogOwner && !s.successorInMinutes && !s.predecessorId && !s.successorId
-						&& s.originSessionFile === g.file && s.targetSessionFile === g.file;
+						&& s.originSessionFile === g.file && s.targetSessionFile === g.file && this.matchesCurrentSession(s);
 					const staleInspection = (s: ScheduleRecord) => exactUnclaimed(s) && s.kind === 'settle-inspection-v1'
-						&& s.incident?.sessionId === g.id && (s.incident.refresh ? s.incident.branchEntry !== branchEntry :
-							!!s.incident.statusRoute && (s.incident.branchEntry !== branchEntry || !!identity && s.incident.statusRoute !== identity.route));
+						&& s.incident?.sessionId === g.id && !this.incidentCurrent(s.incident, ctx);
+					const w = identity && store.recovery?.works[identity.sessionKey];
+					// Legacy coverage has no incident fence. Only the exact unclaimed
+					// inspection of this session's work may be replaced, not an ordinary wake.
+					const legacy = records.filter(s => w && w.sessionId === g.id && w.sessionKey === identity?.sessionKey
+						&& exactUnclaimed(s) && !s.kind && !s.incident
+						&& s.recoveryOwner?.sessionKey === w.sessionKey && s.recoveryOwner.workId === w.workId);
+					const superseded = new Set([...legacy, ...records.filter(staleInspection)]);
 					const retire = (rows: Set<ScheduleRecord>, now: number) => {
 						for (const s of rows) { s.status = 'cancelled'; s.cancelledAt = s.updatedAt = now; }
 					};
@@ -1305,34 +1326,37 @@ class SchedulerRuntime {
 					const competingWake = (s: ScheduleRecord) => s.kind !== 'watchdog-v1' && this.matchesCurrentSession(s)
 						&& (s.status === 'delivering' || s.status === 'pending' && ((!refresh && s.recoveryOwner) || s.dueAt <= now + 300_000));
 					if (refresh) {
-						const prior = records.find(s => this.matchesCurrentSession(s) && s.incident?.refresh && s.incident.run === run && s.incident.sessionId === g.id);
+						const sameSessionRefresh = records.filter(s => s.targetSessionFile === g.file && this.matchesCurrentSession(s)
+							&& s.incident?.refresh && s.incident.sessionId === g.id);
+						const prior = sameSessionRefresh.find(s => s.incident!.run === run || (Array.isArray(s.incident!.additionalRefreshRuns)
+							&& s.incident!.additionalRefreshRuns.includes(run)));
 						if (prior) return prior.status === 'pending' ? prior.id : false;
-						const stale = new Set(records.filter(staleInspection));
-						if (records.some(s => !stale.has(s) && competingWake(s))) return;
-						retire(stale, now);
+						const open = sameSessionRefresh.find(s => exactUnclaimed(s) && !superseded.has(s));
+						if (legacy.length > 1 || records.some(s => s !== open && !superseded.has(s) && competingWake(s))) return;
+						if (open) {
+							const incident = open.incident!;
+							const additionalRefreshRuns = [...(incident.additionalRefreshRuns ?? []), run];
+							if (additionalRefreshRuns.length >= MAX_REFRESH_RUNS) return;
+							retire(superseded, now);
+							incident.additionalRefreshRuns = additionalRefreshRuns;
+							open.message = this.refreshMessage([incident.run, ...additionalRefreshRuns]);
+							open.updatedAt = now;
+							return open.id; // Keep the original deadline and one delivery.
+						}
+						retire(superseded, now);
 						const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
-						const file = outcomePath(run);
-						const lookup = file
-							? `Refresh request: ${run}\nRead this exact outcome first: ${JSON.stringify(file)}. Verify the record's requestId before reporting veto, publication and kickoff separately. Missing or mismatched evidence is unknown.`
-							: 'Exact refresh request ID unavailable; the outcome is unknown. Do not substitute the shared diagnostics.';
 						store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,refresh:true},
-							message:`Read-only refresh check-in: report status only. ${lookup}\nShutdown does not establish kickoff or resumed work. No retry, kickoff or work replay.`, status:'pending', createdAt:now, dueAt:now+300000,
+							message:this.refreshMessage([run]), status:'pending', createdAt:now, dueAt:now+300000,
 							originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };
 						return id;
 					}
-					const r = this.recoveryState(store, ctx), w = identity && r.works[identity.sessionKey];
+					const r = this.recoveryState(store, ctx);
 					if (r.blocked) return;
 					if (!identity || !w || w.sessionId !== identity.sessionId || w.sessionKey !== identity.sessionKey || !identity.branch.some(e => e.id === w.anchor)) return false;
 					if (scheduled ? (w.consumed || !this.eligible(w, ctx)) : !this.statusWork(w)) return false;
 					const prior = records.find(s => s.incident?.run === run && s.incident.sessionId === g.id && s.incident.branchEntry === branchEntry && s.targetSessionFile === g.file);
 					if (prior) return prior.status === 'pending' && prior.recoveryOwner?.workId === w.workId ? prior.id : undefined;
-					// Leaf/route mismatch is disqualifying at claim time. Retire only
-					// exact unclaimed inspections here, in the same write as replacement.
-					// Legacy before-settle coverage has no incident fence: only replace
-					// the single booking of this exact work, as before.
-					const legacy = records.filter(s => exactUnclaimed(s) && !s.kind && !s.incident
-						&& s.recoveryOwner?.sessionKey === w.sessionKey && s.recoveryOwner.workId === w.workId);
-					const superseded = new Set([...legacy, ...records.filter(staleInspection)]);
+					// Retire only these exact unclaimed inspections in the replacement write.
 					if (legacy.length > 1 || records.some(s => !superseded.has(s) && competingWake(s))) return;
 					retire(superseded, now);
 					const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
@@ -1374,8 +1398,10 @@ class SchedulerRuntime {
 				|| rec.dueAt <= now || rec.dueAt > now + 300_000) return;
 			if (refresh || rec.kind || rec.recoveryOwner) {
 				const work = rec.recoveryOwner && store.recovery?.works[rec.recoveryOwner.sessionKey];
-				if (rec.kind !== 'settle-inspection-v1' || rec.incident?.run !== run || rec.incident.branchEntry !== branchEntry || rec.incident.sessionId !== g.id
-					|| (!rec.incident.refresh && (!work || work.workId !== rec.recoveryOwner?.workId || store.recovery?.blocked || !this.claimEligible(work, rec.incident, g.ctx)))) return;
+				const incident = rec.incident;
+				if (rec.kind !== 'settle-inspection-v1' || !incident || refresh !== !!incident.refresh
+					|| (incident.run !== run && !incident.additionalRefreshRuns?.includes(run)) || !this.incidentCurrent(incident, g.ctx)
+					|| (!incident.refresh && (!work || work.workId !== rec.recoveryOwner?.workId || store.recovery?.blocked || !this.claimEligible(work, incident, g.ctx)))) return;
 			}
 			return {id:rec.id, dueAt:rec.dueAt};
 		});
@@ -2279,8 +2305,7 @@ class SchedulerRuntime {
 			const rec = store.schedules[id];
 			if (!this.current(generation, ctx) || !this.canInjectAtBoundary(ctx)
 				|| inputRevision !== this.inputRevision || !rec || rec.status !== "pending" || !this.matchesCurrentSession(rec)) return null;
-			if (rec.incident?.refresh && (!ctx || rec.incident.sessionId !== ctx.sessionManager.getSessionId() ||
-				(ctx.sessionManager.getBranch().at(-1)?.id ?? 'empty') !== rec.incident.branchEntry)) {
+			if (rec.incident?.refresh && (!ctx || !this.incidentCurrent(rec.incident, ctx))) {
 				rec.status = 'cancelled'; rec.cancelledAt = Date.now(); return null;
 			}
 			let work: WorkState | undefined;
@@ -2349,9 +2374,11 @@ class SchedulerRuntime {
 		};
 		this.pendingConfirmations.set(id, pending);
 		if (!this.current(generation, ctx) || inputRevision !== this.inputRevision || !this.canInjectAtBoundary(ctx)
+			|| (claim.incident?.refresh && (!ctx || !this.incidentCurrent(claim.incident, ctx)))
 			|| (claim.work && (!ctx || !(claim.incident?.statusRoute ? this.claimEligible(claim.work, claim.incident, ctx) : this.eligible(claim.work, ctx))))) {
-			// A consumed automatic claim is never refunded, including interrupted sends.
-			if (claim.work) await this.failClaim(owner, id, pending);
+			// An unsent status check can retain its deadline through a switch. A
+			// consumed automatic claim is never refunded, including interrupted sends.
+			if (claim.work && !claim.incident?.statusRoute) await this.failClaim(owner, id, pending);
 			else await this.releaseUnsentClaim(owner, id, pending);
 			return false;
 		}
@@ -2863,11 +2890,24 @@ class SchedulerRuntime {
 		return w.state === 'active' || w.state === 'provisional' || (w.state === 'done' && w.status === 'provisional work settled');
 	}
 
+	// Model/thinking changes append metadata, not a new turn. A read-only
+	// incident can follow that suffix without changing its deadline or the
+	// work item's original route. Other branch edits still disqualify it.
+	private incidentCurrent(incident: NonNullable<ScheduleRecord['incident']>, ctx: ExtensionContext): boolean {
+		if (incident.sessionId !== ctx.sessionManager.getSessionId() || ctx.signal?.aborted) return false;
+		const branch = ctx.sessionManager.getBranch();
+		const anchor = branch.findIndex(entry => entry.id === incident.branchEntry);
+		if (anchor < 0 && !(incident.refresh && incident.branchEntry === 'empty')) return false;
+		const suffix = branch.slice(anchor + 1);
+		return suffix.length ? suffix.every(entry => entry.type === 'model_change' || entry.type === 'thinking_level_change')
+			: !incident.statusRoute || this.identity(ctx)?.route === incident.statusRoute;
+	}
+
 	private claimEligible(w: WorkState, incident: ScheduleRecord['incident'], ctx: ExtensionContext): boolean {
 		if (!incident?.statusRoute) return !w.consumed && this.eligible(w, ctx);
 		const i = this.identity(ctx);
-		return !!i && !ctx.signal?.aborted && this.statusWork(w) && w.sessionKey === i.sessionKey && w.sessionId === i.sessionId
-			&& incident.sessionId === i.sessionId && incident.statusRoute === i.route && incident.branchEntry === i.branch.at(-1)?.id && i.branch.some(e => e.id === w.anchor);
+		return !!i && this.statusWork(w) && w.sessionKey === i.sessionKey && w.sessionId === i.sessionId
+			&& this.incidentCurrent(incident, ctx) && i.branch.some(e => e.id === w.anchor);
 	}
 
 	private eligible(w: WorkState, ctx: ExtensionContext): boolean {
