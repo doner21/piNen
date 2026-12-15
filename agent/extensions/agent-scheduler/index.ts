@@ -1289,36 +1289,46 @@ class SchedulerRuntime {
 				const id = await this.persistCurrentMutation(owner, store => {
 					if (!stable()) return;
 					if (scheduled && this.scheduledSource(store,ctx) !== source) return false;
+					const records = Object.values(store.schedules);
+					const identity = this.identity(ctx);
+					const exactUnclaimed = (s: ScheduleRecord) => s.status === 'pending' && !s.claimToken && !s.triggeredAt
+						&& !s.coordinatorOwner && !s.watchdogOwner && !s.successorInMinutes && !s.predecessorId && !s.successorId
+						&& s.originSessionFile === g.file && s.targetSessionFile === g.file;
+					const staleInspection = (s: ScheduleRecord) => exactUnclaimed(s) && s.kind === 'settle-inspection-v1'
+						&& s.incident?.sessionId === g.id && (s.incident.refresh ? s.incident.branchEntry !== branchEntry :
+							!!s.incident.statusRoute && (s.incident.branchEntry !== branchEntry || !!identity && s.incident.statusRoute !== identity.route));
+					const retire = (rows: Set<ScheduleRecord>, now: number) => {
+						for (const s of rows) { s.status = 'cancelled'; s.cancelledAt = s.updatedAt = now; }
+					};
 					if (refresh) {
-						const records = Object.values(store.schedules);
 						const prior = records.find(s => this.matchesCurrentSession(s) && s.incident?.refresh && s.incident.run === run && s.incident.sessionId === g.id);
 						if (prior) return prior.status === 'pending' ? prior.id : false;
-						if (records.some(s => this.matchesCurrentSession(s) && (s.status === 'delivering' || s.status === 'pending' && s.dueAt <= Date.now() + 300_000))) return;
-						const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`, now = Date.now();
+						const stale = new Set(records.filter(staleInspection));
+						const now = Date.now();
+						if (records.some(s => !stale.has(s) && this.matchesCurrentSession(s) && (s.status === 'delivering' || s.status === 'pending' && s.dueAt <= now + 300_000))) return;
+						retire(stale, now);
+						const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
 						store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,refresh:true},
 							message:'Read-only refresh check-in: report the exact refresh outcome only. No retry, kickoff or work replay.', status:'pending', createdAt:now, dueAt:now+300000,
 							originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };
 						return id;
 					}
-					const identity = this.identity(ctx), r = this.recoveryState(store, ctx), w = identity && r.works[identity.sessionKey];
+					const r = this.recoveryState(store, ctx), w = identity && r.works[identity.sessionKey];
 					if (r.blocked) return;
 					if (!identity || !w || w.sessionId !== identity.sessionId || w.sessionKey !== identity.sessionKey || !identity.branch.some(e => e.id === w.anchor)) return false;
 					if (scheduled ? (w.consumed || !this.eligible(w, ctx)) : !this.statusWork(w)) return false;
-					const records = Object.values(store.schedules);
 					const prior = records.find(s => s.incident?.run === run && s.incident.sessionId === g.id && s.incident.branchEntry === branchEntry && s.targetSessionFile === g.file);
 					if (prior) return prior.status === 'pending' && prior.recoveryOwner?.workId === w.workId ? prior.id : undefined;
-					// Replace only an unclaimed inspection of this exact work: either
-					// a legacy before-settle booking or a terminal booking pinned to
-					// an older leaf. A claim or unrelated coverage still wins.
-					const superseded = records.filter(s => s.status === 'pending' && !s.claimToken && !s.triggeredAt
-						&& !s.coordinatorOwner && !s.watchdogOwner && !s.successorInMinutes && !s.predecessorId && !s.successorId
-						&& s.originSessionFile === g.file && s.targetSessionFile === g.file && s.recoveryOwner?.sessionKey === w.sessionKey && s.recoveryOwner.workId === w.workId
-						&& ((!s.kind && !s.incident) || (s.kind === 'settle-inspection-v1' && s.incident?.sessionId === g.id
-							&& s.incident.statusRoute === identity.route && s.incident.branchEntry !== branchEntry
-							&& identity.branch.some(e => e.id === s.incident?.branchEntry))));
-					if (superseded.length > 1 || records.some(s => s !== superseded[0] && this.matchesCurrentSession(s) && (s.status === 'delivering' || (s.status === 'pending' && (s.recoveryOwner || s.dueAt <= Date.now()+300000))))) return;
-					if (superseded.length) { superseded[0].status = 'cancelled'; superseded[0].cancelledAt = superseded[0].updatedAt = Date.now(); }
-					const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`, now = Date.now();
+					// Leaf/route mismatch is disqualifying at claim time. Retire only
+					// exact unclaimed inspections here, in the same write as replacement.
+					// Legacy before-settle coverage has no incident fence: only replace
+					// the single booking of this exact work, as before.
+					const legacy = records.filter(s => exactUnclaimed(s) && !s.kind && !s.incident
+						&& s.recoveryOwner?.sessionKey === w.sessionKey && s.recoveryOwner.workId === w.workId);
+					const superseded = new Set([...legacy, ...records.filter(staleInspection)]), now = Date.now();
+					if (legacy.length > 1 || records.some(s => !superseded.has(s) && this.matchesCurrentSession(s) && (s.status === 'delivering' || (s.status === 'pending' && (s.recoveryOwner || s.dueAt <= now+300000))))) return;
+					retire(superseded, now);
+					const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
 					store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,statusRoute:identity.route}, recoveryOwner:{sessionKey:w.sessionKey,workId:w.workId},
 						message:'Read-only terminal check-in: report current status only. No task, tool or worker replay.', status:'pending', createdAt:now, dueAt:now+300000,
 						originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };

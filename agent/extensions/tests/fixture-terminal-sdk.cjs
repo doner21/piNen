@@ -5,19 +5,19 @@ const {pathToFileURL} = require('node:url');
 module.exports = async function offlineSession(sdkRoot, manager, cwd, {terminalError=false,terminalFailures=terminalError?Infinity:0,stopReason='error',errorMessage='Offline fixture terminal failure',settingsManager}={}) {
  const sdk = await import(pathToFileURL(path.join(sdkRoot,'dist/index.js')).href);
  const model={provider:'fixture',id:'offline',api:'offline',name:'offline',reasoning:false,input:['text'],contextWindow:16000,maxTokens:512};
- const modelRuntime={hasConfiguredAuth:p=>p==='fixture',getAvailable:()=>[],getAll:()=>[],getModel:()=>model,isUsingOAuth:()=>false};
+ const modelRuntime={hasConfiguredAuth:p=>p==='fixture',checkAuth:async p=>p==='fixture',getAvailable:()=>[],getAll:()=>[],getModel:()=>model,isUsingOAuth:()=>false};
  const resourceLoader={getExtensions:()=>({extensions:[],errors:[],runtime:sdk.createExtensionRuntime()}),getSkills:()=>({skills:[],diagnostics:[]}),
   getPrompts:()=>({prompts:[],diagnostics:[]}),getThemes:()=>({themes:[],diagnostics:[]}),getAgentsFiles:()=>({agentsFiles:[]}),
   getSystemPrompt:()=>'Offline SDK receipt fixture.',getSystemPromptSource:()=>undefined,getAppendSystemPrompt:()=>[],getAppendSystemPromptSources:()=>[],extendResources(){},async reload(){}};
  const {session}=await sdk.createAgentSession({cwd,agentDir:path.join(cwd,'fixture-agent'),model,modelRuntime,resourceLoader,
   sessionManager:manager,tools:[],settingsManager:settingsManager??sdk.SettingsManager.inMemory({compaction:{enabled:false},retry:{enabled:false},cacheWarming:'off'})});
- let calls=0;
- session.agent.streamFunction=()=>{
+ let calls=0, failAfter;
+ session.agent.streamFunction=(model)=>{
   calls++;const message={role:'assistant',api:model.api,provider:model.provider,model:model.id,timestamp:Date.now(),stopReason:'stop',content:[{type:'text',text:'Fixture inspection complete.'}],
    usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
-  const failed=calls<=terminalFailures;
+  const failed=calls<=terminalFailures || calls>failAfter;
   if(failed){message.stopReason=stopReason;message.content=[];message.errorMessage=errorMessage;}
   return {async *[Symbol.asyncIterator](){yield failed?{type:'error',reason:stopReason,error:message}:{type:'done',reason:'stop',message};},result:async()=>message};
  };
- return {session,calls:()=>calls,allowSuccess:()=>{terminalFailures=0;}};
+ return {session,calls:()=>calls,failSubsequent:()=>{failAfter=calls;},allowSuccess:()=>{terminalFailures=0;failAfter=undefined;}};
 };

@@ -14,7 +14,7 @@ const { AgentSessionRuntime } = await load('core/agent-session-runtime.js');
 const { SessionManager } = await load('core/session-manager.js');
 const { HostOperations } = await load('modes/interactive/host-operations.js');
 const { StdinBuffer } = await import(pathToFileURL(join(pkg, 'node_modules/@earendil-works/pi-tui/dist/stdin-buffer.js')).href);
-for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construction-late', 'setup-rejected', 'rebind-rejected', 'rebind-late', 'binder-rejected', 'binder-late', 'startup-rejected', 'startup-late', 'kickoff-rejected', 'success']) {
+for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construction-late', 'setup-rejected', 'rebind-rejected', 'rebind-late', 'binder-rejected', 'binder-late', 'startup-rejected', 'startup-late', 'topic-refused', 'topic-unconfirmed', 'kickoff-rejected', 'success']) {
  test(`managed /new: ${fault}, preserves live predecessor until publication`, async t => {
   const cwd = mkdtempSync(join(tmpdir(), 'managed-refresh-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -23,6 +23,8 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
   let candidate, runtime, retired = 0, unlocked = 0, kickoff = 0, published = 0;
   let attempts = 0, startup = 0, afterStartup = 0;
   const binderFault = /^(binder|startup)-/.test(fault);
+  const topicFault = fault.startsWith('topic-');
+  let topicCancelled = false;
   const events = [], failures = [], seen = [];
   const nativeDispose = predecessor.dispose.bind(predecessor);
   predecessor.dispose = () => { retired++; return nativeDispose(); };
@@ -61,6 +63,14 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
    assert.equal(retired, 0);
    if (attempts === 1 && fault === 'binder-rejected') throw Error('fixture binder error');
    if (attempts === 1 && fault === 'binder-late') await gate();
+   if (topicFault) {
+    binding.signal.addEventListener('abort', () => { topicCancelled = true; }, { once: true });
+    binding.confirmReceiver(async () => {
+     assert.equal(runtime.session, predecessor);
+     assert.equal(retired + published + kickoff, 0);
+     return fault === 'topic-refused' ? 'refused' : () => false;
+    });
+   }
    await session.bindExtensions({ mode: 'tui', managedRefresh: binding });
    return () => { published++; assert.equal(runtime.session, session); assert.equal(retired, 1); };
   });
@@ -84,6 +94,12 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
   assert.ok(seen.every(row => row[2] === runtime.session));
   assert.equal(failures.length, +(fault !== 'success'));
   if (fault !== 'success') assert.equal(failures[0].id, 'new-1-fixture');
+  if (topicFault) {
+   assert.equal(topicCancelled, true);
+   assert.deepEqual(result.failure, { stage: 'receiver', code: fault, committed: false });
+   assert.deepEqual(failures[0], { session: predecessor, id: 'new-1-fixture', why: result.failure });
+   assert.deepEqual(events.at(-1), { stage: 'host', outcome: 'rejected', veto: undefined, failure: result.failure });
+  }
   if (release) { release(); await delay(30); assert.equal(published, 0); assert.equal(runtime.session, predecessor); }
   if (!committed) {
    predecessor.extensionRunner.assertActive();

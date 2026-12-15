@@ -59,10 +59,10 @@ const DIAGNOSTICS_FILE = "agent-new-session-diagnostics.json";
 const REFRESH_DIRECTORY = "agent-new-session-refreshes";
 
 const LEGACY_REPLACEMENT_STAGES = ["before-switch", "preparation", "retirement", "construction", "apply", "setup", "rebind", "with-session"] as const;
-const REPLACEMENT_STAGES = ["guard", "before-switch", "preparation", "construction", "setup", "rebind", "startup", "apply", "retirement", "activation", "with-session"] as const;
+const REPLACEMENT_STAGES = ["guard", "before-switch", "preparation", "construction", "setup", "rebind", "startup", "receiver", "apply", "retirement", "activation", "with-session"] as const;
 type ReplacementStage = typeof REPLACEMENT_STAGES[number];
 type ReplacementOutcome = "pending" | "fulfilled" | "rejected" | "cancelled" | "warning";
-const failureCodes = new Set(['guard-refused', 'installation-unverified', 'installation-busy', 'scheduler-drain', 'veto', 'deadline', 'rejected', 'retirement-warning', 'activation-warning', 'kickoff-rejected']);
+const failureCodes = new Set(['guard-refused', 'installation-unverified', 'installation-busy', 'scheduler-drain', 'veto', 'deadline', 'rejected', 'topic-refused', 'topic-unconfirmed', 'retirement-warning', 'activation-warning', 'kickoff-rejected']);
 type RefreshVeto = { extension: string; handler: number };
 type KickoffOutcome = "unobserved" | "not-requested" | "submitted" | "accepted" | "failed";
 interface ReplacementObservation {

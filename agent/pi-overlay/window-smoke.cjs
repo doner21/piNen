@@ -23,6 +23,7 @@ async function main() {
   const adapter = path.join(agent, 'extensions', 'telegram-pi', 'index.ts');
   const receipt = path.join(root, 'child-shutdown.json');
   const resumeLate = path.join(root, 'release-late-startup');
+  const bindingConfirmed = path.join(root, 'successor-online');
   const scheduler = path.join(agent, 'extensions', 'agent-scheduler', 'index.ts');
   await fs.writeFile(path.join(declaration, 'settings.json'), JSON.stringify({ defaultProvider: 'refresh-fixture', defaultModel: 'offline', packages: [], extensions: [scheduler], quietStartup: true }));
   // Use the real installed adapter and Scheduler, with a local stream so
@@ -32,6 +33,7 @@ import {writeFileSync,readFileSync,existsSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createAssistantMessageEventStream} from ${JSON.stringify(path.join(pkg, 'node_modules', '@earendil-works', 'pi-ai', 'dist', 'index.js'))};
 const release = ${JSON.stringify(resumeLate)};
+const online = ${JSON.stringify(bindingConfirmed)};
 const trace = ${JSON.stringify(receipt)};
 const emit = row => { let before = {}; try { before = JSON.parse(readFileSync(trace,'utf8')); } catch {} writeFileSync(trace,JSON.stringify({...before,...row})); };
 export default function (pi) {
@@ -51,9 +53,10 @@ export default function (pi) {
   pi.registerCommand('smoke-refresh', { handler: async (attempt, ctx) => {
     const result = await ctx.newSession({ refreshRequestId: 'new-1-smoke-' + attempt, withSession: async () => {
       let before = JSON.parse(readFileSync(trace, 'utf8'));
-      emit({ kickoff: (before.kickoff ?? 0) + 1 });
+      emit({ kickoff: (before.kickoff ?? 0) + 1, confirmedAtKickoff: existsSync(online) });
     } });
-    if (attempt !== 'success' && result.cancelled && !result.failure?.committed && result.failure?.stage === 'startup') {
+    const expectedStage = ['reject', 'timeout'].includes(attempt) ? 'startup' : 'receiver';
+    if (attempt !== 'success' && result.cancelled && !result.failure?.committed && result.failure?.stage === expectedStage) {
       emit({ [attempt]: result.failure.code, ['tools-' + attempt]: hasTools() });
       send('/schedule-agent --target-session current 1s old-wake-' + attempt, 200);
       return;
@@ -74,8 +77,13 @@ export default function (pi) {
       }
     }
     if (evt.reason === 'new') {
-      emit({ pid:process.pid, successor:ctx.sessionManager.getSessionFile(), tools });
-      timer = setTimeout(() => pi.sendUserMessage('/schedule-agent --target-session current 1s smoke-wake', { expandPromptTemplates:true }), 200);
+      evt.managedRefresh.deferActivation(async () => {
+        emit({ pid:process.pid, successor:ctx.sessionManager.getSessionFile(), successorId:ctx.sessionManager.getSessionId(), tools });
+        // The parent inspects the real Router before letting this kickoff run.
+        for (let n = 0; n < 100 && !existsSync(online); n++) await delay(50);
+        if (!existsSync(online)) throw Error('Fixture did not observe the online successor');
+        send('/schedule-agent --target-session current 1s smoke-wake', 200);
+      }, 2);
     } else {
       emit({ pid:process.pid, predecessor:ctx.sessionManager.getSessionFile(), tools });
       send('/smoke-refresh reject', 1800);
@@ -86,9 +94,9 @@ export default function (pi) {
   });
   pi.on('input', (event, ctx) => {
     if (event.text.startsWith('[Agent Scheduler Wake-Up]') && event.text.includes('old-wake-')) {
-      const reject = event.text.includes('old-wake-reject');
-      emit({ [reject ? 'wakeReject' : 'wakeTimeout']: ctx.sessionManager.getSessionFile() });
-      nextAttempt = reject ? 'timeout' : 'success';
+      const attempt = ['reject', 'timeout', 'refusal', 'uncertain'].find(name => event.text.includes('old-wake-' + name));
+      emit({ ['wake-' + attempt]: ctx.sessionManager.getSessionFile() });
+      nextAttempt = { reject: 'timeout', timeout: 'refusal', refusal: 'uncertain', uncertain: 'success' }[attempt];
     }
     if (event.text.startsWith('[Agent Scheduler Wake-Up]') && event.text.includes('smoke-wake')) {
       let seen = 0;
@@ -125,6 +133,21 @@ export default function (pi) {
   const router = new core.Router({ dir: routerDir, chatId: -100, allowlist: [101], api: { call: async method => {
     calls.push(method); return method === 'createForumTopic' ? { message_thread_id: 42 } : {};
   } } });
+  const register = router.register.bind(router);
+  let transfers = 0, durableDuringUnconfirmed;
+  const durableTopic = async () => JSON.parse(await fs.readFile(path.join(routerDir, 'routes.json'), 'utf8')).bindings.find(row => row.topic === 42);
+  router.register = async (connection, identity, inherit) => {
+    if (!inherit || !identity.refreshFrom) return register(connection, identity, inherit);
+    const attempt = ++transfers;
+    if (attempt === 1) return null;
+    const result = await register(connection, identity, inherit);
+    if (attempt === 2 && result) {
+      await router.serial(() => router.save()); // An intervening save must keep the incumbent recoverable after restart.
+      durableDuringUnconfirmed = (await durableTopic())?.id;
+      throw Error('Fixture withheld transfer acknowledgement');
+    }
+    return result;
+  };
   const service = await core.serve({ router, token: 'fixture-' + randomUUID(), poll: false });
   try {
     const { createJiti } = require(require.resolve('jiti', { paths: [pkg] }));
@@ -147,8 +170,9 @@ export default function (pi) {
     assert.equal(calls.filter(method => method === 'createForumTopic').length, 1);
     const binding = router.status().sessions.find(row => row.topic === 42);
     assert.ok(binding && binding.id && binding.pid > 0 && binding.sessionFile);
-    let topicDuringHang = false, topicAfterTimeout = false;
-    for (let attempt = 0; attempt < 220; attempt++) {
+    let topicDuringHang = false, topicAfterTimeout = false, successorOnline = false;
+    const rolledBack = new Set();
+    for (let attempt = 0; attempt < 260; attempt++) {
       let ended;
       try { ended = JSON.parse(await fs.readFile(receipt, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
       if (ended?.hanging && !ended.timeout && !topicDuringHang) {
@@ -164,6 +188,26 @@ export default function (pi) {
         topicAfterTimeout = true;
         await fs.writeFile(resumeLate, 'release', { flag:'wx' });
       }
+      for (const fault of ['refusal', 'uncertain']) {
+        if (ended?.[fault] && !rolledBack.has(fault)) {
+          const live = router.status().sessions.find(row => row.topic === 42);
+          if (live?.online && live.id === binding.id && live.sessionFile === binding.sessionFile) {
+            assert.equal(ended.kickoff, undefined);
+            rolledBack.add(fault);
+          }
+        }
+      }
+      if (ended?.successor && !successorOnline) {
+        const live = router.status().sessions.find(row => row.topic === 42);
+        assert.equal(live?.online, true);
+        assert.equal(live?.id, ended.successorId);
+        assert.equal(live?.sessionFile, ended.successor);
+        assert.equal(live?.pid, binding.pid);
+        assert.equal((await durableTopic())?.id, ended.successorId);
+        assert.equal(ended.kickoff, undefined);
+        successorOnline = true;
+        await fs.writeFile(bindingConfirmed, 'confirmed', { flag:'wx' });
+      }
       if (ended?.closed && ended.pid === binding.pid) {
         let absent = false;
         try { process.kill(ended.pid, 0); } catch (e) { if (e.code !== 'ESRCH') throw e; absent = true; }
@@ -176,15 +220,22 @@ export default function (pi) {
           assert.equal(ended.reject, 'rejected');
           assert.equal(ended.timeout, 'deadline');
           assert.ok(topicDuringHang && topicAfterTimeout);
-          assert.ok(ended['tools-reject'] && ended['tools-timeout']);
-          assert.equal(ended.wakeReject, binding.sessionFile);
-          assert.equal(ended.wakeTimeout, binding.sessionFile);
+          assert.equal(ended.refusal, 'topic-refused');
+          assert.equal(ended.uncertain, 'topic-unconfirmed');
+          assert.equal(transfers, 3);
+          assert.equal(durableDuringUnconfirmed, binding.id);
+          assert.equal(rolledBack.size, 2);
+          assert.ok(successorOnline && ended.confirmedAtKickoff);
+          for (const fault of ['reject', 'timeout', 'refusal', 'uncertain']) {
+            assert.equal(ended['tools-' + fault], true);
+            assert.equal(ended['wake-' + fault], binding.sessionFile);
+          }
           assert.equal(ended.lateCompleted, true);
           assert.equal(ended.lateDispatch, undefined);
           assert.equal(ended.kickoff, 1);
           assert.equal(ended.wakes, 1);
           assert.equal(calls.filter(method => method === 'createForumTopic').length, 1);
-          console.log('PASS: installed TUI startup rejection, timeout and late fencing; predecessor tools/topic/wakes; successful retry with one kickoff, one wake and clean exit');
+          console.log('PASS: installed TUI startup rejection, timeout, topic refusal and unconfirmed transfer; original online binding and wakes preserved; exact successor online before one kickoff, one wake and clean exit');
           return;
         }
       }

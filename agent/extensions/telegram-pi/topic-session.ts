@@ -26,7 +26,7 @@ type SendGeneration = {
  offlineStartup?: 'ordinary' | 'launch';
 };
 type LifecycleKind = 'handover' | 'startup' | 'inherit' | 'logon' | 'logoff' | 'reconnect' | 'heartbeat' | 'status' | 'coverage' | 'config' | 'listener' | 'watchdog-observe' | 'watchdog-submit';
-type LifecycleAction = 'inherit' | 'logon' | 'logoff' | 'reconnect' | 'heartbeat' | 'status' | 'local_message_control_v1' | 'watchdog_observation_v1' | 'local_message_send_v1';
+type LifecycleAction = 'inherit' | 'logon' | 'logoff' | 'reconnect' | 'heartbeat' | 'status' | 'refresh_commit_v1' | 'local_message_control_v1' | 'watchdog_observation_v1' | 'local_message_send_v1';
 type LifecycleScope = {
  generation: SendGeneration; ctx: ExtensionContext; manager: any; id: string; file: any; cwd: string;
  binding: any; lease?: CooperativeParticipantLease; identity: any; sessionLease: string; client: any; socket: any;
@@ -295,6 +295,7 @@ export class TopicSession {
     observe: () => ({ idle: this.participationIdle(generation), revision: this.activityRevision + this.participationRevision + generation.revision }) }, { startup: 'session_start' });
    if (participationBinding !== undefined && (!generation.lease || typeof generation.lease.beginActivity !== 'function' || typeof generation.lease.dispose !== 'function')) throw Error('Startup participation unavailable');
   } catch (e) { generation.valid = false; generation.lease?.dispose(); throw e; }
+  let refreshFrom: any, refreshRefused = false;
   // Invoke owned work in the actual handler's synchronous prefix, before effects.
   const run = async (owned: boolean) => {
   if (owned && process.env.PI_WINDOW_REQUEST) {
@@ -449,13 +450,23 @@ export class TopicSession {
   let auto = process.env.TELEGRAM_PI_AUTO_LOGON === '1';
   try { const config = JSON.parse(await fs.readFile(join(this.dir, 'session-settings.json'), 'utf8')); auto ||= config.autoLogon === true; } catch {}
   this.checkLifecycle(startup);
-  // Inheritance precedes ordinary auto-logon; an uncertain inherit is never retried as logon.
-  if (!this.handoverRequest && !this.registered) await this.registrationChange(startup, 'inherit');
-  if (!this.handoverRequest && auto && !this.registered) await this.registrationChange(startup, 'logon');
-  this.checkLifecycle(startup);
-  await this.reconcileCoverage(startup);
-  this.checkLifecycle(startup);
-  this.startHeartbeat();
+  if (refreshFrom) {
+   if (!await this.registrationChange(startup, 'inherit', undefined, refreshFrom)) {
+    refreshRefused = true;
+    throw Error('Same-window inheritance refused');
+   }
+   const status = await this.lifecycleRequest(startup, 'status');
+   if (status.chatId !== refreshFrom.chatId || !status.sessions.some((row: any) => row.online === true && row.topic === refreshFrom.topic &&
+     row.id === id && row.sessionFile === file && row.pid === process.pid && row.messageRegistration === startup.registration)) throw Error('Successor topic not online');
+  } else {
+   // Inheritance precedes ordinary auto-logon; an uncertain inherit is never retried as logon.
+   if (!this.handoverRequest && !this.registered) await this.registrationChange(startup, 'inherit');
+   if (!this.handoverRequest && auto && !this.registered) await this.registrationChange(startup, 'logon');
+   this.checkLifecycle(startup);
+   await this.reconcileCoverage(startup);
+   this.checkLifecycle(startup);
+   this.startHeartbeat();
+  }
   startup.rootSucceeded = true;
   }
   } catch {
@@ -480,12 +491,40 @@ export class TopicSession {
    return capability.run(() => run(true));
   }
   if (refresh) {
-   // A topic can have only one live owner. Complete local registration above,
-   // then inherit only at cutover, after the predecessor releases the topic.
-   const cancel = () => { generation.valid = false; generation.lease?.dispose(); };
+   const previous = requireCore('../../window/handover.cjs').topic(refresh.predecessorManager) as TopicSession | undefined;
+   const cancel = () => {
+    generation.valid = false;
+    generation.lease?.dispose();
+    if (this.generation === generation) void this.closeGeneration().catch(() => {});
+   };
+   if (!previous || previous.registered) refresh.confirmReceiver(async () => {
+    if (!previous?.registered) return 'unknown';
+    let old: LifecycleScope;
+    try { old = previous.beginLifecycle('inherit', true); } catch { return 'refused'; }
+    const release = () => { old.rootDone = true; previous.finishLifecycle(old); };
+    refresh.signal.addEventListener('abort', release, { once: true });
+    try {
+     refresh.signal.throwIfAborted();
+     if (!previous.validRegistration(old.target) || !old.socket || old.socket.destroyed || previous.transportUnconfirmed) return 'unknown';
+     refreshFrom = { id: old.id, sessionFile: old.file, lease: old.sessionLease, topic: old.topic, chatId: old.chat, registration: old.registration };
+     if (await run(false) !== 'completed') return refreshRefused ? 'refused' : 'unknown';
+     const socket = this.client?.socket, target = this.binding;
+     return () => !refresh.signal.aborted && !old.socket.destroyed && previous.client?.socket === old.socket &&
+      generation.valid && this.generation === generation && this.registered && this.binding === target &&
+      this.client?.socket === socket && !!socket && !socket.destroyed && socket.writable && !socket.writableEnded;
+    } finally { refresh.signal.removeEventListener('abort', release); release(); }
+   });
    refresh.deferActivation(async () => {
     refresh.signal.removeEventListener('abort', cancel);
-    await run(false);
+    if (!refreshFrom) {
+     if (await run(false) !== 'completed') throw Error('Telegram startup unconfirmed');
+     return;
+    }
+    const owner = this.beginLifecycle('inherit', true);
+    await this.runLifecycle(owner, () => this.lifecycleRequest(owner, 'refresh_commit_v1', { topic: owner.topic, registration: owner.registration }));
+    this.startHeartbeat();
+    await this.heartbeat(); // Reconcile coverage only after host publication.
+    if (this.transportUnconfirmed || !this.client?.socket || this.client.socket.destroyed) throw Error('Successor topic unconfirmed');
    });
    refresh.signal.addEventListener('abort', cancel, { once: true });
    return;
@@ -677,7 +716,7 @@ export class TopicSession {
  }
  private async lifecycleRequest(s: LifecycleScope, action: LifecycleAction, params: any = {}) {
   const registration = action === 'inherit' || action === 'logon';
-  const mutation = registration || ['logoff', 'local_message_control_v1', 'watchdog_observation_v1', 'local_message_send_v1'].includes(action);
+  const mutation = registration || ['logoff', 'refresh_commit_v1', 'local_message_control_v1', 'watchdog_observation_v1', 'local_message_send_v1'].includes(action);
   this.checkLifecycle(s);
   // For registration, once we enter the request even a synchronous throw is
   // treated conservatively; only the read-only probe can report not attempted.
@@ -689,7 +728,7 @@ export class TopicSession {
    this.checkLifecycle(s);
    let valid = true;
    if (['logon', 'inherit', 'reconnect'].includes(action)) valid = (action === 'inherit' && result === null) || this.validRegistration(result);
-   else if (['logoff', 'heartbeat', 'watchdog_observation_v1'].includes(action)) valid = result?.ok === true;
+   else if (['logoff', 'heartbeat', 'refresh_commit_v1', 'watchdog_observation_v1'].includes(action)) valid = result?.ok === true;
    else if (action === 'status') valid = Array.isArray(result?.sessions) && (result.capabilities === undefined || Array.isArray(result.capabilities));
    else if (action === 'local_message_control_v1') valid = result?.coverage === params.coverage && Number.isSafeInteger(result.coverageEpoch) && result.coverageEpoch > this.local.coverageEpoch && result.registration === s.registration &&
     ((params.coverage === 'unknown' && params.preference === undefined) || (this.policyAcknowledged(result.windowPolicy) &&
@@ -725,22 +764,26 @@ export class TopicSession {
    await this.connectLifecycle(s);
    const status = await this.lifecycleRequest(s, 'status');
    if (status.mode !== 'topics') throw Error('Invalid Router readiness response');
+   return status;
   } catch { this.registrationNotReady(s); }
  }
- private async registrationChange(s: LifecycleScope, action: 'inherit' | 'logon' | 'logoff', label?: string) {
+ private async registrationChange(s: LifecycleScope, action: 'inherit' | 'logon' | 'logoff', label?: string, refreshFrom?: any) {
   this.checkLifecycle(s);
   if (!s.exclusive || s.generation.transition !== s || s.generation.unknown) throw Error('Registration transition unavailable');
   if (action !== 'logoff' && this.acceptedWork()) throw Error('Accepted work pins the current registration');
   if (action === 'logoff' && (this.local.active || this.local.reserved)) throw Error('Local dispatch is still owned');
   if (action === 'logoff') await this.connectLifecycle(s);
   else {
-   await this.probeRegistration(s);
+   const status = await this.probeRegistration(s);
    this.checkRegistrationTransport(s); // The validated reply must belong to this exact owner and live socket.
+   if (refreshFrom && !status.capabilities?.includes('same_window_refresh_v1')) return null;
   }
   if (label?.trim()) { this.identity.label = label.trim(); this.identity.explicitLabel = true; }
   this.checkLifecycle(s);
-  const result = await this.lifecycleRequest(s, action, action === 'logon' ? this.identity : {});
+  const result = await this.lifecycleRequest(s, action, action === 'logon' ? this.identity : refreshFrom ? { refreshFrom } : {});
   if (result === null) return null;
+  if (refreshFrom && (result.topic !== refreshFrom.topic || result.chatId !== refreshFrom.chatId || result.refreshSessionId !== s.id || result.refreshSessionFile !== s.file))
+   throw Error('Exact same-window registration not confirmed');
   // Advance exactly this transition's expected registration/epoch, never arbitrary captures.
   this.deliveryEpoch = s.epoch + 1; s.epoch++;
   this.quietSince = undefined; this.sampledAt = undefined; // registration continuity changed, not progress
@@ -756,7 +799,7 @@ export class TopicSession {
   s.target = this.binding; s.registration = this.binding?.messageRegistration; s.topic = this.binding?.topic; s.chat = this.binding?.chatId;
   this.local.reset(); this.local.coverageEpoch = Number.isSafeInteger(result.coverageEpoch) && result.coverageEpoch > 0 ? result.coverageEpoch : 0; this.lastError = '';
   this.checkLifecycle(s);
-  if (action !== 'logoff') await this.reconcileCoverage(s);
+  if (action !== 'logoff' && !refreshFrom) await this.reconcileCoverage(s);
   this.checkLifecycle(s);
   return result;
  }

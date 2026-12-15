@@ -51,7 +51,7 @@ function fmt(u: { tokens: number | null; contextWindow: number; percent: number 
 
 export default function contextAwareness(pi: ExtensionAPI) {
   // Tool calls cannot await compaction: the SDK must finish the tool turn first.
-  let pending: { ctx: any; summary?: string } | undefined;
+  let pending: { ctx: any; summary?: string; awaitingSettlement?: boolean; failedAttempt?: boolean } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let retired = false;
   const latestSummary = (ctx: any) => ctx.sessionManager.getBranch().findLast((entry: any) => entry.type === 'compaction')?.id;
@@ -64,6 +64,7 @@ export default function contextAwareness(pi: ExtensionAPI) {
       if (!request || retired) return;
       const { ctx } = request;
       try {
+        if (request.awaitingSettlement) return; // agent_settled will wake the queue
         if (!ctx.isIdle() || ctx.hasPendingMessages()) { drain(); return; }
         const finish = (success: boolean) => {
           if (pending !== request || retired) return;
@@ -84,8 +85,17 @@ export default function contextAwareness(pi: ExtensionAPI) {
   pi.on('session_shutdown', () => { retired = true; clear(); });
   pi.on('model_select', clear);
   pi.on('agent_end', event => {
+    if (!pending) return;
     const last = event.messages.findLast(message => message.role === 'assistant');
-    if (last?.role === 'assistant' && (last.stopReason === 'aborted' || last.stopReason === 'error')) clear();
+    pending.awaitingSettlement = true;
+    pending.failedAttempt = last?.role === 'assistant' && (last.stopReason === 'aborted' || last.stopReason === 'error');
+  });
+  pi.on('agent_settled', () => {
+    if (!pending) return;
+    // agent_end reports attempts, including errors that the SDK will retry.
+    if (pending.failedAttempt) { clear(); return; }
+    pending.awaitingSettlement = false;
+    drain();
   });
   pi.registerTool({
     name: 'agent_compact', label: 'Compact context',

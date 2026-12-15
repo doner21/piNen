@@ -6,7 +6,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
 const { setTimeout: pause } = require('node:timers/promises');
-const { createWindowSettingsManager } = require('./retry-settings.cjs');
+const { createWindowSettingsManager, guardWindowRetry } = require('./retry-settings.cjs');
+const offlineSession = require('../extensions/tests/fixture-terminal-sdk.cjs');
 const root = process.env.PI_WINDOW_SDK_ROOT || path.resolve(__dirname, '../runtime/node_modules/@earendil-works/pi-coding-agent');
 const load = file => import(pathToFileURL(path.join(root, 'dist', file)).href);
 
@@ -35,7 +36,7 @@ for (const scenario of ['success', 'long tool turn', 'failure', 'model switch', 
  });
  const cwd = process.cwd(), { SessionManager } = await load('index.js');
  const manager = SessionManager.inMemory(cwd);
- const { session } = await require('../extensions/tests/fixture-terminal-sdk.cjs')(root, manager, cwd);
+ const { session } = await offlineSession(root, manager, cwd);
  try {
   for (let n = 0; n < 4; n++) await session.sendUserMessage(`turn ${n} ${'fixture '.repeat(200)}`);
   session.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 100 } });
@@ -72,4 +73,66 @@ for (const scenario of ['success', 'long tool turn', 'failure', 'model switch', 
   assert.equal(manager.getBranch().filter(entry => entry.type === 'compaction').length, +(['success', 'long tool turn'].includes(scenario)));
   assert.equal(manager.getBranch().filter(entry => entry.type === 'message' && entry.message.role === 'user').length, 4);
  } finally { session.dispose(); }
+});
+
+for (const outcome of ['retry succeeds', 'retries exhausted', 'aborted']) test(`SDK queued compaction: ${outcome}`, async () => {
+ const { SettingsManager, SessionManager, createEventBus, createExtensionRuntime } = await load('index.js');
+ const { loadExtensionFromFactory } = await load('core/extensions/loader.js');
+ const cwd = process.cwd(), manager = SessionManager.inMemory(cwd);
+ const errorMessage = 'Codex SSE response headers timed out after 30000ms';
+ const settingsManager = createWindowSettingsManager(SettingsManager, { cacheWarming: 'off' });
+ const { session, failSubsequent, allowSuccess } = await offlineSession(root, manager, cwd, {
+  stopReason: outcome === 'aborted' ? 'aborted' : 'error', errorMessage, settingsManager,
+ });
+ const setTimer = global.setTimeout;
+ try {
+  for (let n = 0; n < 4; n++) await session.sendUserMessage(`turn ${n} ${'fixture '.repeat(200)}`);
+  settingsManager.applyOverrides({ compaction: { keepRecentTokens: 100 } });
+  guardWindowRetry(session);
+  failSubsequent();
+  let summaries = 0;
+  session._getSummarizationRequestAuth = async model => ({ model, apiKey: 'offline-fixture' });
+  session._runDefaultCompaction = async () => {
+   summaries++;
+   return { summary: 'One offline summary', details: { readFiles: [], modifiedFiles: [] } };
+  };
+  const ts = require('typescript'), exports = {}, outcomes = [], resumes = [], delays = [];
+  const input = fs.readFileSync(path.resolve(__dirname, '../extensions/context-awareness.ts'), 'utf8');
+  vm.runInNewContext(ts.transpileModule(input, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText,
+   { exports, require: id => id === '@sinclair/typebox' ? { Type: { Object: () => ({}) } } : require(id), setTimeout: setTimer, clearTimeout });
+  // Drive real SDK attempt/settlement events; capture only the resume ingress.
+  let queue;
+  const ext = await loadExtensionFromFactory(pi => exports.default({ ...pi, registerTool(tool) {
+   if (tool.name === 'agent_compact') queue = tool.execute;
+  }, sendUserMessage: text => resumes.push(text) }), cwd, createEventBus(), createExtensionRuntime(), '<inline:queued-compaction>');
+  session.extensionRunner.extensions.push(ext);
+  const ctx = session.extensionRunner.createContext();
+  let queued;
+  session.extensionRunner.extensions.push({ path: 'fixture-active-turn', handlers: new Map([
+   ['agent_start', [async () => {
+    if (queued) return;
+    assert.equal(ctx.isIdle(), false);
+    queued = await queue('fixture', {}, undefined, undefined, ctx);
+    assert.equal(queued.details.status, 'queued');
+   }]],
+   ['agent_end', [event => {
+    outcomes.push(event.messages.findLast(msg => msg.role === 'assistant')?.stopReason);
+    if (outcome === 'retry succeeds' && outcomes.length === 1) allowSuccess();
+   }]],
+  ]), tools: new Map(), commands: new Map(), shortcuts: new Map(), flags: new Map() });
+  global.setTimeout = (fn, ms, ...args) => {
+   if ([2000, 4000, 8000].includes(ms)) { delays.push(ms); return setTimer(fn, 0, ...args); }
+   return setTimer(fn, ms, ...args);
+  };
+  await session.sendUserMessage('Finish this turn with a compaction request queued.');
+  await pause(150);
+  await session.waitForIdle();
+  const success = outcome === 'retry succeeds';
+  assert.ok(queued);
+  assert.deepEqual(delays, success ? [2000] : outcome === 'aborted' ? [] : [2000, 4000, 8000]);
+  assert.deepEqual(outcomes, success ? ['error', 'stop'] : outcome === 'aborted' ? ['aborted'] : Array(4).fill('error'));
+  assert.equal(summaries, +success);
+  assert.equal(manager.getBranch().filter(entry => entry.type === 'compaction').length, +success);
+  assert.deepEqual(resumes, success ? ['Context compacted. Continue the current task without repeating completed actions.'] : []);
+ } finally { global.setTimeout = setTimer; session.dispose(); }
 });

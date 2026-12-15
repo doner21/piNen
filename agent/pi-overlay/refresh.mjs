@@ -23,7 +23,7 @@ export function withRefreshRuntime(source) {
             runner.participationGeneration === generation && manager.getLeafId() === leaf;
         let candidate, release, drain, committed = false, stage = 'guard';
         const activations = [];
-        let accepting = false;
+        let accepting = false, confirmReceiver;
         const refresh = {
             signal: abort.signal, current, predecessor: old,
             deferActivation(activate, priority = 1) {
@@ -31,7 +31,14 @@ export function withRefreshRuntime(source) {
                 activations.push({ activate, priority });
             },
         };
-        const binding = Object.freeze({ signal: refresh.signal, deferActivation: refresh.deferActivation });
+        const binding = Object.freeze({
+            signal: refresh.signal, deferActivation: refresh.deferActivation,
+            predecessorManager: runner.createContext().sessionManager,
+            confirmReceiver(confirm) {
+                if (!accepting || !current() || confirmReceiver || typeof confirm !== 'function') throw new Error('Stale refresh receiver registration');
+                confirmReceiver = confirm;
+            },
+        });
         const timeout = Object.freeze({ timeout: true });
         let deadline;
         const expired = new Promise((_, reject) => { deadline = setTimeout(() => {
@@ -109,8 +116,17 @@ export function withRefreshRuntime(source) {
             if ((rebind && typeof publishUI !== 'function') || this.rebindSession !== rebind || !current() || !old.isIdle || !candidate.session.isIdle)
                 throw new Error('Refresh startup not ready');
             done();
+            enter('receiver');
+            if (confirmReceiver) {
+                const confirmation = await bound(confirmReceiver);
+                if (typeof confirmation !== 'function' || !confirmation()) {
+                    progress?.(stage, 'rejected');
+                    return report(confirmation === 'refused' ? 'topic-refused' : 'topic-unconfirmed');
+                }
+            }
+            done();
             enter('apply');
-            if (!current() || !old.isIdle) throw new Error('Refresh predecessor changed');
+            if (!current() || !old.isIdle || !successor.isIdle) throw new Error('Refresh predecessor or candidate changed');
             // There is no await between the last identity check and publication.
             // Neither the predecessor nor its live grants were retired to get here.
             this.apply(candidate);
@@ -127,8 +143,8 @@ export function withRefreshRuntime(source) {
             enter('activation');
             let activationFailed = false;
             try { publishUI?.(); } catch { activationFailed = true; }
-            // Exclusive receiver operations (writes/leases/topic inheritance)
-            // are registered during the real bind, and run once at cutover.
+            // Operations requiring the published session (scheduler leases,
+            // receiver coverage) are registered during the real bind.
             for (const { activate } of activations.sort((a, b) => a.priority - b.priority)) {
                 try { await bound(() => { if (this.session === candidate.session) return activate(); }); }
                 catch { activationFailed = true; }
@@ -169,7 +185,7 @@ export function withRefreshRuntime(source) {
  source = replace(source, 'Object.freeze({ stage: next, outcome })', 'Object.freeze({ stage: next, outcome, veto, failure })');
  source = replace(source, `            const result = await this._withSessionSwitch(ready => this._newSession(options, progress, ready));
             progress("host", result.cancelled ? "cancelled" : "fulfilled");`, `            const result = await run(progress);
-            progress("host", result.failure?.code === 'rejected' || result.failure?.code === 'deadline' ? 'rejected' : result.cancelled ? "cancelled" : "fulfilled", undefined, result.failure);`);
+            progress("host", ['rejected', 'deadline', 'topic-refused', 'topic-unconfirmed'].includes(result.failure?.code) ? 'rejected' : result.cancelled ? "cancelled" : "fulfilled", undefined, result.failure);`);
  return source;
 }
 export function withRefreshController(source) {
@@ -401,14 +417,18 @@ export function withRefreshStdin(source) {
                 if (work && !work.current()) { this.clear(); return; }`);
 }
 export function withRefreshTypes(source) {
- source = replace(source, '    readonly stage: "host" | "before-switch" | "preparation" | "retirement" | "construction" | "apply" | "setup" | "rebind" | "with-session";\n    readonly outcome: "pending" | "fulfilled" | "rejected" | "cancelled";', `    readonly stage: "host" | "guard" | "before-switch" | "preparation" | "retirement" | "construction" | "apply" | "setup" | "rebind" | "startup" | "activation" | "with-session";
+ source = replace(source, '    readonly stage: "host" | "before-switch" | "preparation" | "retirement" | "construction" | "apply" | "setup" | "rebind" | "with-session";\n    readonly outcome: "pending" | "fulfilled" | "rejected" | "cancelled";', `    readonly stage: "host" | "guard" | "before-switch" | "preparation" | "retirement" | "construction" | "apply" | "setup" | "rebind" | "startup" | "receiver" | "activation" | "with-session";
     readonly outcome: "pending" | "fulfilled" | "rejected" | "cancelled" | "warning";
     readonly veto?: RefreshVeto;
     readonly failure?: RefreshFailure;`);
  source = replace(source, 'export interface SessionStartEvent {', `export interface SessionStartEvent {
-    /** Managed /new startup runs before publication. Exclusive receivers acquire
-     * their live lease only at cutover. */
-    readonly managedRefresh?: { readonly signal: AbortSignal; deferActivation(activate: () => unknown, priority?: number): void };`);
+    /** Managed /new stages startup; a reversible receiver may confirm before publication. */
+    readonly managedRefresh?: {
+        readonly signal: AbortSignal;
+        readonly predecessorManager: ExtensionContext['sessionManager'];
+        confirmReceiver(confirm: () => Promise<'refused' | 'unknown' | (() => boolean)>): void;
+        deferActivation(activate: () => unknown, priority?: number): void;
+    };`);
  source = replace(source, 'export interface NewSessionProgress {', `export interface RefreshVeto { readonly extension: string; readonly handler: number; }
 export interface RefreshFailure {
     readonly stage: NewSessionProgress['stage'];

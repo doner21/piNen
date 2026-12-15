@@ -10,11 +10,11 @@ const terminalTransforms = new Map([['dist/core/agent-session.js',withTerminalRu
 const pkg = '@earendil-works/pi-coding-agent', ver = '0.87.1';
 const aiPrefix = 'node_modules/@earendil-works/pi-ai/';
 const tuiPrefix = 'node_modules/@earendil-works/pi-tui/';
-// Known review-1 preimages; rebuild from the authenticated stock originals.
+// Known extended overlay preimages; rebuild from the authenticated stock originals.
 const priorRefresh = {
-  'dist/core/agent-session-runtime.js': '98615736fcfeb5c0779347af66ae85484fc3596417113305a1277c8a14a75403',
+  'dist/core/agent-session-runtime.js': ['98615736fcfeb5c0779347af66ae85484fc3596417113305a1277c8a14a75403', 'ae89b3729f0911b3219ff4506397ee02553c9b7c8e83fc8f376cd2470d16cee5'],
   'dist/core/extensions/runner.js': '26fc9d021c7055188597e21d074cf292d38573d8e104fa59fd11bb91613c3319',
-  'dist/core/extensions/types.d.ts': '3dac26dc7644e4531f200a3fed3baf01d943ef16f4f8a0fbe870e8d56713cb24',
+  'dist/core/extensions/types.d.ts': ['3dac26dc7644e4531f200a3fed3baf01d943ef16f4f8a0fbe870e8d56713cb24', '0b2abb200df3e36244bafcaa6b5c0cf8ccd92ce6d0ec661ac3a2c988d02f8753'],
   'dist/modes/interactive/host-controller.js': 'e3f44a9e24654a8b452c8ce79c58a480ac73ef0e5bd1a956050765c4bf50422c',
   'dist/modes/interactive/interactive-mode.js': '8f4faa57476536a1d4289832c5323e505b83b31347095642120a7d9c0c6f3fe4',
 };
@@ -129,7 +129,7 @@ function loadManifest(refresh = true) {
       const row = [...data.files, ...tui.files].find(x => x.file === file);
       if (!row || !hex(pins[file]) || row.after === pins[file]) fail(`Invalid refresh postimage: ${file}`);
       row.refreshBase = row.after;
-      row.refreshPrevious = priorRefresh[file];
+      row.refreshPrevious = [priorRefresh[file] ?? []].flat();
       row.after = pins[file];
     }
   }
@@ -188,7 +188,7 @@ function snapshot(root, files) {
   return files.map(entry => {
     const value = bytes(root, entry.file);
     const digest = value === null ? null : sha(value);
-    const state = digest === entry.before ? 'stock' : digest === entry.after ? 'patched' : (digest === entry.previous || digest === entry.refreshBase || digest === entry.refreshPrevious) ? 'previous' : fail(`Refusing unknown bytes: ${entry.file}`);
+    const state = digest === entry.before ? 'stock' : digest === entry.after ? 'patched' : (digest === entry.previous || digest === entry.refreshBase || entry.refreshPrevious?.includes(digest)) ? 'previous' : fail(`Refusing unknown bytes: ${entry.file}`);
     return { entry, value, state, digest };
   });
 }
@@ -226,9 +226,9 @@ export async function run(action, packageRoot) {
   const have = state => plan.every(row => row.state === state);
   const original = have('stock'), applied = have('patched');
   const upgrade = !applied && plan.every(row => row.state === 'previous' || row.state === 'patched');
-  const rebuild = plan.some(row => row.entry.refreshPrevious === row.digest) ? restoreRows(root, plan, digest) : undefined;
+  const rebuild = plan.some(row => row.entry.refreshPrevious?.includes(row.digest)) ? restoreRows(root, plan, digest) : undefined;
   const nextImage = ({ entry, value, state, digest }, n) => state === 'stock' ? postimage(entry, value)
-    : state !== 'previous' ? value : entry.refreshPrevious === digest ? postimage(entry, rebuild[n]) : upgradeImage(entry, value);
+    : state !== 'previous' ? value : entry.refreshPrevious?.includes(digest) ? postimage(entry, rebuild[n]) : upgradeImage(entry, value);
   if (action === 'verify') { if (!applied) fail('Overlay is not fully applied'); return 'Verified 94 overlay files (including pi-ai mirrors and pi-tui)'; }
   if (action === 'check') {
     if (!original && !applied && !upgrade) fail('Mixed state: inspect or undo before applying');
