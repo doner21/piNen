@@ -51,7 +51,9 @@ function fmt(u: { tokens: number | null; contextWindow: number; percent: number 
 
 export default function contextAwareness(pi: ExtensionAPI) {
   // Tool calls cannot await compaction: the SDK must finish the tool turn first.
-  let pending: { ctx: any; summary?: string; awaitingSettlement?: boolean; failedAttempt?: boolean } | undefined;
+  type ResumeMessage = { customType: string; content: string; display: boolean };
+  type ResumeAdmission = { status: () => 'settling' | 'ready' | 'stale'; bind: (message: ResumeMessage) => boolean };
+  let pending: { ctx: any; summary?: string; admission?: ResumeAdmission; awaitingSettlement?: boolean; failedAttempt?: boolean } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let retired = false;
   const latestSummary = (ctx: any) => ctx.sessionManager.getBranch().findLast((entry: any) => entry.type === 'compaction')?.id;
@@ -66,16 +68,20 @@ export default function contextAwareness(pi: ExtensionAPI) {
       try {
         if (request.awaitingSettlement) return; // agent_settled will wake the queue
         if (!ctx.isIdle() || ctx.hasPendingMessages()) { drain(); return; }
+        const admissionStatus = request.admission?.status();
+        if (admissionStatus === 'settling') { drain(); return; }
+        if (admissionStatus === 'stale') { clear(); return; }
         const finish = (success: boolean) => {
           if (pending !== request || retired) return;
           clear();
           try {
             const message = success ? 'Context compacted. Continue the current task without repeating completed actions.' :
               'Compaction did not complete. Continue the current task with the existing context; do not repeat completed actions.';
-            // Keep the continuation distinct from new owner input so an existing
-            // read-only scheduler inspection can retain its branch and deadline.
-            pi.sendMessage({ customType: 'context-awareness-compaction-resume', content: message, display: true },
-              { triggerTurn: true, deliverAs: 'followUp' });
+            // The managed SDK can bind this exact message to the originating
+            // Job Watch run. A stale binding must not resume a different task.
+            const resume = { customType: 'context-awareness-compaction-resume', content: message, display: true };
+            if (request.admission && !request.admission.bind(resume)) return;
+            pi.sendMessage(resume, { triggerTurn: true, deliverAs: 'followUp' });
           } catch { /* session switched or stopped */ }
         };
         if (latestSummary(ctx) !== request.summary) finish(true); // automatic compaction already did it
@@ -106,7 +112,12 @@ export default function contextAwareness(pi: ExtensionAPI) {
     parameters: Type.Object({}),
     async execute(_id, _params, _signal, _update, ctx) {
       const coalesced = !!pending;
-      if (!pending) { pending = { ctx, summary: latestSummary(ctx) }; drain(); }
+      if (!pending) {
+        // Optional on stock/older SDKs, where ordinary compaction is unchanged.
+        const admission = (ctx as typeof ctx & { captureCompactionResume?: () => ResumeAdmission | undefined }).captureCompactionResume?.();
+        pending = { ctx, summary: latestSummary(ctx), admission };
+        drain();
+      }
       return { content: [{ type: 'text', text: coalesced ? 'Compaction already queued.' : 'Compaction queued for idle; you can finish this step.' }], details: { status: 'queued', coalesced } };
     },
   });

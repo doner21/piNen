@@ -13,9 +13,12 @@ async function load(){
  if(typeof host.registerTerminalObserver==='function')return [await import(pathToFileURL(p.join(sdkRoot,'dist/index.js')).href),host];
  throw Error('Use the installed piNen SDK with the terminal overlay applied');
 }
-for(const scenario of ['scheduled-success-last-wake-job-watch-write', 'scheduled-success-last-wake-job-watch', 'available','provider-sse-before-settle','provider-sse-before-settle-follow-up','provider-sse-watchdog','provider-sse-twice','provider-sse-switch-route','provider-sse-idle-switch','provider-sse-after-refresh','provider-sse-exhausted','provider-sse-exhausted-manual-compact','provider-sse-exhausted-manual-compact-overdue','provider-sse-exhausted-manual-compact-overdue-ordinary','provider-sse-then-refresh','provider-sse-then-refresh-idle-rename','provider-sse-old-route','provider-sse-last-wake-in-turn-switch','late-settle-failure','retry-success','retry-abort','refresh-refused','refresh-refused-idle-switch','refresh-refused-legacy','refresh-refused-two-requests','refresh-refused-watchdog','refresh-refused-kickoff-rejected','refresh-refused-kickoff-rejected-overlap','refresh-refused-kickoff-rejected-checkin-rejected','refresh-refused-kickoff-rejected-checkin-rejected-overlap','refresh-refused-after-checkin','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-last-wake-compact-tool','scheduled-success-last-wake-then-refresh','scheduled-success-last-wake-after-checkin','scheduled-success-last-wake-idle-switch','scheduled-success-last-wake-idle-rename','scheduled-success-last-wake-follow-up','scheduled-success-last-wake-watchdog','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
- const jobWatchWrite=scenario.endsWith('-job-watch-write'), jobWatch=scenario.endsWith('-job-watch');
- const late=scenario==='late-settle-failure',sse=scenario.startsWith('provider-sse-'), retry=jobWatch||sse||scenario.startsWith('retry-');
+const jobWatchRegressions=['job-watch-busy-write','job-watch-busy-error','job-watch-compact-write'].map(s=>'scheduled-success-last-wake-'+s);
+for(const scenario of [...jobWatchRegressions, 'scheduled-success-last-wake-job-watch-write', 'scheduled-success-last-wake-job-watch', 'available','provider-sse-before-settle','provider-sse-before-settle-follow-up','provider-sse-watchdog','provider-sse-twice','provider-sse-switch-route','provider-sse-idle-switch','provider-sse-after-refresh','provider-sse-exhausted','provider-sse-exhausted-manual-compact','provider-sse-exhausted-manual-compact-overdue','provider-sse-exhausted-manual-compact-overdue-ordinary','provider-sse-then-refresh','provider-sse-then-refresh-idle-rename','provider-sse-old-route','provider-sse-last-wake-in-turn-switch','late-settle-failure','retry-success','retry-abort','refresh-refused','refresh-refused-idle-switch','refresh-refused-legacy','refresh-refused-two-requests','refresh-refused-watchdog','refresh-refused-kickoff-rejected','refresh-refused-kickoff-rejected-overlap','refresh-refused-kickoff-rejected-checkin-rejected','refresh-refused-kickoff-rejected-checkin-rejected-overlap','refresh-refused-after-checkin','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-last-wake-compact-tool','scheduled-success-last-wake-then-refresh','scheduled-success-last-wake-after-checkin','scheduled-success-last-wake-idle-switch','scheduled-success-last-wake-idle-rename','scheduled-success-last-wake-follow-up','scheduled-success-last-wake-watchdog','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
+ const jobWatchBusy=scenario.includes('-job-watch-busy-'), jobWatchError=scenario.endsWith('-job-watch-busy-error');
+ const jobWatchCompact=scenario.endsWith('-job-watch-compact-write'), jobWatchWrite=scenario.endsWith('-job-watch-write')||jobWatchBusy||jobWatchCompact;
+ const jobWatch=scenario.endsWith('-job-watch');
+ const late=scenario==='late-settle-failure',sse=scenario.startsWith('provider-sse-'), retry=jobWatch||jobWatchError||sse||scenario.startsWith('retry-');
  const switchRoute=scenario==='provider-sse-switch-route', afterRefresh=scenario==='provider-sse-after-refresh';
  const inTurnSwitch=scenario.endsWith('-in-turn-switch'), rejectedKickoff=scenario.includes('-kickoff-rejected'), overlap=scenario.endsWith('-overlap');
  const rejectedCheckin=scenario.includes('-checkin-rejected'), refreshAfter=scenario.endsWith('-after-checkin');
@@ -57,10 +60,10 @@ for(const scenario of ['scheduled-success-last-wake-job-watch-write', 'scheduled
  const grant=adapter.beforeLoad({entry,kind:'file',sha256,physical:{dev:String(stat.dev),ino:String(stat.ino)},dependencies:JSON.stringify({mode:'source',loader:pin,jiti:pin,aliases:[]})},{});
  const manager=sdk.SessionManager.create(root,p.join(root,'sessions'));
  if(!rejectedKickoff)manager.appendMessage({role:'user',content:[{type:'text',text:'fixture task'}],timestamp:Date.now()});
- if(toolCompact||manualCompact)manager.appendMessage({role:'user',content:[{type:'text',text:'fixture history '.repeat(200)}],timestamp:Date.now()});
+ if(toolCompact||manualCompact||jobWatchCompact)manager.appendMessage({role:'user',content:[{type:'text',text:'fixture history '.repeat(200)}],timestamp:Date.now()});
  const offline=await require('./fixture-terminal-sdk.cjs')(sdkRoot,manager,root,{
   initialTool:toolCompact?'agent_compact':inTurnSwitch?'switch_fixture_model':undefined,
-  ...(rejectedCheckin||followUp||jobWatchWrite?{tools:['write']}:{}),
+  ...(rejectedCheckin||followUp||jobWatchWrite?{tools:['write',...(jobWatchCompact?['agent_compact']:[])]}:{}),
   terminalFailures:scenario==='retry-success'?1:!success&&!late&&!refresh&&!inTurnSwitch?Infinity:0,
   stopReason:scenario==='retry-abort'?'aborted':'error', errorMessage:retry?'Codex SSE response headers timed out after 30000ms':undefined,
   ...(retry?{settingsManager:createWindowSettingsManager(sdk.SettingsManager,{cacheWarming:'off',compaction:{keepRecentTokens:1000}})}:{})});session=offline.session;
@@ -68,7 +71,7 @@ for(const scenario of ['scheduled-success-last-wake-job-watch-write', 'scheduled
  let summaries=0, continuation, startSummary, finishSummary;
  const summaryStarted=new Promise(resolve=>{startSummary=resolve;});
  const summaryHold=new Promise(resolve=>{finishSummary=resolve;});
- if(toolCompact||manualCompact){
+ if(toolCompact||manualCompact||jobWatchCompact){
   session.settingsManager.applyOverrides({compaction:{keepRecentTokens:100}});
   session._getSummarizationRequestAuth=async model=>({model,apiKey:'offline-fixture'});
   session._runDefaultCompaction=async()=>{
@@ -118,7 +121,7 @@ for(const scenario of ['scheduled-success-last-wake-job-watch-write', 'scheduled
   session._refreshToolRegistry();
  }
  const compactionTimers=new Map();
- if(toolCompact){
+ if(toolCompact||jobWatchCompact){
   const exports={}, input=fs.readFileSync(p.resolve(__dirname,'../context-awareness.ts'),'utf8');
   vm.runInNewContext(ts.transpileModule(input,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,{
    exports,require:id=>id==='@sinclair/typebox'?{Type:require(require.resolve('typebox',{paths:[sdkRoot]})).Type}:require(id),
@@ -129,7 +132,8 @@ for(const scenario of ['scheduled-success-last-wake-job-watch-write', 'scheduled
    sendUserMessage(text,options){return continuation=session.sendUserMessage(text,options);},
    sendMessage(message,options){return continuation=session.sendCustomMessage(message,options);},
   }),root,sdk.createEventBus(),sdk.createExtensionRuntime(),'<inline:compact-during-scheduled-wake>');
-  runner.extensions.push(ext,{path:'fixture-compaction-tool-admission',handlers:new Map([['tool_call',[e=>handlers.tool_call(e,ctx)]]]),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
+  runner.extensions.push(ext);
+  if(toolCompact)runner.extensions.push({path:'fixture-compaction-tool-admission',handlers:new Map([['tool_call',[e=>handlers.tool_call(e,ctx)]]]),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
   session._refreshToolRegistry();
   assert.ok(session.getActiveToolNames().includes('agent_compact'));
  }
@@ -389,7 +393,7 @@ for(const scenario of ['scheduled-success-last-wake-job-watch-write', 'scheduled
     assert.ok([...timers.values()].every(t=>t.ms>5000 || t.ms===250),'legacy five-second timer was replaced');
     assert.equal(captured.length,0);
    }
-   if(refreshAfter||jobWatch){
+   if(refreshAfter||jobWatch||jobWatchError){
     // The second admission needs scheduler and native readback on one clock.
     const offset=r.dueAt-wallNow();Date.now=()=>wallNow()+offset;
    }else clockShift=r.dueAt-Date.now()+(compactOverdue?5000:0);
@@ -521,7 +525,20 @@ for(const scenario of ['scheduled-success-last-wake-job-watch-write', 'scheduled
    if(jobWatchWrite){
     const blocked=p.join(root,'inspection-write.txt'), output=p.join(root,'job-watch-write.txt'), watched=p.join(root,'watched.txt');
     const passive='Passive Job Watch receipt during the inspection.';
-    let appended=false, guardedWrites=0;
+    let appended=false, guardedWrites=0, sentWhileStreaming=false, delivery, sends=0, deferredCompaction;
+    const runCompactionTimer=()=>{
+     assert.equal(compactionTimers.size,1);
+     const [[handle,resume]]=compactionTimers;compactionTimers.delete(handle);resume();
+    };
+    const polls=[];
+    const jobs=require('../job-watch/runtime.cjs').createRuntime({send(message,options){
+     sends++;
+     sentWhileStreaming=session.isStreaming;
+     if(jobWatchError)offline.failSubsequent();
+     else if(jobWatchCompact)offline.useToolOnce('agent_compact',{});
+     else offline.useToolOnce('write',{path:output,content:'Authorized Job Watch continuation'});
+     delivery=session.sendCustomMessage(message,options);
+    }},{schedule(fn){polls.push(fn);return fn;},cancel(){}});
     const ext={path:'fixture-job-watch-tool-admission',handlers:new Map([
      ['agent_before_settle',[async()=>{
       if(appended)return;
@@ -530,43 +547,79 @@ for(const scenario of ['scheduled-success-last-wake-job-watch-write', 'scheduled
       offline.useToolOnce('write',{path:blocked,content:'Inspection must not write'});
       return {continue:true};
      }]],
+     ['agent_settled',[()=>{
+      if(!jobWatchCompact || deferredCompaction!==undefined || !compactionTimers.size)return;
+      // The extension's earlier settle handler has already woken its timer,
+      // but SDK settlement is still in progress when this timer fires.
+      runCompactionTimer();
+      deferredCompaction=compactionTimers.size===1;
+     }]],
      ['tool_call',[e=>{
       if(e.input.path===blocked){
        assert.ok(manager.getBranch().some(row=>row.type==='custom_message' && row.content===passive));
        guardedWrites++;
+       if(jobWatchBusy){
+        assert.equal(session.isStreaming,true);
+        fs.writeFileSync(watched,'Fixture completed during inspection');
+        polls.shift()();
+       }
       }
       return handlers.tool_call(e,ctx);
      }]],
     ]),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()};
     runner.extensions.push(ext);
-    await session.sendUserMessage(captured[0],{deliverAs:'followUp'});
-    const inspection=manager.getBranch().findLast(e=>e.message?.role==='user');
-    const afterInspection=JSON.parse(fs.readFileSync(store,'utf8'));
-    assert.equal(afterInspection.schedules[r.id].deliveryEntryId,inspection.id);
-    assert.deepEqual(afterInspection.recovery.works,work);
-    assert.equal(guardedWrites,1);
-    assert.ok(!fs.existsSync(blocked));
-    assert.match(manager.getBranch().findLast(e=>e.message?.role==='toolResult').message.content[0].text,/Terminal check-in is read-only/);
-    assert.ok(!(await handlers.tool_call({toolName:'read',input:{}},ctx)));
-    assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true,'a passive receipt does not change admission after settlement');
-    const polls=[];let delivery,sends=0;
-    const jobs=require('../job-watch/runtime.cjs').createRuntime({send(message,options){sends++;delivery=session.sendCustomMessage(message,options);}},
-     {schedule(fn){polls.push(fn);return fn;},cancel(){}});
     jobs.attach(ctx);
+    if(jobWatchError)global.setTimeout=(fn,ms,...args)=>{
+     if([2000,4000,8000].includes(ms)){delays.push(ms);return realTimer(fn,0,...args);}
+     return realTimer(fn,ms,...args);
+    };
     try{
      const {details:{receiptId}}=jobs.watch(ctx,{file:{path:watched,state:'appears'},timeoutMinutes:1});
-     fs.writeFileSync(watched,'Fixture completed');
-     offline.useToolOnce('write',{path:output,content:'Authorized Job Watch continuation'});
-     polls.shift()();
+     await session.sendUserMessage(captured[0],{deliverAs:'followUp'});
+     const inspection=manager.getBranch().findLast(e=>e.message?.role==='user');
+     const afterInspection=JSON.parse(fs.readFileSync(store,'utf8'));
+     assert.equal(afterInspection.schedules[r.id].deliveryEntryId,inspection.id);
+     assert.deepEqual(afterInspection.recovery.works,work);
+     assert.equal(guardedWrites,1);
+     assert.ok(!fs.existsSync(blocked));
+     assert.match(manager.getBranch().find(e=>e.message?.role==='toolResult').message.content[0].text,/Terminal check-in is read-only/);
+     assert.ok(!(await handlers.tool_call({toolName:'read',input:{}},ctx)));
+     assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true,'a passive receipt does not change admission after settlement');
+     if(!jobWatchBusy)fs.writeFileSync(watched,'Fixture completed');
+     if(!sentWhileStreaming){
+      jobs.wake(ctx); // Real Job Watch wakes on agent_settled.
+      assert.equal(polls.length,1);polls.shift()();
+     }
      assert.ok(delivery,'the shipped runtime submitted its matched receipt');
      await delivery;
+     if(jobWatchCompact){
+      assert.equal(deferredCompaction,true,'compaction waits for SDK settlement');
+      offline.useToolOnce('write',{path:output,content:'Authorized Job Watch continuation'});
+      runCompactionTimer();
+      for(let tries=0;!continuation && tries<200;tries++)await require('node:timers/promises').setTimeout(10);
+      assert.ok(continuation,'agent_compact sent its continuation');
+      await continuation;
+      assert.equal(summaries,1);
+     }
      jobs.wake(ctx); // Like the runtime's agent_settled listener.
      assert.equal(polls.length,1);polls.shift()();
      assert.equal(polls.length,0,'delivery reconciliation does not re-arm the completed watch');
      const branch=sdk.SessionManager.open(session.sessionFile,p.join(root,'sessions'),root).getBranch();
-     const result=branch.findLast(e=>e.message?.role==='toolResult').message;
-     assert.ok(fs.existsSync(output),`separate Job Watch write should run: ${result.content[0].text}`);
-     assert.equal(fs.readFileSync(output,'utf8'),'Authorized Job Watch continuation');
+     if(!jobWatchError){
+      const result=branch.findLast(e=>e.message?.role==='toolResult').message;
+      assert.ok(fs.existsSync(output),`Job Watch write should run: ${result.content[0].text}`);
+      assert.equal(fs.readFileSync(output,'utf8'),'Authorized Job Watch continuation');
+      assert.equal(branch.flatMap(e=>e.message?.content??[]).filter(c=>c.type==='toolCall'&&c.arguments.path===output).length,1);
+     }
+     if(jobWatchCompact){
+      const resumes=branch.filter(e=>e.customType==='context-awareness-compaction-resume');
+      assert.equal(resumes.length,1);assert.equal(branch.filter(e=>e.type==='compaction').length,1);
+      const forged=p.join(root,'unmarked-resume-write.txt');
+      offline.useToolOnce('write',{path:forged,content:'A matching message type is not authority'});
+      await session.sendCustomMessage({customType:resumes[0].customType,content:resumes[0].content,display:true},{triggerTurn:true,deliverAs:'followUp'});
+      assert.ok(!fs.existsSync(forged));
+      assert.match(manager.getBranch().findLast(e=>e.message?.role==='toolResult').message.content[0].text,/Terminal check-in is read-only/);
+     }
      assert.deepEqual(branch.filter(e=>e.message?.role==='user').slice(-2).map(e=>e.message.content[0].text),[prompt,captured[0]]);
      assert.equal(branch.filter(e=>e.type==='custom_message'&&e.details?.receiptId===receiptId).length,1);
      assert.equal(branch.filter(e=>e.type==='custom_message'&&e.content===passive).length,1);
@@ -575,9 +628,19 @@ for(const scenario of ['scheduled-success-last-wake-job-watch-write', 'scheduled
      const after=JSON.parse(fs.readFileSync(store,'utf8'));
      const priorWork=Object.values(work)[0], currentWork=Object.values(after.recovery.works)[0];
      for(const field of ['workId','anchor','nextTask','consumed','state'])assert.equal(currentWork[field],priorWork[field],field);
-     assert.equal(session.isIdle,true);assert.equal(captured.length,1);assert.equal(submits,1);assert.equal(logs.length,1);
+     const pending=Object.values(after.schedules).filter(s=>s.status==='pending');
+     if(jobWatchError){
+      assert.deepEqual(delays,[2000,4000,8000]);
+      assert.equal(pending.length,1,'failed receipt turn needs a durable wake for the still-active work');
+      const [next]=pending;
+      assert.equal(next.kind,'settle-inspection-v1');
+      assert.deepEqual(await S.readTerminalCoverage(owner,session,next.incident.run),{status:'verified',id:next.id,dueAt:next.dueAt});
+      assert.deepEqual(logs.map(({reason,status})=>[reason,status]),[['uncovered-work','durable'],['provider-error','durable']]);
+     }else assert.ok(!pending.some(s=>s.kind==='settle-inspection-v1'),'successful continuation does not trigger terminal recovery');
+     assert.equal(sentWhileStreaming,false,'a matched receipt starts its own run only after the inspection');
+     assert.equal(session.isIdle,true);assert.equal(captured.length,1);assert.equal(submits,jobWatchError?2:1);assert.equal(logs.length,submits);
      assert.equal(fallback.length+notices.length,0);
-    }finally{jobs.stop();}
+    }finally{jobs.stop();global.setTimeout=realTimer;}
     return;
    }
    await session.sendUserMessage(captured[0],{deliverAs:'followUp'});

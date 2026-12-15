@@ -156,7 +156,7 @@ function createRuntime(api, ports = {}) {
   function attach(ctx) {
     stop();
     const state = { ctx, selection: selection(ctx), closed: false, pending: new Map(), waiting: new Set(),
-      sentAny: false, inflight: null, timer: undefined };
+      inflight: null, timer: undefined };
     scope = state;
     const disk = namespace(state);
     if (!disk) return;
@@ -231,18 +231,22 @@ function createRuntime(api, ports = {}) {
     if (scope && ctx.mode === 'tui' && selection(ctx) === scope.selection) arm(scope, true);
   }
 
+  function readyToDeliver(ctx) {
+    return ctx.isIdle() && !ctx.hasPendingMessages?.();
+  }
+
   function arm(state, transcriptChanged = false) {
     if (state.closed || state.paused || state.timer !== undefined || state.pending.size === 0) return;
     const allCompleted = [...state.pending.values()].every(x => x.record.result);
-    // No idle polling of a queued message that might never enter the transcript.
-    // Pi message/settle events wake the delivery path; active watches poll only
-    // until they have a persisted result. Headless sessions never inject.
-    if (allCompleted && (state.ctx.mode !== 'tui' || (!transcriptChanged &&
-        (state.inflight || (state.sentAny && !state.ctx.isIdle()))))) return;
+    // A persisted but unsent result waits for idle (including after standalone
+    // compaction). Once submitted, only transcript changes can confirm it.
+    if (allCompleted && (state.ctx.mode !== 'tui' || (state.inflight && !transcriptChanged))) return;
     state.timer = io.schedule(() => {
       state.timer = undefined;
       if (state.closed || selection(state.ctx) !== state.selection) return;
-      try { pump(state); }
+      try {
+        if (!allCompleted || state.inflight || readyToDeliver(state.ctx)) pump(state);
+      }
       catch {
         state.paused = true;
         api.warn?.(state.ctx, 'Job Watch paused after a state or delivery error. Reopen the same session to reconcile.');
@@ -268,12 +272,13 @@ function createRuntime(api, ports = {}) {
       local.record = record;
     }
     if (state.inflight && seen.has(state.inflight)) state.inflight = null;
-    if (state.ctx.mode !== 'tui' || state.inflight || (state.sentAny && !state.ctx.isIdle())) return;
+    // Even the first receipt must start separately, not be pulled into the
+    // streaming turn where it could inherit a read-only check-in's guard.
+    if (state.ctx.mode !== 'tui' || state.inflight || !readyToDeliver(state.ctx)) return;
     const next = [...state.pending.values()].find(x => x.record.result)?.record;
     if (!next) return;
     const { short, details } = payload(next, next.result, findJob, io);
     state.inflight = next.id; // A void return is not an acknowledgement.
-    state.sentAny = true;
     api.send({ customType: CUSTOM_TYPE, content: `Report this Job Watch result to the user.\n${short}`, display: true, details },
       { triggerTurn: true, deliverAs: 'followUp' });
   }

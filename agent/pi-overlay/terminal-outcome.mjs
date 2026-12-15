@@ -17,13 +17,52 @@ export function retireTerminalObservation(session) {
  terminalOwners.delete(session);
  row.onDispose?.();
 }
-// Tool admission may ignore a historical inspection only during the separate
-// run that the SDK actually started with a Job Watch receipt.
+const compactionResumeType = 'context-awareness-compaction-resume';
+// Only a live independent Job Watch run can reserve one in-memory continuation.
+// Capture at the tool call, not from the custom type or a persisted entry.
+export function captureTerminalCompactionResume(session) {
+ const row=terminalOwners.get(session), active=row?.active;
+ if(!active?.directJobWatch || !active.jobWatchAfter || !session._isAgentRunActive || row.resume) return;
+ if(!startedJobWatchAfter(session,active.jobWatchAfter)) return;
+ const resume={origin:active,model:session.model,thinking:session.thinkingLevel}; row.resume=resume;
+ return {
+  status:()=>{
+   if(terminalOwners.get(session)!==row || row.resume!==resume || !sameSession(session,active)) return 'stale';
+   if(row.active===active) return 'settling';
+   return canResume(session,row,resume) ? 'ready' : 'stale';
+  },
+  bind:message=>{
+   if(row.resume!==resume || resume.message || resume.input || message?.customType!==compactionResumeType || !canResume(session,row,resume)) return false;
+   resume.message=message;
+   return true;
+  },
+ };
+}
+function canResume(session,row,resume) {
+ const {origin,model,thinking}=resume;
+ if(terminalOwners.get(session)!==row || row.active || !origin.settledLeaf || session.isIdle!==true ||
+    session._isEmittingAgentSettled || session.agent.hasQueuedMessages() ||
+    !sameSession(session,origin) || session.model!==model || session.thinkingLevel!==thinking) return false;
+ const branch=origin.manager.getBranch(), at=branch.findIndex(e=>e.id===origin.settledLeaf);
+ // Compaction may append a summary but must not cross new input or a fork.
+ return at>=0 && branch.slice(at+1).every(e=>e.type==='compaction');
+}
+export function linkTerminalCompactionResume(session,message,appMessage) {
+ const resume=terminalOwners.get(session)?.resume;
+ if(resume?.message && resume.message===message && appMessage.customType===compactionResumeType) {
+  resume.message=undefined;
+  resume.input=appMessage;
+ }
+}
+function sameSession(session,{manager,runner,generation,id,file}) {
+ return session.sessionManager===manager && session.extensionRunner===runner && runner.participationGeneration===generation &&
+  session.sessionId===id && session.sessionFile===file;
+}
+// Tool admission may ignore a historical inspection only for an independent
+// Job Watch run or its one admitted compaction continuation.
 export function startedJobWatchAfter(session, userEntryId) {
  const active=terminalOwners.get(session)?.active;
- return active?.jobWatchAfter === userEntryId && typeof userEntryId === 'string' &&
-  active.manager === session.sessionManager && active.runner === session.extensionRunner &&
-  active.generation === active.runner.participationGeneration &&
+ return active?.jobWatchAfter === userEntryId && typeof userEntryId === 'string' && sameSession(session,active) &&
   (session._isAgentRunActive || session._isEmittingAgentSettled);
 }
 export function beginTerminalObservation(session, messages) {
@@ -42,20 +81,26 @@ export function beginTerminalObservation(session, messages) {
  const scheduled=typeof text==='string' && text.startsWith('[Agent Scheduler Wake-Up]\\nSchedule: #sched-') && Number.isSafeInteger(input.timestamp);
  const inputTime=input?.timestamp;
  const run=terminalRunId();
- const jobWatchAfter=startedByCustomMessage && messages.customType==='job-watch-completion'
-  ? manager.getBranch().findLast(e=>e.type==='message' && e.message.role==='user')?.id : undefined;
- const active={jobWatchAfter,manager,runner,generation}; row.active=active;
+ const directJobWatch=startedByCustomMessage && messages.customType==='job-watch-completion';
+ const resume=row.resume;
+ // The very next run consumes the reservation. Neither a passive message nor
+ // a fresh message with the same type can inherit the originating admission.
+ const resumed=resume?.input && resume.input===messages && canResume(session,row,resume);
+ row.resume=undefined;
+ const jobWatchAfter=directJobWatch ? manager.getBranch().findLast(e=>e.type==='message' && e.message.role==='user')?.id
+  : resumed ? resume.origin.jobWatchAfter : undefined;
+ const active={directJobWatch,jobWatchAfter,manager,runner,generation,id,file}; row.active=active;
  // A tool can switch routes within this same run. Fence settlement against
  // the final route, not the route before the tool executed.
  return async (reason, model, thinking)=>{
   if(row.active!==active || terminalOwners.get(session)!==row) return;
   row.active=undefined;
   if (!['provider-error','settle-error','uncovered-work'].includes(reason) || !file || !id || session._agentRunAbortRequested ||
-    session.extensionRunner!==runner || session.sessionManager!==manager || runner.participationGeneration!==generation ||
-    session.sessionId!==id || session.sessionFile!==file || session.model!==model || session.thinkingLevel!==thinking || session.agent.hasQueuedMessages()) return;
+    !sameSession(session,active) || session.model!==model || session.thinkingLevel!==thinking || session.agent.hasQueuedMessages()) return;
   const branch=manager.getBranch(), at=anchor?branch.findIndex(e=>e.id===anchor):-1;
   if(anchor && at<0) return;
   if(reason==='uncovered-work') {
+   if(row.resume?.origin===active) active.settledLeaf=manager.getLeafId();
    if(!scheduled) return;
    const entered=branch.slice(at+1).filter(e=>e.type==='message' && e.message.role==='user');
    if(entered.length!==1) return;
@@ -88,7 +133,12 @@ export function withRunnerSettle(source){
         if (settleFailures.length) throw new AggregateError(settleFailures, 'Extension settle handlers failed', {cause:settleFailures[0]});
 `+source.slice(end);
  result=once(result,'async emitInput(text, images, source, streamingBehavior)', 'async emitInput(text, images, source, streamingBehavior, onPreflightDone)');
- return once(result,'                        streamingBehavior,\n', '                        streamingBehavior,\n                        onPreflightDone,\n');
+ result=once(result,'                        streamingBehavior,\n', '                        streamingBehavior,\n                        onPreflightDone,\n');
+ return once(result,'            compact: (options) => {', `            captureCompactionResume: () => {
+                runner.assertActive();
+                return runner.captureCompactionResumeFn?.();
+            },
+            compact: (options) => {`);
 }
 export function withTerminalRun(source){
  let src=withSettleCleanup(source);
@@ -110,6 +160,10 @@ export function withTerminalRun(source){
             preflightObservers.clear();
         }
         if (messages) await this._runAgentPrompt(messages);`);
+ src=once(src,'        runner.bindCore({','        runner.captureCompactionResumeFn = () => captureTerminalCompactionResume(this);\n        runner.bindCore({');
+ src=once(src,'        else if (options?.triggerTurn) {\n            if (this._isEmittingAgentSettled) {', `        else if (options?.triggerTurn) {
+            linkTerminalCompactionResume(this, message, appMessage);
+            if (this._isEmittingAgentSettled) {`);
  const disposeGuard='    dispose() {\n        if (this._cooperativeReplacement?.ownedDelivery(this))\n            throw new Error("Cooperative replacement owns disposal");';
  src=once(src,disposeGuard,disposeGuard+'\n        try { retireTerminalObservation(this); } catch {}');
  src=once(src,'    async _runAgentPrompt(messages) {','    async _runAgentPrompt(messages) {\n        let report; try { report = beginTerminalObservation(this, messages); } catch {}\n        let disposition, failed = false, beforeSettle = false, original;');
@@ -133,5 +187,5 @@ export function withTerminalRun(source){
         if(failures.length) throw new AggregateError(failures,'Agent run and cleanup failed',{cause:failures[0]});
     }
 `+src.slice(end);
- return `import {beginTerminalObservation,retireTerminalObservation} from './host-work.js';\n`+src;
+ return `import {beginTerminalObservation,retireTerminalObservation,captureTerminalCompactionResume,linkTerminalCompactionResume} from './host-work.js';\n`+src;
 }
