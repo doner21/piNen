@@ -22,13 +22,23 @@ function validateRoot(root, targetPolicy = policy) {
     || (rel === 'package.json' && pkg.exports?.['.']?.import !== './dist/index.js')) throw refused();
    versionDrift ||= version !== '0.87.1';
   }
+  // Each override map defines ONE complete previous profile over the current
+  // defaults. A target has to match the same profile at every path.
+  let profiles = [{}, ...Object.values(targetPolicy.previousProfiles)];
   for (const [rel, expected] of Object.entries({ ...targetPolicy.targets, ...targetPolicy.diagnosticTargets, ...targetPolicy.unchangedTargets })) {
    const file = physical(path.join(root,rel)), st = fs.lstatSync(file);
-   if (!st.isFile() || st.nlink !== 1 || hash(fs.readFileSync(file)) !== expected) throw refused();
+   if (!st.isFile() || st.nlink !== 1) throw refused();
+   const actual = hash(fs.readFileSync(file));
+   profiles = profiles.filter(profile => actual === (Object.hasOwn(profile, rel) ? profile[rel] : expected));
+   if (profiles.length === 0) throw refused();
   }
   for (const dir of ['dist/shared-login','node_modules/@earendil-works/pi-ai/dist/shared-login']) for (const name of ['client.mjs','protocol.mjs','private-state.mjs','selector.cjs','presentation.cjs']) {
    const file = physical(path.join(root,dir,name)), st = fs.lstatSync(file);
-   if (!st.isFile() || st.nlink !== 1 || hash(fs.readFileSync(file)) !== hash(fs.readFileSync(path.join(__dirname,name)))) throw refused();
+   if (!st.isFile() || st.nlink !== 1) throw refused();
+   // Installed bytes are exact-pinned above; allow only line-ending
+   // differences between the reviewed helper and the local Git checkout.
+   const text = file => fs.readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
+   if (text(file) !== text(path.join(__dirname,name))) throw refused();
   }
   // Emit only after every integrity check; a diagnostic sink cannot revoke
   // admission. No package values/paths, and no cache across validation calls.
@@ -52,23 +62,26 @@ function validateFreshWindowTarget(entry) {
   const targetPolicy = JSON.parse(fs.readFileSync(file, 'utf8'));
   // Publication may update hashes or ADD pins, never remove captured pins.
   // An empty/partial record must not admit a target.
-  const sameKeys = (value, expected) => {
-   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-   const actual = Object.keys(value).sort(), wanted = Object.keys(expected).sort();
-   return actual.length === wanted.length && actual.every((key, index) => key === wanted[index]);
-  };
+  const record = value => value && typeof value === 'object' && !Array.isArray(value);
+  const pin = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  const includesKeys = (value, expected) => record(value) && Object.keys(expected).every(key => Object.hasOwn(value, key));
+  const sameKeys = (value, expected) => includesKeys(value, expected) && Object.keys(value).length === Object.keys(expected).length;
   if (!sameKeys(targetPolicy, policy)) throw refused();
   const seen = new Set();
   for (const group of ['targets', 'diagnosticTargets', 'unchangedTargets']) {
    const pins = targetPolicy[group];
-   if (!pins || typeof pins !== 'object' || Array.isArray(pins)
-    || Object.keys(policy[group]).some(rel => !Object.hasOwn(pins, rel))) throw refused();
+   if (!includesKeys(pins, policy[group])) throw refused();
    for (const [rel, value] of Object.entries(pins)) {
     if (!/^[A-Za-z0-9@_.-]+(?:\/[A-Za-z0-9@_.-]+)*$/.test(rel)
      || rel.split('/').some(part => part === '.' || part === '..') || seen.has(rel)
-     || typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) throw refused();
+     || !pin(value)) throw refused();
     seen.add(rel);
    }
+  }
+  if (!sameKeys(targetPolicy.previousProfiles, policy.previousProfiles)) throw refused();
+  for (const [name, overrides] of Object.entries(targetPolicy.previousProfiles)) {
+   if (!includesKeys(overrides, policy.previousProfiles[name]) || Object.entries(overrides).some(([rel, value]) =>
+    !Object.hasOwn(targetPolicy.targets, rel) || !pin(value))) throw refused();
   }
   return validateRoot(sdkRoot(physical(entry), 'cli'), targetPolicy);
  } catch { throw refused(); }

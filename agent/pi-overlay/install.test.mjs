@@ -7,14 +7,28 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { run, assertStockVersion } from './install.mjs';
+import { bundle, rawFd, hiddenFd, overlayFiles as files, writePreviousOverlay } from './test-fixtures.mjs';
 
 const stock = assertStockVersion(process.env.PI_STOCK_ROOT || fileURLToPath(new URL('../runtime-package/node_modules/@earendil-works/pi-coding-agent/', import.meta.url)));
-const files = ['manifest.json', 'manifest-tui.json'].flatMap(file => JSON.parse(fs.readFileSync(new URL(file, import.meta.url))).files);
 const packageFiles = ['package.json', 'node_modules/@earendil-works/pi-ai/package.json', 'node_modules/@earendil-works/pi-tui/package.json'];
 const mirror = 'node_modules/@earendil-works/pi-ai/dist/shared-login/client.mjs';
-const bundle = 'dist/bundle/chunks/chunk-OJP47DM6.js';
-const rawFd = 'spawn(fdPath,args,{stdio:["ignore","pipe","pipe"]})';
-const hiddenFd = 'spawn(fdPath,args,{stdio:["ignore","pipe","pipe"],windowsHide:true})';
+const installer = fileURLToPath(new URL('./install.mjs', import.meta.url));
+const backup = '.pinen-overlay-0.87.1/backup';
+function cli(root, action, preload) {
+  const result = spawnSync(process.execPath, [...(preload ? ['--require', preload] : []), installer, action, root], {
+    windowsHide: true, encoding: 'utf8', timeout: 60000,
+  });
+  assert.ifError(result.error);
+  return result;
+}
+function accept(result, message) {
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, message);
+}
+function refuse(result, message) {
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, message);
+}
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(fs.realpathSync.native(tmpdir()), 'Pi overlay test '));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -57,6 +71,94 @@ test('install path: real terminal observer and final recovery runtime pins, with
   const host=await import(pathToFileURL(path.join(root,'dist/core/host-work.js')));
   const session={};const off=host.registerTerminalObserver(session,()=>{});off();
   assert.match(await run('verify',root),/Verified/);await run('undo',root);assert.match(await run('check',root),/Stock Pi/);
+});
+
+const stockHash = value => createHash('sha256').update(value).digest('hex');
+function hashes(root) {
+  return files.map(({ file }) => fs.existsSync(path.join(root, file)) ? stockHash(fs.readFileSync(path.join(root, file))) : null);
+}
+function stubFetch(root, body) {
+  const preload = path.join(root, 'fetch-fixture.cjs');
+  fs.writeFileSync(preload, `const fetch = globalThis.fetch; globalThis.fetch = async (url, options) => { ${body} };`);
+  return preload;
+}
+for (const hideAutocomplete of [false, true]) test(`CLI recovers exact hand patch, hidden autocomplete=${hideAutocomplete}`, t => {
+  const root = fixture(t);
+  writePreviousOverlay(root, { hideAutocomplete });
+  const pre = hashes(root);
+  const noFetch = stubFetch(root, `process.exit(23)`);
+  accept(cli(root, 'check', noFetch), /Previous overlay verified.*originals recovery needed/);
+  refuse(cli(root, 'undo', noFetch), /Missing or mismatched original-code receipt/);
+  assert.deepEqual(hashes(root), pre);
+  assert.ok(!fs.existsSync(path.join(root, backup)));
+  assert.ok(!fs.readdirSync(root).some(x => x.startsWith('.pinen') || x.endsWith('.lock')));
+  accept(cli(root, 'apply'), /Applied and verified 94 overlay files/);
+  const receipt = path.join(root, backup);
+  const entries = fs.readdirSync(receipt).sort();
+  assert.deepEqual(entries, ['manifest.sha256', ...files.flatMap(({ before }, i) => before === null ? [] : [`${i}.original`])].sort());
+  for (const [n, { before }] of files.entries()) {
+    if (before !== null) assert.equal(stockHash(fs.readFileSync(path.join(receipt, `${n}.original`))), before);
+  }
+  accept(cli(root, 'verify', noFetch), /Verified 94/);
+  accept(cli(root, 'apply', noFetch), /already applied/);
+  accept(cli(root, 'undo', noFetch), /all stock hashes/);
+  assert.deepEqual(hashes(root), files.map(row => row.before));
+});
+
+test('CLI refuses a bad npm download without changing files or publishing a receipt', t => {
+  const root = fixture(t);
+  writePreviousOverlay(root);
+  const pre = hashes(root);
+  for (const [body, error] of [
+    ['return new Response(null, { status: 503 })', /Could not download pinned npm archive/],
+    ['return new Response(Buffer.alloc(7329151))', /Pinned npm archive integrity mismatch/],
+  ]) {
+    refuse(cli(root, 'apply', stubFetch(root, body)), error);
+    assert.deepEqual(hashes(root), pre);
+    assert.ok(!fs.readdirSync(root).some(x => x.startsWith('.pinen') || x.endsWith('.lock')));
+  }
+});
+
+test('CLI refuses mixed known postimages or a partial backup without fetching or changing files', async t => {
+  const root = fixture(t), current = fixture(t);
+  writePreviousOverlay(root);
+  await run('apply', current);
+  const rel = 'dist/core/host-work.js', file = path.join(root, rel);
+  const old = fs.readFileSync(file), noFetch = stubFetch(root, 'process.exit(23)');
+  fs.copyFileSync(path.join(current, rel), file);
+  const mixed = hashes(root);
+  for (const action of ['check', 'apply']) refuse(cli(root, action, noFetch), /Missing or mismatched original-code receipt/);
+  assert.deepEqual(hashes(root), mixed);
+  assert.ok(!fs.existsSync(path.join(root, backup)));
+  fs.writeFileSync(file, old);
+  const pre = hashes(root), partial = path.join(root, backup);
+  fs.mkdirSync(partial, { recursive: true });
+  fs.copyFileSync(path.join(current, backup, '0.original'), path.join(partial, '0.original'));
+  for (const action of ['check', 'apply']) refuse(cli(root, action, noFetch), /Missing or mismatched original-code receipt/);
+  assert.deepEqual(hashes(root), pre);
+  assert.deepEqual(fs.readdirSync(partial), ['0.original']);
+});
+
+test('recovery rechecks the exact target bytes and backup absence after downloading', t => {
+  for (const changed of ['target', 'backup']) {
+    const root = fixture(t);
+    writePreviousOverlay(root);
+    const target = path.join(root, bundle), receipt = path.join(root, backup);
+    const oldChunk = fs.readFileSync(target, 'utf8');
+    const newChunk = oldChunk.replace(rawFd, hiddenFd);
+    const mutation = changed === 'target'
+      ? `const file=${JSON.stringify(target)}; fs.writeFileSync(file, fs.readFileSync(file,'utf8').replace(${JSON.stringify(rawFd)}, ${JSON.stringify(hiddenFd)}));`
+      : `fs.mkdirSync(${JSON.stringify(receipt)}, {recursive:true});`;
+    const pre = hashes(root);
+    const preload = stubFetch(root, `const fs=require('node:fs'); if (url.includes('/pi-tui/-/')) { ${mutation} } return fetch(url, options);`);
+    refuse(cli(root, 'apply', preload), changed === 'target' ? /Target changed before writing/ : /Original-code backup appeared before publication/);
+    if (changed === 'target') {
+      assert.equal(fs.readFileSync(target, 'utf8'), newChunk);
+      fs.writeFileSync(target, oldChunk);
+      assert.ok(!fs.existsSync(receipt));
+    } else assert.deepEqual(fs.readdirSync(receipt), []);
+    assert.deepEqual(hashes(root), pre);
+  }
 });
 
 test('previous installer bytes upgrade only the CLI chunk and retain exact stock undo', async t => {
