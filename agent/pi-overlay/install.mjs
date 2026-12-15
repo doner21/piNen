@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 
 import {withTerminalRun, withTerminalHost, withRunnerSettle} from './terminal-outcome.mjs';
 import { refreshTransforms } from './refresh.mjs';
@@ -10,6 +11,13 @@ const terminalTransforms = new Map([['dist/core/agent-session.js',withTerminalRu
 const pkg = '@earendil-works/pi-coding-agent', ver = '0.87.1';
 const aiPrefix = 'node_modules/@earendil-works/pi-ai/';
 const tuiPrefix = 'node_modules/@earendil-works/pi-tui/';
+// Public 0.87.1 tarballs. The Pi pin is also in runtime-package/package-lock.json;
+// pin the two shrinkwrapped dependencies independently of registry metadata.
+const archives = [
+  ['', 'pi-coding-agent', 7329151, 'm8ArJUtVcQMSe1lLE/Ei7vX/JV7O39sWmWBsXV2NOU70F0qCp8GubA24pT3LnwTmM6LL2xV80/h6sQg85n69ew=='],
+  [aiPrefix, 'pi-ai', 838330, 'X/3PfQBnnoeVdO9Cv8zHghUMglzlgNZYGNzoPnbRoGnHl3Rw3TlA2UKSUB7BRHUOxMryHXYa8dnjWZlbRheDZA=='],
+  [tuiPrefix, 'pi-tui', 593797, 'YEH2vRyOeiO7hhN6j6AE6YwKSq2Kz2f3XR8bj1TbR+aGE/JsnY1hLPMI2pvaZfRM1n9Y00tejxFQ4zbzvF7nkQ=='],
+];
 // Known extended overlay preimages; rebuild from the authenticated stock originals.
 const priorTerminal = {
   'dist/core/agent-session.js': ['32ae1b90f72daae11ebcfd57320005702ada38f1c42ee4c1de5646ed556291e9', '3820629f29f99dd12ef0807b91e4f6a4ec57ad345e0ccc4f0e2ae2433c4e092f', 'c01eaf4e415411886ab58fb6235687f6e99eda53e4b04fa66e1fe6146ead3ac4'],
@@ -175,8 +183,9 @@ export function buildRefreshPins(packageRoot) {
     return [file, sha(transform(postimage(entry, bytes(root, file)).toString('utf8')))];
   }));
 }
+function previousDigest(entry) { return entry.previous ?? entry.refreshBase ?? entry.after; }
 function postimage(entry, base) {
-  const { file, before, after, spans, added } = entry;
+  const { file, before, spans, added } = entry;
   if ((base === null ? null : sha(base)) !== before) fail(`Stock hash mismatch: ${file}`);
   const transform = entry.previous || entry.refreshBase;
   if (before === null) return transform ? upgradeImage(entry,Buffer.from(added)) : Buffer.from(added);
@@ -188,8 +197,68 @@ function postimage(entry, base) {
     cursor = at + remove;
   }
   const result = Buffer.from(out + lines.slice(cursor).join(''));
-  if (sha(result) !== (entry.previous ?? entry.refreshBase ?? after)) fail(`Patched hash mismatch: ${file}`);
+  if (sha(result) !== previousDigest(entry)) fail(`Patched hash mismatch: ${file}`);
   return transform ? upgradeImage(entry, result) : result;
+}
+async function fetchArchive(name, size, integrity) {
+  const archive = Buffer.alloc(size);
+  let used = 0;
+  try {
+    const response = await fetch(`https://registry.npmjs.org/@earendil-works/${name}/-/${name}-${ver}.tgz`, {
+      redirect: 'error', signal: AbortSignal.timeout(15000),
+    });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      fail('Download unavailable');
+    }
+    for await (const chunk of response.body) {
+      if (used + chunk.length > size) fail('Archive exceeded pinned size');
+      archive.set(chunk, used);
+      used += chunk.length;
+    }
+  } catch {
+    fail(`Could not download pinned npm archive: ${name}@${ver}`);
+  }
+  if (used !== size || createHash('sha512').update(archive).digest('base64') !== integrity) fail(`Pinned npm archive integrity mismatch: ${name}@${ver}`);
+  return archive;
+}
+
+// Read only literal regular members of the authenticated npm ustar archive.
+// Never extract archive paths, follow links, invoke npm, or use its cache.
+function recoverMembers(archive, wanted) {
+  const tar = gunzipSync(archive, { maxOutputLength: 32 * 1024 * 1024 });
+  const found = new Map();
+  const field = (start, end) => tar.toString('utf8', start, end).split('\0', 1)[0];
+  for (let i = 0; i + 512 <= tar.length && tar[i] !== 0;) {
+    const size = field(i + 124, i + 136).trim();
+    if (field(i + 257, i + 263) !== 'ustar' || tar[i + 156] !== 48 || !/^[0-7]+$/.test(size)) fail('Unexpected pinned npm archive member');
+    const length = Number.parseInt(size, 8);
+    const start = i + 512;
+    const next = start + Math.ceil(length / 512) * 512;
+    if (next > tar.length) fail('Truncated pinned npm archive');
+    const prefix = field(i + 345, i + 500);
+    const name = (prefix ? `${prefix}/` : '') + field(i, i + 100);
+    if (wanted.has(name)) {
+      if (found.has(name)) fail(`Duplicate pinned npm archive member: ${name}`);
+      found.set(name, Buffer.from(tar.subarray(start, start + length)));
+    }
+    i = next;
+  }
+  return found;
+}
+async function recoverOriginals(files) {
+  const stock = new Map();
+  for (const [prefix, name, size, integrity] of archives) {
+    const wanted = new Map(files.filter(({ file }) => prefix ? file.startsWith(prefix) : file.startsWith('dist/'))
+      .map(({ file, before }) => [`package/${file.slice(prefix.length)}`, { file, before }]));
+    const members = recoverMembers(await fetchArchive(name, size, integrity), wanted);
+    for (const [member, { file, before }] of wanted) {
+      const value = members.get(member) ?? null;
+      if ((value === null ? null : sha(value)) !== before) fail(`Stock archive hash mismatch: ${file}`);
+      stock.set(file, value);
+    }
+  }
+  return files.map(({ file }) => stock.get(file));
 }
 function snapshot(root, files) {
   return files.map(entry => {
@@ -226,6 +295,17 @@ function restoreRows(root, plan, digest) {
     return pre;
   });
 }
+const backupDirectory = `${storage}/backup`;
+function publishBackup(root, keep, originals, digest) {
+  const temp = locate(root, `${storage}/staging-${randomUUID()}`, 'directory');
+  fs.mkdirSync(temp);
+  try {
+    for (const [n, value] of originals.entries()) if (value !== null) saveNew(path.join(temp, `${n}.original`), value);
+    saveNew(path.join(temp, 'manifest.sha256'), digest);
+    if (read(keep)) fail('Original-code backup appeared before publication');
+    fs.renameSync(temp, keep);
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+}
 export async function run(action, packageRoot) {
   const root = assertStockVersion(packageRoot);
   const { files, digest } = loadManifest();
@@ -233,51 +313,49 @@ export async function run(action, packageRoot) {
   const have = state => plan.every(row => row.state === state);
   const original = have('stock'), applied = have('patched');
   const upgrade = !applied && plan.every(row => row.state === 'previous' || row.state === 'patched');
-  const rebuild = plan.some(row => row.entry.refreshPrevious?.includes(row.digest)) ? restoreRows(root, plan, digest) : undefined;
-  const nextImage = ({ entry, value, state, digest }, n) => state === 'stock' ? postimage(entry, value)
-    : state !== 'previous' ? value : entry.refreshPrevious?.includes(digest) ? postimage(entry, rebuild[n]) : upgradeImage(entry, value);
   if (action === 'verify') { if (!applied) fail('Overlay is not fully applied'); return 'Verified 94 overlay files (including pi-ai mirrors and pi-tui)'; }
-  if (action === 'check') {
-    if (!original && !applied && !upgrade) fail('Mixed state: inspect or undo before applying');
-    if (original) for (const { entry, value } of plan) postimage(entry, value);
-    if (upgrade) {
-      plan.forEach(nextImage);
-      return 'Previous overlay verified; pinned overlay update available';
-    }
-    return original ? 'Stock Pi 0.87.1 verified; all 94 postimages build' : 'All 94 overlay files already applied';
-  }
-  if (action !== 'apply' && action !== 'undo') fail('Expected check, apply, verify or undo');
-  if (action === 'apply' && applied) return 'All 94 overlay files already applied';
-  if (action === 'undo' && original) return 'All 94 targets are stock';
-  if (action === 'apply' && !original && !upgrade) fail('Mixed state: inspect or undo before applying');
-  const to = action === 'apply' ? plan.map(nextImage) : restoreRows(root, plan, digest);
+  if (!['check', 'apply', 'undo'].includes(action)) fail('Expected check, apply, verify or undo');
+  if (applied && action !== 'undo') return 'All 94 overlay files already applied';
+  if (original && action === 'undo') return 'All 94 targets are stock';
+  if (action !== 'undo' && !original && !upgrade) fail('Mixed state: inspect or undo before applying');
+
+  const keep = locate(root, backupDirectory, 'directory');
+  const hasBackup = Boolean(read(keep));
+  // The only receiptless upgrade sources are the original 94 postimages,
+  // with or without the separately shipped bundled autocomplete fix.
+  const recover = upgrade && !hasBackup && action !== 'undo' && plan.every(({ entry, digest }) =>
+    digest === previousDigest(entry) || (entry.file === autocomplete.file && digest === autocomplete.after));
+  if (action === 'check' && recover) return 'Previous overlay verified; pinned overlay update available (originals recovery needed on apply)';
+  const needsReceipt = action === 'undo' || (upgrade && !recover) || (action === 'apply' && hasBackup);
+  const rebuild = needsReceipt ? restoreRows(root, plan, digest) : undefined;
+  const newBackup = recover ? await recoverOriginals(files) : action === 'apply' && original && !hasBackup ? plan.map(row => row.value) : undefined;
+  const to = action === 'undo' ? undefined : plan.map(({ entry, state, value, digest }, n) => {
+    if (recover || state === 'stock') return postimage(entry, recover ? newBackup[n] : value);
+    if (state === 'patched') return value;
+    return entry.refreshPrevious?.includes(digest) ? postimage(entry, rebuild[n]) : upgradeImage(entry, value);
+  });
+  if (action === 'check') return original ? 'Stock Pi 0.87.1 verified; all 94 postimages build' : 'Previous overlay verified; pinned overlay update available';
   const stateDir = locate(root, storage, 'directory');
   fs.mkdirSync(stateDir, { recursive: true });
   const release = await fence.tryInstallationFence(root);
   if (!release) fail('Pi installation fence busy (legacy orphan requires offline verification)');
   try {
+    // Package manifests are not overlay targets and may have changed during recovery.
+    if (!samePath(assertStockVersion(root), root)) fail('Pi package root changed before writing');
+    if (snapshot(root, files).some((row, n) => row.digest !== plan[n].digest)) fail('Target changed before writing');
+    if (newBackup && read(locate(root, backupDirectory, 'directory'))) fail('Original-code backup appeared before publication');
     // The older overlay installer uses a mkdir lock. Leave a permanent marker
     // directory so it cannot publish concurrently with the new installer.
     const legacyOverlay = locate(root, `${storage}/lock`, 'directory');
     const blocker = locate(root, `${storage}/lock/os-fence`, 'file');
     if (!read(legacyOverlay)) { fs.mkdirSync(legacyOverlay); saveNew(blocker, Buffer.from('piNen OS fence v1\n')); }
     else if (bytes(root, `${storage}/lock/os-fence`)?.toString() !== 'piNen OS fence v1\n') fail('Previous overlay writer lock requires offline inspection');
-    if (snapshot(root, files).some((row, n) => row.state !== plan[n].state)) fail('Target changed before writing');
-    if (action === 'apply') {
-      const keep = locate(root, `${storage}/backup`, 'directory');
-      if (original && !read(keep)) {
-        const temp = locate(root, `${storage}/staging-${randomUUID()}`, 'directory');
-        fs.mkdirSync(temp);
-        for (let n = 0; n < plan.length; n++) if (plan[n].value !== null) saveNew(path.join(temp, `${n}.original`), plan[n].value);
-        saveNew(path.join(temp, 'manifest.sha256'), digest);
-        fs.renameSync(temp, keep);
-      }
-      restoreRows(root, plan, digest);
-    }
+    if (newBackup) publishBackup(root, keep, newBackup, digest);
+    const originals = restoreRows(root, plan, digest);
     for (let n = 0; n < plan.length; n++) {
       const { entry, state, digest: expected } = plan[n];
       if (state === (action === 'apply' ? 'patched' : 'stock')) continue;
-      change(root, entry.file, to[n], expected);
+      change(root, entry.file, action === 'undo' ? originals[n] : to[n], expected);
     }
     if (!snapshot(root, files).every(row => row.state === (action === 'apply' ? 'patched' : 'stock'))) fail('Readback mismatch');
     return action === 'apply' ? 'Applied and verified 94 overlay files; originals retained' : 'Restored and verified all stock hashes; originals retained';
