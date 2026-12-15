@@ -21,19 +21,47 @@ async function main() {
   const fixture = path.join(root, 'telegram-with-owned-exit.ts');
   const adapter = path.join(agent, 'extensions', 'telegram-pi', 'index.ts');
   const receipt = path.join(root, 'child-shutdown.json');
-  await fs.writeFile(path.join(declaration, 'settings.json'), JSON.stringify({ defaultProvider: 'openai', defaultModel: 'gpt-4o-mini', packages: [], quietStartup: true }));
+  const scheduler = path.join(agent, 'extensions', 'agent-scheduler', 'index.ts');
+  await fs.writeFile(path.join(declaration, 'settings.json'), JSON.stringify({ defaultProvider: 'openai', defaultModel: 'gpt-4o-mini', packages: [], extensions: [scheduler], quietStartup: true }));
+  await fs.writeFile(path.join(declaration, 'auth.json'), JSON.stringify({ openai: { type: 'api_key', key: 'offline-smoke-fixture' } }));
   // Use the real installed adapter, then shut down this exact owned test TUI.
   // No prompt or model request is issued, and no real Bot API is used.
   await fs.writeFile(fixture, `import adapter from ${JSON.stringify(adapter)};
-import {writeFileSync} from 'node:fs';
+import {writeFileSync,readFileSync} from 'node:fs';
+const trace = ${JSON.stringify(receipt)};
+const emit = row => { let before = {}; try { before = JSON.parse(readFileSync(trace,'utf8')); } catch {} writeFileSync(trace,JSON.stringify({...before,...row})); };
 export default function (pi) {
   adapter(pi);
-  pi.on('session_start', (_, ctx) => {
-    const timer = setTimeout(() => ctx.shutdown(), 3500);
-    pi.on('session_shutdown', () => {
+  let timer;
+  pi.registerCommand('smoke-refresh', { handler: async (_, ctx) => {
+    const result = await ctx.newSession({ refreshRequestId: 'new-1-smoke', withSession: async () => emit({ kickoff: true }) });
+    if (result.failure) emit({ failure: result.failure.code, stage: result.failure.stage });
+    if (result.cancelled) ctx.shutdown();
+  } });
+  pi.on('session_start', (evt, ctx) => {
+    const commands = pi.getAllTools().map(tool => tool.name);
+    const tools = ['agent_compact','context_usage','agent_scheduler'].every(name => commands.includes(name));
+    if (evt.reason === 'new') {
+      emit({ pid:process.pid, successor:ctx.sessionManager.getSessionFile(), tools });
+      timer = setTimeout(() => pi.sendUserMessage('/schedule-agent --target-session current 1s smoke-wake', { expandPromptTemplates:true }), 200);
+    } else {
+      emit({ pid:process.pid, predecessor:ctx.sessionManager.getSessionFile(), tools });
+      timer = setTimeout(() => pi.sendUserMessage('/smoke-refresh', { expandPromptTemplates:true }), 1800);
+    }
+  });
+  pi.on('input', (event, ctx) => {
+    if (event.text.startsWith('[Agent Scheduler Wake-Up]') && event.text.includes('smoke-wake')) {
+      let seen = 0;
+      try { seen = JSON.parse(readFileSync(trace,'utf8')).wakes ?? 0; } catch {}
+      emit({ wakes: seen + 1 });
       clearTimeout(timer);
-      writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ pid: process.pid }), {flag:'wx'});
-    });
+      timer = setTimeout(() => ctx.shutdown(), 300);
+      return { action:'handled' }; // proves timer ingress without a provider call
+    }
+  });
+  pi.on('session_shutdown', event => {
+    clearTimeout(timer);
+    if (event.reason !== 'new') emit({ closed: true });
   });
 }
 `);
@@ -77,11 +105,18 @@ export default function (pi) {
     for (let attempt = 0; attempt < 80; attempt++) {
       let ended;
       try { ended = JSON.parse(await fs.readFile(receipt, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-      if (ended?.pid === binding.pid) {
+      if (ended?.closed && ended.pid === binding.pid) {
         let absent = false;
         try { process.kill(ended.pid, 0); } catch (e) { if (e.code !== 'ESRCH') throw e; absent = true; }
         if (absent) {
-          console.log('PASS: clean install /window open registered one isolated topic; owned Pi shut down');
+          assert.equal(ended.failure, undefined, ended.stage);
+          assert.equal(ended.tools, true);
+          assert.equal(ended.predecessor, binding.sessionFile);
+          assert.ok(ended.successor && ended.successor !== ended.predecessor);
+          assert.equal(ended.kickoff, true);
+          assert.equal(ended.wakes, 1);
+          assert.equal(calls.filter(method => method === 'createForumTopic').length, 1);
+          console.log('PASS: clean install, tools, same-process/topic refresh, one kickoff, one wake ingress, clean exit');
           return;
         }
       }

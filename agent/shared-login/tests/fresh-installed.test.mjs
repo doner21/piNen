@@ -135,8 +135,8 @@ try {
   for(const[rel,expected]of Object.entries(diagnosticTargets))assert.equal(hash(fs.readFileSync(path.join(graphs.root,rel))),expected);
   assert.ok(graphs.manifest);assert.equal(graphs.manifest.entries.filter(e=>e.rel.endsWith('/selector.cjs')).length,2);
   const changed=path.join(graphs.root,'dist/migrations.js'),bytes=fs.readFileSync(changed);fs.appendFileSync(changed,'\n// drift');
-  try{assert.throws(()=>applyInstallation(graphs.root,graphs.stage,{undo:true}),/TARGET_CHANGED/);}finally{fs.writeFileSync(changed,bytes);}
-  applyInstallation(graphs.root,graphs.stage,{undo:true});
+  try{await assert.rejects(applyInstallation(graphs.root,graphs.stage,{undo:true}),/TARGET_CHANGED/);}finally{fs.writeFileSync(changed,bytes);}
+  await applyInstallation(graphs.root,graphs.stage,{undo:true});
   for(const entry of graphs.manifest.entries)if(entry.before===null)assert.equal(fs.existsSync(path.join(graphs.root,entry.rel)),false);else assert.equal(hash(fs.readFileSync(path.join(graphs.root,entry.rel))),entry.before);
  });
  assert.equal(touches,0);assert.equal(refreshes,0);

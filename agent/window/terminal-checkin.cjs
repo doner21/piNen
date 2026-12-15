@@ -8,13 +8,13 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
  if(typeof register !== 'function') return ()=>{};
  let incident,scheduledDecision,releaseBinding,closed=false;
  const retire=()=>{if(closed)return;closed=true;releaseBinding?.();incident?.boundary.close();};
- const unregister=register(session,async signal=>{
-  if(closed || currentSession()!==session || !signal || !['provider-error','settle-error','uncovered-work'].includes(signal.reason)) return;
+ const notify=async signal=>{
+  if(closed || currentSession()!==session || !signal || !['provider-error','settle-error','uncovered-work','refresh-error'].includes(signal.reason)) return;
   const manager=session.sessionManager, runner=session.extensionRunner, generation=runner.participationGeneration;
   const file=session.sessionFile, id=session.sessionId, model=session.model, thinking=session.thinkingLevel, leaf=manager.getLeafId();
   const latest=manager.getBranch().findLast(x=>x.type==='message' && x.message.role==='user');
-  if(!latest || !leaf || !file || !id)return;
-  const content=latest.message.content,text=typeof content==='string'?content:Array.isArray(content)?content.filter(x=>x.type==='text').map(x=>x.text).join('\n'):'';
+  if((!latest || !leaf) && signal.reason!=='refresh-error' || !file || !id)return;
+  const content=latest?.message.content,text=typeof content==='string'?content:Array.isArray(content)?content.filter(x=>x.type==='text').map(x=>x.text).join('\n'):'';
   if(/^\[Agent Scheduler Wake-Up\]\r?\nSchedule: #settle-/.test(text))return;
   const isCurrent=()=>!closed && currentSession()===session && session.sessionManager===manager && session.extensionRunner===runner &&
    runner.participationGeneration===generation && session.sessionId===id && session.sessionFile===file && manager.getLeafId()===leaf && session.model===model && session.thinkingLevel===thinking;
@@ -30,7 +30,7 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
     const status=await native.submitTerminalCheck(owner,session,signal);
     if(!isCurrent() || status!=='accepted')return;
     const receipt=await native.readTerminalCoverage(owner,session,signal.run);
-    if(isCurrent() && receipt?.status==='verified')record({reason:signal.reason,dueAt:receipt.dueAt,status:'durable'});
+    if(isCurrent() && receipt?.status==='verified')record({key:receipt.id,reason:signal.reason,dueAt:receipt.dueAt,status:'durable'});
    });return row.promise;
   }
   if(incident?.run===signal.run)return incident.promise;
@@ -46,11 +46,12 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
    }});
   const row={run:signal.run,boundary};incident=row;
   // No work authority is inferred from a host signal; native eligibility is decisive.
-  row.promise=boundary.observe({session:file,branch:leaf,run:signal.run,reason:signal.reason,origin:text.startsWith('[Agent Scheduler Wake-Up]\n')?'scheduled':'ordinary',work:'none',final:true});
+  row.promise=boundary.observe({session:file,branch:leaf ?? 'empty',run:signal.run,reason:signal.reason,origin:text.startsWith('[Agent Scheduler Wake-Up]\n')?'scheduled':'ordinary',work:'none',final:true});
   return row.promise;
- },retire);
+ };
+ const unregister=register(session,notify,retire);
  try { if(!closed)releaseBinding=native.bindTerminalObserverOwner?.(owner,session); }
  catch(e){unregister();throw e;}
- return ()=>{try{retire();}finally{unregister();}};
+ return Object.assign(()=>{try{retire();}finally{unregister();}}, { notify });
 }
 module.exports={bindTerminalCheckin};

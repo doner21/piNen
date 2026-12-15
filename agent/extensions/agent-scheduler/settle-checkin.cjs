@@ -9,7 +9,7 @@ function createCheckinBoundary({now, isCurrent, isIdle, ensure, record, setTimer
  function current(e) {try{return !closed && isCurrent(e)===true;}catch{return false;}}
  function observe(input) {
   if (!input || input.final!==true || !['ordinary','scheduled'].includes(input.origin) ||
-      !['active','provisional','none'].includes(input.work) || !['provider-error','settle-error','uncovered-work'].includes(input.reason) ||
+      !['active','provisional','none'].includes(input.work) || !['provider-error','settle-error','uncovered-work','refresh-error'].includes(input.reason) ||
       input.reason==='uncovered-work' && (input.origin!=='scheduled' || input.work==='none') ||
       ![input.session,input.branch,input.run].every(v=>typeof v==='string'&&v.length>0&&v.length<=4096)) return;
   const e=Object.freeze({session:input.session,branch:input.branch,run:input.run,reason:input.reason,origin:input.origin,work:input.work,final:true});

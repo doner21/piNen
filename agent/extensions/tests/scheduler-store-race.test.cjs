@@ -44,6 +44,17 @@ for(const boundary of ['store read','before temp acquisition','committed cancel 
  await handlers.session_start({reason:'startup'},ctx);
  const exec=params=>tool.execute('id',params,undefined,undefined,ctx);
  const ids=[];for(const minutes of [3,6]){const res=await exec({action:'schedule',message:'fixture',delayMinutes:minutes,targetSessionFile:'current'});ids.push(res.details.id);}
+ const stored=()=>JSON.parse(fs.readFileSync(f.store,'utf8')).schedules;
+ const fireEarliest=async id=>{
+  dispatch=()=>{};
+  const armed=[...timers.values()].filter(t=>t.ms>5000);
+  assert.equal(armed.length,1);
+  assert.equal((await exec({action:'get',id})).details.id,id);
+  clockOffset=stored()[id].dueAt-Date.now()+1;
+  await armed[0].fn();
+  assert.equal(sends.length,1);assert.ok(sends[0].text.includes(`Schedule: #${id}`));
+  assert.equal(stored()[id].status,'delivering');
+ };
  if(boundary==='schedule publication'){
   stall=true;const create=exec({action:'schedule',message:'earliest',delayMinutes:1,targetSessionFile:'current'});
   await entered.promise;ctx.model={provider:'fixture',id:'second'};
@@ -52,6 +63,7 @@ for(const boundary of ['store read','before temp acquisition','committed cancel 
   assert.equal(records.filter(r=>r.message==='earliest' && r.id===created.details.id && r.status==='pending').length,1);
   const armed=[...timers.values()].filter(t=>t.ms>5000);assert.equal(armed.length,1);
   assert.ok(armed[0].ms<=60000,'timer must reflect the newly committed one-minute wake');assert.equal(sends.length,0);
+  await fireEarliest(created.details.id);assert.ok(ids.every(id=>stored()[id].status==='pending'));
   await handlers.session_shutdown({},ctx);await S.closeSchedulerHost(f.owner);return;
  }
  stall=true;const first=exec({action:'cancel',id:ids[0]});await entered.promise;
@@ -59,7 +71,8 @@ for(const boundary of ['store read','before temp acquisition','committed cancel 
   const joined=Promise.allSettled([first]);ctx.model={provider:'fixture',id:'second'};const change=handlers.model_select({},ctx);release.resolve();await change;
   const [cancel]=await joined;const list=await exec({action:'list',status:'pending'});
   assert.equal(list.details.count,1);assert.equal(cancel.status,'fulfilled');assert.equal(cancel.value.details.id,ids[0]);
-  assert.equal(JSON.parse(fs.readFileSync(f.store)).schedules[ids[0]].status,'cancelled');assert.equal([...timers.values()].filter(t=>t.ms>5000).length,1);
+  assert.equal(stored()[ids[0]].status,'cancelled');assert.equal([...timers.values()].filter(t=>t.ms>5000).length,1);
+  await fireEarliest(ids[1]);
   await handlers.session_shutdown({},ctx);await S.closeSchedulerHost(f.owner);return;
  }
  const second=exec({action:'cancel',id:ids[1]});const both=Promise.allSettled([first,second]);ctx.model={provider:'fixture',id:'second'};
@@ -103,7 +116,6 @@ for(const boundary of ['store read','before temp acquisition','committed cancel 
  assert.equal(await S.notifySchedulerSettled(f.owner,f.session,{run:'inspection-run',reason:'settle-error'}),'unavailable');
  assert.equal(fs.readFileSync(f.store,'utf8'),priorBytes,'inspection-only entry neither cancels nor books recursive coverage');
  branch.pop(); // leave the originally authorised branch at the delivery boundary
- const stored=()=>JSON.parse(fs.readFileSync(f.store,'utf8')).schedules;
  // Use the installed SDK, not hand-appended receipt JSON, for persistence and reopen.
  const sdkRoot=process.env.PI_WINDOW_SDK_ROOT || p.resolve(__dirname,'../../runtime/node_modules/@earendil-works/pi-coding-agent');
  const {SessionManager,CURRENT_SESSION_VERSION}=await import(require('node:url').pathToFileURL(p.join(sdkRoot,'dist/core/session-manager.js')).href);

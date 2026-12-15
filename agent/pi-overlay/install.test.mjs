@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { run, assertStockVersion } from './install.mjs';
 
-const stock = assertStockVersion(process.env.PI_STOCK_ROOT);
+const stock = assertStockVersion(process.env.PI_STOCK_ROOT || fileURLToPath(new URL('../runtime-package/node_modules/@earendil-works/pi-coding-agent/', import.meta.url)));
 const files = ['manifest.json', 'manifest-tui.json'].flatMap(file => JSON.parse(fs.readFileSync(new URL(file, import.meta.url))).files);
 const packageFiles = ['package.json', 'node_modules/@earendil-works/pi-ai/package.json', 'node_modules/@earendil-works/pi-tui/package.json'];
 const mirror = 'node_modules/@earendil-works/pi-ai/dist/shared-login/client.mjs';
@@ -26,29 +26,29 @@ function fixture(t) {
   return root;
 }
 
-test('check is read-only; full apply, mirrors, verify, idempotence and undo', t => {
+test('check is read-only; full apply, mirrors, verify, idempotence and undo', async t => {
   const root = fixture(t);
-  assert.match(run('check', root), /Stock Pi/);
+  assert.match(await run('check', root), /Stock Pi/);
   assert.ok(!fs.readdirSync(root).some(x => x.startsWith('.pinen')));
-  assert.throws(() => run('verify', root), /not fully/);
-  assert.match(run('apply', root), /originals retained/);
-  assert.match(run('verify', root), /94 overlay files/);
+  await assert.rejects(run('verify', root), /not fully/);
+  assert.match(await run('apply', root), /originals retained/);
+  assert.match(await run('verify', root), /94 overlay files/);
   const built = fs.readFileSync(path.join(root, bundle), 'utf8');
   assert.ok(built.includes(hiddenFd));
   assert.ok(!built.includes(rawFd));
   assert.ok(fs.existsSync(path.join(root, 'node_modules/@earendil-works/pi-tui/dist/host-ownership.js')));
   assert.deepEqual(fs.readFileSync(path.join(root, mirror)), fs.readFileSync(path.join(root, 'dist/shared-login/client.mjs')));
-  assert.match(run('apply', root), /already applied/);
-  assert.match(run('undo', root), /all stock hashes/);
+  assert.match(await run('apply', root), /already applied/);
+  assert.match(await run('undo', root), /all stock hashes/);
   assert.ok(!fs.existsSync(path.join(root, mirror)));
-  assert.match(run('check', root), /Stock Pi/);
-  assert.match(run('apply', root), /originals retained/);
-  assert.match(run('undo', root), /all stock hashes/);
+  assert.match(await run('check', root), /Stock Pi/);
+  assert.match(await run('apply', root), /originals retained/);
+  assert.match(await run('undo', root), /all stock hashes/);
 });
 
-test('terminal install path: real installed observer and all three runtime pins, without import hooks', async t => {
-  const root=fixture(t);run('apply',root);
-  const pins=JSON.parse(fs.readFileSync(new URL('./manifest-terminal.json',import.meta.url)));
+test('install path: real terminal observer and final recovery runtime pins, without import hooks', async t => {
+  const root=fixture(t);await run('apply',root);
+  const pins=Object.assign({}, ...['manifest-terminal.json','manifest-refresh.json'].map(file => JSON.parse(fs.readFileSync(new URL(file,import.meta.url)))));
   const policy=JSON.parse(fs.readFileSync(new URL('../shared-login/patches/runtime-policy.json',import.meta.url))).targets;
   for(const [file,pin] of Object.entries(pins)){
     assert.equal(createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex'),pin);
@@ -56,12 +56,12 @@ test('terminal install path: real installed observer and all three runtime pins,
   }
   const host=await import(pathToFileURL(path.join(root,'dist/core/host-work.js')));
   const session={};const off=host.registerTerminalObserver(session,()=>{});off();
-  assert.match(run('verify',root),/Verified/);run('undo',root);assert.match(run('check',root),/Stock Pi/);
+  assert.match(await run('verify',root),/Verified/);await run('undo',root);assert.match(await run('check',root),/Stock Pi/);
 });
 
-test('previous installer bytes upgrade only the CLI chunk and retain exact stock undo', t => {
+test('previous installer bytes upgrade only the CLI chunk and retain exact stock undo', async t => {
   const root = fixture(t);
-  run('apply', root);
+  await run('apply', root);
   const target = path.join(root, bundle);
   const current = fs.readFileSync(target, 'utf8');
   const previous = current.replace(hiddenFd, rawFd);
@@ -70,23 +70,23 @@ test('previous installer bytes upgrade only the CLI chunk and retain exact stock
   const receipt = path.join(root, '.pinen-overlay-0.87.1/backup/manifest.sha256');
   const oldReceipt = fs.readFileSync(receipt);
   const sdk = fs.readFileSync(path.join(root, mirror));
-  assert.match(run('check', root), /Previous overlay verified/);
-  assert.throws(() => run('verify', root), /not fully applied/);
+  assert.match(await run('check', root), /Previous overlay verified/);
+  await assert.rejects(run('verify', root), /not fully applied/);
   fs.renameSync(receipt, `${receipt}.held`);
-  assert.throws(() => run('apply', root), /Missing or mismatched original-code receipt/);
+  await assert.rejects(run('apply', root), /Missing or mismatched original-code receipt/);
   assert.equal(fs.readFileSync(target, 'utf8'), previous);
   fs.renameSync(`${receipt}.held`, receipt);
-  assert.match(run('apply', root), /94 overlay files/);
+  assert.match(await run('apply', root), /94 overlay files/);
   assert.equal(fs.readFileSync(target, 'utf8'), current);
   assert.deepEqual(fs.readFileSync(receipt), oldReceipt);
   assert.deepEqual(fs.readFileSync(path.join(root, mirror)), sdk);
-  assert.match(run('verify', root), /94 overlay files/);
+  assert.match(await run('verify', root), /94 overlay files/);
   fs.writeFileSync(target, previous);
-  assert.match(run('undo', root), /all stock hashes/);
+  assert.match(await run('undo', root), /all stock hashes/);
   assert.deepEqual(fs.readFileSync(target), fs.readFileSync(path.join(stock, bundle)));
 });
 
-test('Windows accepts a real 8.3 path for the package directory', { skip: process.platform !== 'win32' }, t => {
+test('Windows accepts a real 8.3 path for the package directory', { skip: process.platform !== 'win32' }, async t => {
   const root = fixture(t);
   const short = spawnSync('cmd.exe', ['/d', '/q', '/c', 'for %I in ("%PI_OVERLAY_TEST_ROOT%") do @echo %~sI'], {
     env: { ...process.env, PI_OVERLAY_TEST_ROOT: root }, windowsVerbatimArguments: true, windowsHide: true, encoding: 'utf8', timeout: 5000,
@@ -103,7 +103,7 @@ test('Windows accepts a real 8.3 path for the package directory', { skip: proces
   assert.match(cli.stdout, /all 94 postimages build/);
 });
 
-test('refuses a linked package or a package reached through a linked ancestor', t => {
+test('refuses a linked package or a package reached through a linked ancestor', async t => {
   const stockRoot = fixture(t);
   const parent = fixture(t);
   const direct = path.join(parent, 'Stock link');
@@ -116,30 +116,30 @@ test('refuses a linked package or a package reached through a linked ancestor', 
   }
 });
 
-test('stock and version drift refuse before writes', t => {
+test('stock and version drift refuse before writes', async t => {
   const root = fixture(t);
   const dirty = path.join(root, files.find(x => x.before !== null).file);
   fs.appendFileSync(dirty, '\n// fixture drift');
-  assert.throws(() => run('apply', root), /unknown bytes/);
+  await assert.rejects(run('apply', root), /unknown bytes/);
   assert.ok(!fs.readdirSync(root).some(x => x.startsWith('.pinen')));
   fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name:'@earendil-works/pi-coding-agent', version:'0.87.2' }));
-  assert.throws(() => run('check', root), /@0\.87\.1/);
+  await assert.rejects(run('check', root), /@0\.87\.1/);
 });
 
-test('known partial write can be undone, unexplained drift and damaged backup are refused', t => {
+test('known partial write can be undone, unexplained drift and damaged backup are refused', async t => {
   const root = fixture(t);
   const entry = files.find(x => x.before !== null), target = path.join(root, entry.file);
-  run('apply', root);
+  await run('apply', root);
   const pre = fs.readFileSync(path.join(stock, entry.file));
   const post = fs.readFileSync(target);
   fs.writeFileSync(target, pre);
-  assert.throws(() => run('apply', root), /Mixed state/);
-  run('undo', root);
-  run('apply', root);
+  await assert.rejects(run('apply', root), /Mixed state/);
+  await run('undo', root);
+  await run('apply', root);
   fs.writeFileSync(target, 'unrecognized');
-  assert.throws(() => run('undo', root), /unknown bytes/);
+  await assert.rejects(run('undo', root), /unknown bytes/);
   fs.writeFileSync(target, post);
   fs.writeFileSync(path.join(root, '.pinen-overlay-0.87.1', 'backup', `${files.indexOf(entry)}.original`), 'bad backup');
-  assert.throws(() => run('undo', root), /backup hash mismatch/);
-  assert.match(run('verify', root), /Verified/);
+  await assert.rejects(run('undo', root), /backup hash mismatch/);
+  assert.match(await run('verify', root), /Verified/);
 });

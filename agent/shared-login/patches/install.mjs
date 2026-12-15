@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { targets, diagnosticTargets, unchangedTargets, hash, transform } from './transform.mjs';
 import { physical } from '../private-state.mjs';
+import fence from '../../window/refresh-fence.cjs';
 
 // This finite upgrade changes only the two summarization implementations.
 // Existing reviewed shared-login bridges are retained byte-for-byte.
@@ -49,7 +50,7 @@ export function prepareInstallation(sdkRoot, stage) {
 }
 /** Coordinator only after independent PASS. Full finite-byte preflight before
  * any write. Undo restores CODE, never credentials or previous auth routing. */
-export function applyInstallation(sdkRoot, stage, { undo = false } = {}) {
+export async function applyInstallation(sdkRoot, stage, { undo = false } = {}) {
   sdkRoot = check(sdkRoot); stage = physical(stage);
   ordinary(path.join(stage, 'manifest.json'));
   const manifest = JSON.parse(fs.readFileSync(path.join(stage, 'manifest.json'), 'utf8'));
@@ -81,9 +82,8 @@ export function applyInstallation(sdkRoot, stage, { undo = false } = {}) {
     } else if (hash(fs.readFileSync(fileURLToPath(new URL('../' + path.basename(e.rel), import.meta.url)))) !== e.after) throw Error('BRIDGE_STAGE_CHANGED');
     return { file, bytes, alreadyUndone, expected };
   });
-  // Lock is never stolen on age. A failed transaction requires inspection.
-  const lock = path.join(sdkRoot, '.shared-login-code.lock');
-  const fd = fs.openSync(lock, 'wx');
+  const release = await fence.tryInstallationFence(sdkRoot);
+  if (!release) throw Error('PI_INSTALLATION_BUSY');
   try {
     // Recheck after taking the exclusive honest-installer lock.
     for (const c of changes) {
@@ -99,13 +99,13 @@ export function applyInstallation(sdkRoot, stage, { undo = false } = {}) {
         fs.writeFileSync(c.file, c.bytes);
       }
     }
-  } finally { fs.closeSync(fd); fs.unlinkSync(lock); }
+  } finally { await release(); }
   check(sdkRoot);
   return { codeOnly: true, undo, changedFiles: changes.length, credentialBackups: 0 };
 }
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [mode, sdk, stage] = process.argv.slice(2);
   if (mode === 'prepare') console.log(JSON.stringify(prepareInstallation(sdk, stage)));
-  else if (mode === 'apply' || mode === 'undo') console.log(JSON.stringify(applyInstallation(sdk, stage, { undo: mode === 'undo' })));
+  else if (mode === 'apply' || mode === 'undo') console.log(JSON.stringify(await applyInstallation(sdk, stage, { undo: mode === 'undo' })));
   else throw Error('EXPLICIT_MODE_SDK_STAGE_REQUIRED');
 }

@@ -1,17 +1,21 @@
 'use strict';
-// Isolated process: candidate SDK modules are loaded in memory; the clock and
+// Isolated process with the installed piNen SDK; the scheduler clock and
 // extension registration surface are captured, but the session, host owner,
 // restricted filesystem, scheduler runtime and terminal observer are real.
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),fsp=fs.promises,os=require('node:os'),p=require('node:path'),vm=require('node:vm'),ts=require('typescript');
-const {registerHooks}=require('node:module'),{pathToFileURL,fileURLToPath}=require('node:url'),{createHash}=require('node:crypto');
+const {pathToFileURL}=require('node:url'),{createHash}=require('node:crypto');
+const {createWindowSettingsManager,guardWindowRetry}=require('../../window/retry-settings.cjs');
 const S=require('../agent-scheduler/store-owner.cjs'), {bindTerminalCheckin}=require('../../window/terminal-checkin.cjs');
 const sdkRoot=process.env.PI_WINDOW_SDK_ROOT || p.resolve(__dirname,'../../runtime/node_modules/@earendil-works/pi-coding-agent');
 const url=name=>pathToFileURL(p.join(sdkRoot,'dist/core',name)).href;
-async function load(){const {withTerminalHost,withTerminalRun,withRunnerSettle}=await import('../../pi-overlay/terminal-outcome.mjs');
- const hook=registerHooks({load(spec,context,next){const fn=spec===url('host-work.js')?withTerminalHost:spec===url('agent-session.js')?withTerminalRun:spec===url('extensions/runner.js')?withRunnerSettle:null;return fn?{format:'module',source:fn(fs.readFileSync(fileURLToPath(spec),'utf8')),shortCircuit:true}:next(spec,context);}});
- try{return [await import(pathToFileURL(p.join(sdkRoot,'dist/index.js')).href),await import(url('host-work.js'))];}finally{hook.deregister();}}
-for(const scenario of ['available','provider-sse-before-settle','provider-sse-exhausted','provider-sse-old-route','late-settle-failure','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
- const late=scenario==='late-settle-failure',sse=scenario.startsWith('provider-sse-');
+async function load(){
+ const host=await import(url('host-work.js'));
+ if(typeof host.registerTerminalObserver==='function')return [await import(pathToFileURL(p.join(sdkRoot,'dist/index.js')).href),host];
+ throw Error('Use the installed piNen SDK with the terminal overlay applied');
+}
+for(const scenario of ['available','provider-sse-before-settle','provider-sse-exhausted','provider-sse-old-route','late-settle-failure','retry-success','retry-abort','refresh-refused','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
+ const late=scenario==='late-settle-failure',sse=scenario.startsWith('provider-sse-'), retry=sse||scenario.startsWith('retry-');
+ const refresh=scenario==='refresh-refused', delays=[];
  const unavailable=scenario.startsWith('unavailable'),scheduled=scenario.startsWith('scheduled-'),success=scenario.startsWith('scheduled-success-');
  const [sdk,host]=await load(),root=fs.realpathSync(fs.mkdtempSync(p.join(os.tmpdir(),'offline-terminal-')));let session,owner,unbind,expectQuarantine=false,disposed=false;
  try{const launch=await S.createFreshSchedulerLaunch(root),dir=S.createFreshSchedulerNamespace(launch.capability),req=p.join(launch.directory,'request.json');
@@ -19,7 +23,11 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-ex
  const adapter=S.createSchedulerHostAdapter(owner),entry=fs.realpathSync(require.resolve('../agent-scheduler/index.ts')),stat=fs.statSync(entry,{bigint:true}),src=fs.readFileSync(entry,'utf8'),sha256=createHash('sha256').update(src).digest('hex'),pin={entry,sha256};
  const grant=adapter.beforeLoad({entry,kind:'file',sha256,physical:{dev:String(stat.dev),ino:String(stat.ino)},dependencies:JSON.stringify({mode:'source',loader:pin,jiti:pin,aliases:[]})},{});
  const manager=sdk.SessionManager.create(root,p.join(root,'sessions'));manager.appendMessage({role:'user',content:[{type:'text',text:'fixture task'}],timestamp:Date.now()});
- const offline=await require('./fixture-terminal-sdk.cjs')(sdkRoot,manager,root,{terminalError:!success&&!late,errorMessage:sse?'Codex SSE response headers timed out after 30000ms':undefined});session=offline.session;
+ const offline=await require('./fixture-terminal-sdk.cjs')(sdkRoot,manager,root,{
+  terminalFailures:scenario==='retry-success'?1:!success&&!late&&!refresh?Infinity:0,
+  stopReason:scenario==='retry-abort'?'aborted':'error', errorMessage:retry?'Codex SSE response headers timed out after 30000ms':undefined,
+  ...(retry?{settingsManager:createWindowSettingsManager(sdk.SettingsManager,{cacheWarming:'off',compaction:{keepRecentTokens:1000}})}:{})});session=offline.session;
+ if(retry)guardWindowRetry(session);
  const runner=session.extensionRunner,view=runner.createContext().sessionManager,ctx={sessionManager:view,cwd:root,mode:'tui',hasUI:true,model:session.model,thinkingLevel:session.thinkingLevel,isIdle:()=>session.isIdle,hasPendingMessages:()=>false};
  const timers=new Map(),fallback=[],logs=[],notices=[],handlers={},store=p.join(dir,'scheduler.json');let tool,deny=false,writes=0,submits=0,reads=0;const cleared=[],captured=[];let clockShift=0;
  const io={...fsp,async readFile(file,...args){if(deny && file===store)throw Object.assign(Error('fixture storage unavailable'),{code:'EIO'});return fsp.readFile(file,...args);},async rename(...args){if(args[1]===store)writes++;return fsp.rename(...args);}};
@@ -29,14 +37,14 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-ex
  S.attachSchedulerRuntime(owner,{session});adapter.bindGeneration(grant,{id:session.sessionId,file:session.sessionFile,manager,extensionManager:view,runner,session});
  fs.writeFileSync(store,JSON.stringify({version:1,nextSeq:1,schedules:{}}));await handlers.session_start({reason:'startup'},ctx);
  const exec=params=>tool.execute('fixture',params,undefined,undefined,ctx);
- const later=await exec({action:'schedule',message:'preserved',delayMinutes:9,targetSessionFile:'current'});await handlers.context({},ctx);if(!late)await exec({action:'work',workState:'active',nextTask:'fixture',worker:'none',mutation:'clear'});
+ const later=await exec({action:'schedule',message:'preserved',delayMinutes:9,targetSessionFile:'current'});await handlers.context({},ctx);if(!late&&!refresh)await exec({action:'work',workState:'active',nextTask:'fixture',worker:'none',mutation:'clear'});
  unbind=bindTerminalCheckin({session,owner,currentSession:()=>session,register:host.registerTerminalObserver,native:{bindTerminalObserverOwner:S.bindTerminalObserverOwner,submitTerminalCheck(...a){submits++;return S.submitTerminalCheck(...a);},readTerminalCoverage(...a){reads++;return S.readTerminalCoverage(...a);}},record:r=>logs.push(r),notifyUnavailable:r=>notices.push(r),setTimer:(cb)=>{fallback.push(cb);return cb;},clearTimer(h){cleared.push(h);}});
  // Keep direct native contract tests independent of the automatic caller.
  if(success && !['scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-last-wake'].includes(scenario) && !scenario.includes('-auto-'))unbind();
  const lateError=Error('fixture later settle handler');
  if(late||sse){
   const events=new Map(['context','message_end','agent_before_settle','agent_settled'].map(n=>[n,[e=>handlers[n](e,ctx)]]));
-  if(late)events.get('agent_settled').push(()=>{throw lateError;});
+  if(late)events.get('agent_settled').push(()=>{if(!captured.length)throw lateError;});
   runner.extensions.push({path:'fixture-registered-boundaries',handlers:events,tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
  }
  let prompt='Offline terminal validation.';
@@ -65,10 +73,23 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-ex
   expectQuarantine=true;
   assert.equal(await S.submitTerminalCheck(owner,{}, {run:'foreign',reason:'provider-error'}),'ineligible');
  }
- if(late)await assert.rejects(session.sendUserMessage(prompt),e=>e===lateError);else await session.sendUserMessage(prompt);
+ const realTimer=global.setTimeout;
+ if(retry)global.setTimeout=(fn,ms,...args)=>{if([2000,4000,8000].includes(ms)){delays.push(ms);return realTimer(fn,0,...args);}return realTimer(fn,ms,...args);};
+ try {
+  if(refresh) await Promise.all([unbind.notify({run:'new-1-refused',reason:'refresh-error'}),unbind.notify({run:'new-1-refused',reason:'refresh-error'})]);
+  else if(late)await assert.rejects(session.sendUserMessage(prompt),e=>e===lateError);
+  else await session.sendUserMessage(prompt);
+ } finally {global.setTimeout=realTimer;}
+ if(sse)assert.deepEqual(delays,[2000,4000,8000]);
+ if(scenario.startsWith('retry-')){
+  assert.deepEqual(delays,scenario==='retry-success'?[2000]:[]);
+  assert.equal(offline.calls(),scenario==='retry-success'?2:1);
+  assert.equal(submits+logs.length+fallback.length+notices.length,0);return;
+ }
  if(sse){const current=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).recovery.works)[0],prior=Object.values(JSON.parse(before).recovery.works)[0];assert.equal(current.consumed,prior.consumed);assert.equal(current.route,prior.route);}
  if(late){const work=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).recovery.works)[0];assert.equal(work.state,'done','a status notice cannot revive completed work');}
- assert.equal(offline.calls(),1);assert.equal(manager.getBranch().findLast(e=>e.message?.role==='assistant')?.message.stopReason,success||late?'stop':'error');
+ assert.equal(offline.calls(),refresh?0:sse?4:1);
+ if(!refresh)assert.equal(manager.getBranch().findLast(e=>e.message?.role==='assistant')?.message.stopReason,success||late?'stop':'error');
  if(success){
   const saved=JSON.parse(fs.readFileSync(store,'utf8')).schedules['sched-origin-abcdef'];
   const reopened=sdk.SessionManager.open(session.sessionFile,p.join(root,'sessions'),root);
@@ -100,18 +121,23 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-ex
  if(['scheduled-paused','scheduled-stopped'].includes(scenario)){
   const after=JSON.parse(fs.readFileSync(store,'utf8')),old=JSON.parse(before);assert.deepEqual(after.schedules,old.schedules);assert.deepEqual(after.recovery.works,old.recovery.works);assert.equal(fallback.length+logs.length+notices.length,0);return;
  }
- assert.equal(submits,1,'one decision for eligible uncovered work');assert.equal(logs.length,1);assert.equal(logs[0].reason,late?'settle-error':success?'uncovered-work':'provider-error');
+ assert.equal(submits,1,'one decision for eligible uncovered work');assert.equal(logs.length,1);assert.equal(logs[0].reason,refresh?'refresh-error':late?'settle-error':success?'uncovered-work':'provider-error');
  const pending=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).schedules).filter(r=>r.status==='pending');if(scenario==='scheduled-success-last-wake'){assert.equal(pending.length,1);assert.equal(pending[0].kind,'settle-inspection-v1');assert.ok(pending[0].dueAt-Date.now()>240000);}
  else assert.ok(pending.some(r=>r.id===later.details.id));
  if(!unavailable){assert.equal(logs[0].status,'durable');const incident=pending.filter(r=>r.kind==='settle-inspection-v1');assert.equal(incident.length,1);const r=incident[0];assert.equal(r.targetSessionFile,session.sessionFile);assert.equal(r.incident.branchEntry,manager.getLeafId());assert.deepEqual(await S.readTerminalCoverage(owner,session,r.incident.run),{status:'verified',id:r.id,dueAt:r.dueAt});assert.equal([...timers.values()].filter(t=>t.ms>5000).length,1);assert.equal(fallback.length,0);
-  if(sse||late){
-   const work=JSON.parse(fs.readFileSync(store,'utf8')).recovery.works;
+  if(sse||late||refresh||scenario==='scheduled-success-default-target'||scenario==='scheduled-success-last-wake'){
+   const work=JSON.parse(fs.readFileSync(store,'utf8')).recovery?.works;
    clockShift=300001;await [...timers.values()].find(t=>t.ms>5000).fn();
-   const d=JSON.parse(fs.readFileSync(store,'utf8'));assert.equal(d.schedules[r.id].status,'delivering');assert.equal(captured.length,1);assert.deepEqual(d.recovery.works,work);
+   const d=JSON.parse(fs.readFileSync(store,'utf8'));assert.equal(d.schedules[r.id].status,'delivering');assert.equal(captured.length,1);assert.deepEqual(d.recovery?.works,work);
    assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true);
-   manager.appendMessage({role:'user',content:[{type:'text',text:captured[0]}],timestamp:Date.now()});await handlers.context({},ctx);await handlers.agent_settled({},ctx);
-   const confirmed=JSON.parse(fs.readFileSync(store,'utf8'));assert.equal(confirmed.schedules[r.id].status,'delivered');assert.deepEqual(confirmed.recovery.works,work);
-   assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true);assert.equal(offline.calls(),1);
+   offline.allowSuccess();
+   await session.sendUserMessage(captured[0],{deliverAs:'followUp'});
+   await handlers.context({},ctx);await handlers.agent_settled({},ctx);
+   const confirmed=JSON.parse(fs.readFileSync(store,'utf8'));assert.equal(confirmed.schedules[r.id].status,'delivered');assert.deepEqual(confirmed.recovery?.works,work);
+   const reopened=sdk.SessionManager.open(session.sessionFile,p.join(root,'sessions'),root);
+   assert.equal(reopened.getBranch().filter(e=>e.message?.content?.[0]?.text===captured[0]).length,1);
+   assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true);assert.equal(offline.calls(),refresh?1:sse?5:2);
+   assert.equal(submits,1);assert.equal(logs.length,1);assert.equal(captured.length,1);
   }
  }
  else if(scenario==='unavailable-dispose'){

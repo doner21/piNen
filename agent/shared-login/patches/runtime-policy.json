@@ -16,13 +16,16 @@
     "dist/bundle/chunks/chunk-OJP47DM6.js": "46ef6047529c07cd495b35505d075e4338b592d3da7e75df215405ff74bcb39f",
     "dist/bundle/chunks/chunk-RCZIEVGO.js": "9c5633702b97bb5f5b0d9cc1a5620443939c4a38de89470a635e41492a7a556d",
     "dist/core/agent-session.js": "32ae1b90f72daae11ebcfd57320005702ada38f1c42ee4c1de5646ed556291e9",
-    "dist/core/extensions/runner.js": "ded267e3ccc52044010d276895a8bbcd33a652344fc448a5dd560e8619c64cd3",
-    "dist/core/agent-session-runtime.js": "031af818bbb1f92f1296f5ab3813cb0ff55d898ecfa0fe4b6a755e3f93b8ec5d",
+    "dist/core/extensions/runner.js": "26fc9d021c7055188597e21d074cf292d38573d8e104fa59fd11bb91613c3319",
+    "dist/core/agent-session-runtime.js": "98615736fcfeb5c0779347af66ae85484fc3596417113305a1277c8a14a75403",
     "dist/core/cooperative-replacement.js": "af3769225d27e0c21880143e8a0386f4d9630fd98c3f61fde194653975423348",
     "dist/core/host-work.js": "4e2056e2e6a456557c2df6f0fb02579bb5642312cac9d04051fde3da86300716",
-    "dist/modes/interactive/host-controller.js": "b2b33d234d18c6be9ab2119cee061da1112e4fdbb5286d964a60919443ad533f",
-    "dist/modes/interactive/host-operations.js": "7da7602560d1d0627f2759e983c6e44ece43f1d60b5f65098a05ef1c20c29511",
-    "dist/modes/interactive/interactive-mode.js": "a52be51a73643f006280995b7fd91758613fb4be272249abeb7487112529be00"
+    "dist/modes/interactive/host-controller.js": "e3f44a9e24654a8b452c8ce79c58a480ac73ef0e5bd1a956050765c4bf50422c",
+    "dist/modes/interactive/host-operations.js": "52e633015830f7cbcc37f6a19effdbf40116e9004b4e7cb3f3a3570d7f53b6c6",
+    "dist/modes/interactive/interactive-mode.js": "8f4faa57476536a1d4289832c5323e505b83b31347095642120a7d9c0c6f3fe4",
+    "dist/core/extensions/host-binding.js": "875b936e1b4038b743bd7f6720f102d0cc25241ec37470e5d5d2f55b7b7ae6b4",
+    "dist/core/extensions/types.d.ts": "3dac26dc7644e4531f200a3fed3baf01d943ef16f4f8a0fbe870e8d56713cb24",
+    "node_modules/@earendil-works/pi-tui/dist/stdin-buffer.js": "0617ff051b393d9a9ae82f6b990f0c32b6e0532b2dd7fb8b28d758f1a769e6fe"
   },
   "diagnosticTargets": {
     "node_modules/@earendil-works/pi-ai/dist/api/openai-codex-responses.js": "c2cb0c519e59b50527c6f2ecc8b948e0e5bb7de045ce60b1f97e154e16b99298",

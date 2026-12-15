@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import {withTerminalRun, withTerminalHost, withRunnerSettle} from './terminal-outcome.mjs';
+import { refreshTransforms } from './refresh.mjs';
+import fence from '../window/refresh-fence.cjs';
 const terminalTransforms = new Map([['dist/core/agent-session.js',withTerminalRun],['dist/core/host-work.js',withTerminalHost],['dist/core/extensions/runner.js',withRunnerSettle]]);
 const pkg = '@earendil-works/pi-coding-agent', ver = '0.87.1';
 const aiPrefix = 'node_modules/@earendil-works/pi-ai/';
@@ -79,7 +81,7 @@ export function assertStockVersion(packageRoot) {
   return root;
 }
 
-function loadManifest() {
+function loadManifest(refresh = true) {
   const raw = fs.readFileSync(new URL('./manifest.json', import.meta.url));
   const data = JSON.parse(raw);
   const tuiRaw = fs.readFileSync(new URL('./manifest-tui.json', import.meta.url));
@@ -112,6 +114,16 @@ function loadManifest() {
     if (!row || !hex(pins[file]) || row.after===pins[file]) fail(`Invalid terminal postimage: ${file}`);
     row.previous=row.after; row.after=pins[file];
   }
+  if (refresh) {
+    const pins = JSON.parse(fs.readFileSync(new URL('./manifest-refresh.json', import.meta.url)));
+    if (Object.keys(pins).length !== refreshTransforms.size) fail('Unexpected refresh inventory');
+    for (const file of refreshTransforms.keys()) {
+      const row = [...data.files, ...tui.files].find(x => x.file === file);
+      if (!row || !hex(pins[file]) || row.after === pins[file]) fail(`Invalid refresh postimage: ${file}`);
+      row.refreshBase = row.after;
+      row.after = pins[file];
+    }
+  }
   // This receipt authenticates the original stock backups; neither their
   // hashes nor their order changed in the follow-up.
   return { digest: sha(Buffer.concat([raw, Buffer.from('\0'), tuiRaw, Buffer.from('\0' + mirrors.map(x => x.file).join('\0'))])), files: [...data.files, ...tui.files, ...mirrors] };
@@ -125,16 +137,33 @@ function hideAutocomplete(entry, previous) {
 }
 function upgradeImage(entry, previous) {
   if(entry.file===autocomplete.file) return hideAutocomplete(entry,previous);
-  const transform=terminalTransforms.get(entry.file);
-  if(!transform || sha(previous)!==entry.previous) fail(`Unexpected previous bytes: ${entry.file}`);
-  const result=Buffer.from(transform(previous.toString('utf8')));
-  if(sha(result)!==entry.after) fail(`Terminal patch hash mismatch: ${entry.file}`);
+  let result = previous;
+  if (entry.previous === sha(result)) {
+    const transform = terminalTransforms.get(entry.file);
+    if (!transform) fail(`Unexpected previous bytes: ${entry.file}`);
+    result = Buffer.from(transform(result.toString('utf8')));
+    if (sha(result) !== (entry.refreshBase ?? entry.after)) fail(`Terminal patch hash mismatch: ${entry.file}`);
+  }
+  if (entry.refreshBase) {
+    if (sha(result) !== entry.refreshBase) fail(`Refresh base mismatch: ${entry.file}`);
+    result = Buffer.from(refreshTransforms.get(entry.file)(result.toString('utf8')));
+  }
+  if (sha(result) !== entry.after) fail(`Overlay patch hash mismatch: ${entry.file}`);
   return result;
+}
+export function buildRefreshPins(packageRoot) {
+  const root = assertStockVersion(packageRoot);
+  const { files } = loadManifest(false);
+  return Object.fromEntries([...refreshTransforms].map(([file, transform]) => {
+    const entry = files.find(e => e.file === file);
+    return [file, sha(transform(postimage(entry, bytes(root, file)).toString('utf8')))];
+  }));
 }
 function postimage(entry, base) {
   const { file, before, after, spans, added } = entry;
   if ((base === null ? null : sha(base)) !== before) fail(`Stock hash mismatch: ${file}`);
-  if (before === null) return entry.previous ? upgradeImage(entry,Buffer.from(added)) : Buffer.from(added);
+  const transform = entry.previous || entry.refreshBase;
+  if (before === null) return transform ? upgradeImage(entry,Buffer.from(added)) : Buffer.from(added);
   const lines = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(base).match(/[^\n]*\n|[^\n]+$/g) ?? [];
   let cursor = 0, out = '';
   for (const { at, remove, lines: replacement } of spans) {
@@ -143,14 +172,14 @@ function postimage(entry, base) {
     cursor = at + remove;
   }
   const result = Buffer.from(out + lines.slice(cursor).join(''));
-  if (sha(result) !== (entry.previous ?? after)) fail(`Patched hash mismatch: ${file}`);
-  return entry.previous ? upgradeImage(entry, result) : result;
+  if (sha(result) !== (entry.previous ?? entry.refreshBase ?? after)) fail(`Patched hash mismatch: ${file}`);
+  return transform ? upgradeImage(entry, result) : result;
 }
 function snapshot(root, files) {
   return files.map(entry => {
     const value = bytes(root, entry.file);
     const digest = value === null ? null : sha(value);
-    const state = digest === entry.before ? 'stock' : digest === entry.after ? 'patched' : digest === entry.previous ? 'previous' : fail(`Refusing unknown bytes: ${entry.file}`);
+    const state = digest === entry.before ? 'stock' : digest === entry.after ? 'patched' : (digest === entry.previous || digest === entry.refreshBase) ? 'previous' : fail(`Refusing unknown bytes: ${entry.file}`);
     return { entry, value, state, digest };
   });
 }
@@ -181,7 +210,7 @@ function restoreRows(root, plan, digest) {
     return pre;
   });
 }
-export function run(action, packageRoot) {
+export async function run(action, packageRoot) {
   const root = assertStockVersion(packageRoot);
   const { files, digest } = loadManifest();
   const plan = snapshot(root, files);
@@ -205,9 +234,15 @@ export function run(action, packageRoot) {
   const to = action === 'apply' ? plan.map(({ entry, value, state }) => state === 'previous' ? upgradeImage(entry, value) : state === 'stock' ? postimage(entry, value) : value) : restoreRows(root, plan, digest);
   const stateDir = locate(root, storage, 'directory');
   fs.mkdirSync(stateDir, { recursive: true });
-  const lock = locate(root, `${storage}/lock`, 'directory');
-  fs.mkdirSync(lock);
+  const release = await fence.tryInstallationFence(root);
+  if (!release) fail('Pi installation fence busy (legacy orphan requires offline verification)');
   try {
+    // The older overlay installer uses a mkdir lock. Leave a permanent marker
+    // directory so it cannot publish concurrently with the new installer.
+    const legacyOverlay = locate(root, `${storage}/lock`, 'directory');
+    const blocker = locate(root, `${storage}/lock/os-fence`, 'file');
+    if (!read(legacyOverlay)) { fs.mkdirSync(legacyOverlay); saveNew(blocker, Buffer.from('piNen OS fence v1\n')); }
+    else if (bytes(root, `${storage}/lock/os-fence`)?.toString() !== 'piNen OS fence v1\n') fail('Previous overlay writer lock requires offline inspection');
     if (snapshot(root, files).some((row, n) => row.state !== plan[n].state)) fail('Target changed before writing');
     if (action === 'apply') {
       const keep = locate(root, `${storage}/backup`, 'directory');
@@ -227,12 +262,18 @@ export function run(action, packageRoot) {
     }
     if (!snapshot(root, files).every(row => row.state === (action === 'apply' ? 'patched' : 'stock'))) fail('Readback mismatch');
     return action === 'apply' ? 'Applied and verified 94 overlay files; originals retained' : 'Restored and verified all stock hashes; originals retained';
-  } finally { fs.rmdirSync(lock); }
+  } finally { await release(); }
 }
 if (process.argv[1] && samePath(path.resolve(process.argv[1]), fileURLToPath(import.meta.url))) {
   try {
     const [, , action, root, ...extra] = process.argv;
-    if (!action || !root || extra.length) fail('Usage: node install.mjs check|apply|verify|undo <Pi package root>');
-    console.log(run(action, root));
+    if (!action || !root) fail('Usage: node install.mjs check|apply|verify|undo <Pi package root>');
+    if (action === 'legacy-lock-identity' && extra.length === 0) console.log(fence.getLegacyIdentity(assertStockVersion(root)) ?? 'absent');
+    else if (action === 'quarantine-offline-legacy-lock' && extra.length === 1) {
+      const release = await fence.tryInstallationFence(assertStockVersion(root), { offlineLegacyIdentity: extra[0] });
+      if (!release) fail('Legacy lock could not be verified');
+      await release(); console.log('Offline legacy fence quarantined');
+    } else if (extra.length === 0) console.log(await run(action, root));
+    else fail('Unexpected installer arguments');
   } catch (error) { console.error(`Pi overlay: ${error.message}`); process.exitCode = 1; }
 }

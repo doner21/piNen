@@ -36,6 +36,8 @@ $requiredFiles = @(
     'agent/spotify-mcp/package.json', 'agent/spotify-mcp/package-lock.json',
     'agent/pi-overlay/install.mjs', 'agent/pi-overlay/manifest.json', 'agent/pi-overlay/manifest-tui.json', 'agent/pi-overlay/manifest-terminal.json',
     'agent/pi-overlay/terminal-outcome.mjs', 'agent/pi-overlay/settle-cleanup.mjs',
+    'agent/pi-overlay/refresh.mjs', 'agent/pi-overlay/manifest-refresh.json',
+    'agent/window/refresh-fence.cjs', 'agent/window/retry-settings.cjs', 'agent/extensions/context-awareness.ts',
     'agent/auth.example.json', 'agent/mcp.example.json',
     'agent/scripts/skill-preflight.cjs', 'agent/scripts/skill-lint.cjs',
     'agent/scripts/skill-preflight/package.json', 'agent/scripts/skill-preflight/package-lock.json'

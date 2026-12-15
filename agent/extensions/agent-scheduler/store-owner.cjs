@@ -177,11 +177,14 @@ function checkSchedulerSuccessor(owner, resolveSource) {
  if (digest(fs.readFileSync(regular(expectedOwner.path).path)) !== expectedOwner.hash) fail();
  checkSchedulerSource(rec, resolveSource(rec.seal.implementation.scheduler.path));
 }
-function createSchedulerHostAdapter(owner) {
+function createSchedulerHostAdapter(owner, { refresh } = {}) {
  const rec = ownerRecord(owner);
+ const provisional = () => refresh && rec.runtime?.session === refresh.predecessor;
+ const checkPreparation = () => { if (provisional() && !refresh.current() || refresh?.signal.aborted) fail(); };
+ const failure = error => { if (!provisional() && !refresh?.signal.aborted) { rec.failures.push(error); rec.uncertain = true; } };
  return Object.freeze({
   beforeLoad(source, loadIdentity) {
-   checkHost(rec);
+   checkPreparation(); checkHost(rec);
    // Unknown code is still loadable in ordinary configuration. It is not coverage.
    if (rec.runtime?.cooperativeReplacement?.mode === 'reserved') fail();
    if (source.kind !== 'file' || source.entry !== rec.seal.implementation.scheduler.path) {
@@ -204,7 +207,7 @@ function createSchedulerHostAdapter(owner) {
   },
   bindGeneration(grant, generation) {
    if (grant === undefined) return;
-   checkHost(rec); const row = factories.get(grant);
+   checkPreparation(); checkHost(rec); const row = factories.get(grant);
    if (!row || row.rec !== rec || row.state !== 'provisional' || row.generation) fail();
    if (typeof generation.id !== 'string' || !generation.id || (generation.file !== undefined && (typeof generation.file !== 'string' || !path.isAbsolute(generation.file)))) fail();
    if (physical(generation.manager.getCwd()) !== rec.seal.project.path || physical(generation.runner.createContext().cwd) !== rec.seal.project.path) fail();
@@ -216,17 +219,17 @@ function createSchedulerHostAdapter(owner) {
   async joinGeneration(grant) { if (grant !== undefined) await joinFactory(grant); },
   discardUnboundLoad(grant) { if (grant !== undefined) { const row = factories.get(grant); if (!row || row.rec !== rec) fail(); retireFactory(grant); } },
   // Captured native owner, not a factory-supplied capability or event-bus report.
-  loadCleanupFailure(error) { rec.failures.push(error); rec.uncertain = true; },
-  sessionFailure(error) { rec.failures.push(error); rec.uncertain = true; },
+  loadCleanupFailure: failure,
+  sessionFailure: failure,
  });
 }
-async function holdSchedulerForSwitch(owner, session) {
+async function holdSchedulerForSwitch(owner, session, signal) {
  const rec = ownerRecord(owner);
  checkHost(rec);
  if (rec.runtime?.session !== session) fail();
  const rows = [...rec.generations].filter(row => row.state === 'active' && row.generation.session === session);
  if (rows.length !== 1 || typeof rows[0].hold !== 'function') fail();
- return rows[0].hold();
+ return rows[0].hold(signal);
 }
 function registerSchedulerCleanup(grant, cleanup, unavailable, hold) {
  if (grant === undefined) return;
@@ -272,7 +275,7 @@ async function submitTerminalCheck(owner, session, outcome) {
  let dispatched=false;
  try {
   const rec = ownerRecord(owner); checkOpenHostIdentity(rec);
-  if (rec.runtime?.session !== session || !outcome || !['provider-error','settle-error','uncovered-work'].includes(outcome.reason)
+  if (rec.runtime?.session !== session || !outcome || !['provider-error','settle-error','uncovered-work','refresh-error'].includes(outcome.reason)
    || typeof outcome.run !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(outcome.run)) return 'ineligible';
   const rows = [...rec.generations].filter(r => r.state === 'active' && r.generation?.session === session);
   if (rows.length !== 1) return 'ineligible';

@@ -824,10 +824,11 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 			switchingRequest = request;
 			const observation = createReplacementObservation(request.requestId, Boolean(kickoff));
 			let kickoffSent = false;
-			let result: { cancelled: boolean };
+			let result: { cancelled: boolean; failure?: { code: string } };
 			try {
 				result = await ctx.newSession({
 					parentSession,
+					refreshRequestId: request.requestId,
 					onProgress: observation.onProgress,
 					withSession: kickoff
 						? async (sessionCtx) => {
@@ -841,7 +842,7 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 								observation.kickoff("accepted");
 								// Exact captured request only, including a late rejection after
 								// another request starts. Acceptance is NOT resumed work.
-								void pending.catch(() => { observation.kickoff("failed"); });
+								void pending.catch(() => { observation.kickoff("failed"); sessionCtx.reportKickoffFailure?.(); });
 							} catch (error) {
 								observation.kickoff("failed");
 								throw error;
@@ -864,7 +865,8 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 					newSessionCancelled: true,
 					newSessionSilentlyFailed: false,
 					executeCommandRejected: false,
-					error: "ctx.newSession() returned { cancelled: true } — session_before_switch veto; current session preserved; no automatic retry",
+					error: result.failure ? "Managed refresh was refused; see exact request outcome. The current session was preserved without retry." :
+						"Session switch cancelled before replacement; see exact request outcome. No automatic retry.",
 					cwd,
 				}, cwd);
 			}
