@@ -201,7 +201,7 @@ test('CLI refuses mixed known postimages or a partial backup without fetching or
   assert.deepEqual(fs.readdirSync(partial), ['0.original']);
 });
 
-test('recovery rechecks the exact target bytes and backup absence after downloading', t => {
+test('recovery rechecks targets, receipts and package identity after downloading', async t => {
   for (const changed of ['target', 'backup']) {
     const root = fixture(t);
     writePreviousOverlay(root);
@@ -220,6 +220,27 @@ test('recovery rechecks the exact target bytes and backup absence after download
       assert.ok(!fs.existsSync(receipt));
     } else assert.deepEqual(fs.readdirSync(receipt), []);
     assert.deepEqual(hashes(root), pre);
+  }
+
+  for (const rel of packageFiles) {
+    const field = rel.includes('/pi-ai/') ? 'name' : 'version';
+    await t.test(`refuses ${field} drift in ${rel}`, t => {
+      const root = fixture(t);
+      writePreviousOverlay(root, { hideAutocomplete: true });
+      const pre = hashes(root);
+      const manifest = path.join(root, rel);
+      const meta = JSON.parse(fs.readFileSync(manifest));
+      const drifted = JSON.stringify({ ...meta, [field]: field === 'name' ? 'not-pi-ai' : '0.87.2' });
+      const preload = stubFetch(root, `if (url.includes('/pi-tui/-/')) {
+        require('node:fs').writeFileSync(${JSON.stringify(manifest)}, ${JSON.stringify(drifted)});
+      } return fetch(url, options);`);
+      const result = cli(root, 'apply', preload);
+      assert.equal(result.status, 1, result.stdout);
+      assert.equal(result.stderr.trim(), `Pi overlay: Expected ${meta.name}@0.87.1`);
+      assert.equal(fs.readFileSync(manifest, 'utf8'), drifted);
+      assert.deepEqual(hashes(root), pre);
+      assert.ok(!fs.existsSync(path.join(root, backup)));
+    });
   }
 });
 

@@ -340,6 +340,8 @@ export async function run(action, packageRoot) {
   const release = await fence.tryInstallationFence(root);
   if (!release) fail('Pi installation fence busy (legacy orphan requires offline verification)');
   try {
+    // Package manifests are not overlay targets and may have changed during recovery.
+    if (!samePath(assertStockVersion(root), root)) fail('Pi package root changed before writing');
     if (snapshot(root, files).some((row, n) => row.digest !== plan[n].digest)) fail('Target changed before writing');
     if (newBackup && read(locate(root, backupDirectory, 'directory'))) fail('Original-code backup appeared before publication');
     // The older overlay installer uses a mkdir lock. Leave a permanent marker
