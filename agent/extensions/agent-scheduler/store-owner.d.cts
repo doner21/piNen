@@ -9,9 +9,15 @@ export function reconcileSchedulerClaim(id: string, claimToken: string, restore:
 export function attachSchedulerRuntime(owner: object, runtime: object): void;
 export function createSchedulerHostAdapter(owner: object): ExtensionHostAdapter;
 export function registerSchedulerCleanup(grant: unknown, cleanup: () => Promise<void>, unavailable: () => void, hold?: () => Promise<() => void>): void;
+export interface SchedulerSettleSignal { readonly run: string; readonly reason: 'provider-error' | 'settle-error' | 'uncovered-work'; }
+export function registerSettleReceiver(grant: unknown, receiver: (signal: SchedulerSettleSignal) => Promise<'accepted' | 'unavailable' | 'ineligible'>, readCoverage?: (run: string) => Promise<{id:string; dueAt:number} | undefined>): void;
+export function readTerminalCoverage(owner: object, session: object, run: string): Promise<{status:'verified'; id:string; dueAt:number} | undefined>;
+export function submitTerminalCheck(owner: object, session: object, outcome: SchedulerSettleSignal): Promise<'accepted' | 'ineligible' | 'not-written' | 'unknown'>;
+export function notifySchedulerSettled(owner: object, session: object, outcome: SchedulerSettleSignal): Promise<'accepted' | 'unavailable'>;
 export function admitSharedNamespace(directory: string): void;
 export function validateSchedulerGeneration(grant: unknown, directory: string, view: object): void;
-export function runSchedulerStorage<T>(grant: unknown, directory: string, view: object, fn: () => T | Promise<T>, forward: () => void): Promise<T>;
+export function runSchedulerStorage<T>(grant: unknown, directory: string, view: object, fn: () => T | Promise<T>, forward: () => false | void): Promise<T>;
+export function isStaleSchedulerEpoch(error: unknown): boolean;
 export function storagePaths(): SchedulerPaths;
 export function assertStorage(): void;
 /** Current native operation's optional-discovery disposition; grants no effects. */

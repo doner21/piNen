@@ -1,0 +1,51 @@
+'use strict';
+const {createCheckinBoundary}=require('../extensions/agent-scheduler/settle-checkin.cjs');
+// Install only on a managed SDK session. No public extension event, prompt, or
+// tool entry point. A read-only deadline can never dispatch a native submission.
+function bindTerminalCheckin({session,owner,currentSession,register,native,record,notifyUnavailable,setTimer=setTimeout,clearTimer=clearTimeout}) {
+ let incident,scheduledDecision,closed=false;
+ const retire=()=>{if(closed)return;closed=true;incident?.boundary.close();};
+ const unregister=register(session,async signal=>{
+  if(closed || currentSession()!==session || !signal || !['provider-error','settle-error','uncovered-work'].includes(signal.reason)) return;
+  const manager=session.sessionManager, runner=session.extensionRunner, generation=runner.participationGeneration;
+  const file=session.sessionFile, id=session.sessionId, model=session.model, thinking=session.thinkingLevel, leaf=manager.getLeafId();
+  const latest=manager.getBranch().findLast(x=>x.type==='message' && x.message.role==='user');
+  if(!latest || !leaf || !file || !id)return;
+  const content=latest.message.content,text=typeof content==='string'?content:Array.isArray(content)?content.filter(x=>x.type==='text').map(x=>x.text).join('\n'):'';
+  if(/^\[Agent Scheduler Wake-Up\]\r?\nSchedule: #settle-/.test(text))return;
+  const isCurrent=()=>!closed && currentSession()===session && session.sessionManager===manager && session.extensionRunner===runner &&
+   runner.participationGeneration===generation && session.sessionId===id && session.sessionFile===file && manager.getLeafId()===leaf && session.model===model && session.thinkingLevel===thinking;
+  if(!isCurrent())return;
+  if(signal.reason==='uncovered-work'){
+   // Unlike a terminal error this signal is not itself an incident. Unknown
+   // eligibility must not displace another boundary or start a fallback timer.
+   if(!text.startsWith('[Agent Scheduler Wake-Up]\nSchedule: #sched-'))return;
+   if(scheduledDecision?.run===signal.run)return scheduledDecision.promise;
+   const row={run:signal.run};scheduledDecision=row;
+   row.promise=Promise.resolve().then(async()=>{
+    if(!isCurrent())return;
+    const status=await native.submitTerminalCheck(owner,session,signal);
+    if(!isCurrent() || status!=='accepted')return;
+    const receipt=await native.readTerminalCoverage(owner,session,signal.run);
+    if(isCurrent() && receipt?.status==='verified')record({reason:signal.reason,dueAt:receipt.dueAt,status:'durable'});
+   });return row.promise;
+  }
+  if(incident?.run===signal.run)return incident.promise;
+  incident?.boundary.close();
+  const boundary=createCheckinBoundary({now:Date.now,isCurrent,isIdle:()=>session.isIdle===true && !session.agent.hasQueuedMessages(),record,notifyUnavailable,setTimer,clearTimer,
+   ensure:async(_e,{readOnly})=>{
+    if(!isCurrent())return {status:'ineligible'};
+    const result=readOnly?'unknown':await native.submitTerminalCheck(owner,session,signal);
+    if(result==='ineligible' || !isCurrent())return {status:'ineligible'};
+    const receipt=await native.readTerminalCoverage(owner,session,signal.run);
+    if(!isCurrent())return {status:'ineligible'};
+    return receipt ?? {status:result==='not-written'?'not-written':'unknown'};
+   }});
+  const row={run:signal.run,boundary};incident=row;
+  // No work authority is inferred from a host signal; native eligibility is decisive.
+  row.promise=boundary.observe({session:file,branch:leaf,run:signal.run,reason:signal.reason,origin:text.startsWith('[Agent Scheduler Wake-Up]\n')?'scheduled':'ordinary',work:'none',final:true});
+  return row.promise;
+ },retire);
+ return ()=>{try{retire();}finally{unregister();}};
+}
+module.exports={bindTerminalCheckin};

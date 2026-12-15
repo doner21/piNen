@@ -120,7 +120,8 @@ export type ScheduleStatus =
 export type ScheduleCreatedBy = "tool" | "slash";
 
 export interface ScheduleRecord {
-	kind?: "watchdog-v1";
+	kind?: "watchdog-v1" | "settle-inspection-v1";
+	incident?: { sessionId: string; branchEntry: string; run: string };
 	watchdogOwner?: { sessionKey: string; sessionId: string; workId: string };
 	/** Explicit ownership, never inferred from a label. */
 	recoveryOwner?: { sessionKey: string; workId: string };
@@ -157,6 +158,8 @@ export interface ScheduleRecord {
 	triggeredAt?: number;
 	/** Epoch ms when the message was actually delivered. */
 	deliveredAt?: number;
+	/** Unique persisted user entry observed during confirmation; never backfill legacy records. */
+	deliveryEntryId?: string;
 	/** Epoch ms when cancelled. */
 	cancelledAt?: number;
 	/** Reason for failure. */
@@ -696,6 +699,7 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 			store.schedules[id] = {
 				id: r.id,
 				kind: r.kind,
+				incident: r.incident,
 				watchdogOwner: r.watchdogOwner,
 				recoveryOwner: r.recoveryOwner,
 				recoveryConditional: r.recoveryConditional === true,
@@ -717,6 +721,7 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 				claimToken: r.claimToken,
 				triggeredAt: r.triggeredAt,
 				deliveredAt: r.deliveredAt,
+				deliveryEntryId: r.status === 'delivered' && typeof r.deliveryEntryId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(r.deliveryEntryId) ? r.deliveryEntryId : undefined,
 				cancelledAt: r.cancelledAt,
 				failureReason: r.failureReason,
 				overdue: r.overdue,
@@ -728,10 +733,16 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 				|| ![r.targetSessionFile, r.originSessionFile].some(value => typeof value === "string" && value.trim().length > 0));
 			const invalidIdentity = [r.successorId, r.predecessorId].some(value => value !== undefined
 				&& (typeof value !== "string" || !value.trim() || value.trim() !== value || value === r.id));
-			const invalidCheck = (r.kind !== undefined || r.watchdogOwner !== undefined) && (r.kind !== "watchdog-v1" || !r.watchdogOwner
+			const settle = id.startsWith('settle-') || r.kind === 'settle-inspection-v1' || r.incident !== undefined;
+			const invalidSettle = settle && !(id === r.id && id.startsWith('settle-') && r.kind === 'settle-inspection-v1'
+				&& r.recoveryOwner && typeof r.targetSessionFile === 'string' && !!r.targetSessionFile && r.targetSessionFile === r.originSessionFile
+				&& r.recoveryOwner.sessionKey === normalizeSessionFileKey(r.targetSessionFile) && typeof r.recoveryOwner.workId === 'string' && !!r.recoveryOwner.workId
+				&& r.incident && [r.incident.sessionId,r.incident.branchEntry,r.incident.run].every(v => typeof v === 'string' && v.length > 0 && v.length <= 128)
+				&& r.watchdogOwner === undefined && r.coordinatorOwner === undefined && r.successorInMinutes === undefined && r.successorId === undefined && r.predecessorId === undefined);
+			const invalidCheck = !settle && (r.kind !== undefined || r.watchdogOwner !== undefined) && (r.kind !== "watchdog-v1" || !r.watchdogOwner
 				|| ![r.watchdogOwner.sessionKey, r.watchdogOwner.sessionId, r.watchdogOwner.workId].every(v => typeof v === "string" && !!v)
 				|| !deliveryTargetSessionFile(r) || r.recoveryOwner !== undefined || r.successorInMinutes !== undefined);
-			if (invalidDelay || invalidIdentity || invalidCheck) {
+			if (invalidDelay || invalidIdentity || invalidCheck || invalidSettle) {
 				normalized.status = "failed";
 				normalized.failureReason = [r.failureReason, "Invalid persisted successor contract; delivery refused."].filter(Boolean).join("; ");
 				delete normalized.successorInMinutes;
@@ -987,8 +998,8 @@ async function readStoreRaw(readOnly = false, recoveryObservation?: { available:
 	const { store: storePath, dir } = storeOwner.storagePaths();
 	if (!readOnly) try {
 		await fsp.mkdir(dir, { recursive: true });
-	} catch {
-		/* ignore */
+	} catch (error) {
+		if (storeOwner.isStaleSchedulerEpoch(error)) throw error;
 	}
 	try {
 		const raw = await fsp.readFile(storePath, "utf8");
@@ -1016,6 +1027,7 @@ async function readStoreRaw(readOnly = false, recoveryObservation?: { available:
 		return readOnly ? parsed : normalized;
 	} catch (e) {
 		const err = e as NodeJS.ErrnoException;
+		if (storeOwner.isStaleSchedulerEpoch(e)) throw e;
 		if (!readOnly && err.code === "ENOENT") return emptyStore();
 		// An established unreadable/corrupt store is NOT first use. Never replace
 		// it with fresh recovery authority (or destroy ordinary schedules).
@@ -1179,7 +1191,7 @@ class SchedulerRuntime {
 	private inputRevision = 0;
 	private closed = false;
 
-	private recoveryGuard: { generation: number; inputRevision: number; work: WorkState } | undefined;
+	private recoveryGuard: { generation: number; inputRevision: number; work: WorkState; terminal?: boolean } | undefined;
 	private finalAssistant: { stopReason?: string; errorMessage?: string } | undefined;
 	private established = new Set<string>();
 	private recoveryUnavailable = false;
@@ -1234,6 +1246,98 @@ class SchedulerRuntime {
 			const g = this.participation;
 			if (g) { g.known = false; g.uncertain = true; g.revision++; }
 		}, () => this.holdForSwitch());
+		if (capability !== undefined) storeOwner.registerSettleReceiver(capability, signal => this.ensureTerminalCheck(signal.run, signal.reason === 'uncovered-work'), run => this.readArmedCoverage(run));
+	}
+
+	private terminalPending?: { key: string; result: Promise<'accepted' | 'unavailable' | 'ineligible'> };
+	// The envelope is a lookup hint, not a grant. Match the latest user entry
+	// to an ordinary, confirmed delivery and separately verify current work.
+	private scheduledSource(store: SchedulerStore, ctx: ExtensionContext): string | undefined {
+		const identity = this.identity(ctx), file = ctx.sessionManager.getSessionFile();
+		const work = identity && store.recovery?.works[identity.sessionKey];
+		if (!file || !work || store.recovery?.blocked || this.recoveryUnavailable || work.state !== 'active' || work.consumed || !this.eligible(work, ctx)
+			|| !(work.remainingObligation?.task.trim() || work.nextTask.trim()) || work.worker !== 'none' || work.mutation !== 'clear') return;
+		const entry = ctx.sessionManager.getBranch().slice().reverse().find(e => e.type === 'message' && e.message.role === 'user');
+		if (entry?.type !== 'message' || entry.message.role !== 'user' || !entry.id) return;
+		const text = this.messageText(entry.message), id = /^\[Agent Scheduler Wake-Up\]\nSchedule: #(sched-[a-z0-9]+-[a-f0-9]{6})(?:\s|$)/.exec(text)?.[1];
+		const rec = id && store.schedules[id];
+		if (!rec || rec.id !== id || rec.kind || rec.incident || rec.watchdogOwner || rec.recoveryOwner || rec.coordinatorOwner || rec.status !== 'delivered'
+			|| rec.deliveryEntryId !== entry.id || !rec.claimToken || !rec.triggeredAt || !rec.deliveredAt || rec.targetSessionFile !== file || rec.originSessionFile !== file
+			|| !this.matchesCurrentSession(rec) || text !== buildWakeEnvelope(rec, rec.triggeredAt)) return;
+		return JSON.stringify([work.workId,entry.id,rec.id,rec.claimToken]);
+	}
+
+	private ensureTerminalCheck(run: string, scheduled: boolean): Promise<'accepted' | 'unavailable' | 'ineligible'> {
+		const g = this.participation;
+		if (!g || !this.valid(g) || this.recoveryGuard || this.switchHeld || this.isTerminalInspection(g.ctx)) return Promise.resolve('ineligible');
+		const ctx = g.ctx, branchEntry = ctx.sessionManager.getBranch().at(-1)?.id;
+		const key = JSON.stringify([this.generation,g.id,branchEntry,run,scheduled]);
+		if (this.terminalPending) return this.terminalPending.key === key ? this.terminalPending.result : Promise.resolve('unavailable');
+		const stable = () => this.valid(g) && !this.switchHeld && !g.uncertain && !this.firing && !this.pendingConfirmations.size && !this.recoveryGuard
+			&& !ctx.signal?.aborted && ctx.sessionManager.getBranch().at(-1)?.id === branchEntry;
+		const result = (async (): Promise<'accepted' | 'unavailable' | 'ineligible'> => {
+			const source = scheduled ? await this.track(ctx, async owner => {
+				const store = await readStoreRaw(true); this.check(owner);
+				return stable() ? this.scheduledSource(store,ctx) : undefined;
+			}) : undefined;
+			if (scheduled && !source) return 'ineligible';
+			if (await this.readArmedCoverage(run)) return stable() ? 'accepted' : 'unavailable';
+			if (!stable() || !branchEntry || !g.file) return 'unavailable';
+			return this.track(ctx, async owner => {
+				const id = await this.persistCurrentMutation(owner, store => {
+					if (!stable()) return;
+					if (scheduled && this.scheduledSource(store,ctx) !== source) return false;
+					const identity = this.identity(ctx), r = this.recoveryState(store, ctx), w = identity && r.works[identity.sessionKey];
+					if (r.blocked) return;
+					if (!w || ['stopped','paused','done'].includes(w.state)) return false;
+					if (w.consumed || !this.eligible(w, ctx)) return;
+					const records = Object.values(store.schedules);
+					const prior = records.find(s => s.incident?.run === run && s.incident.sessionId === g.id && s.incident.branchEntry === branchEntry && s.targetSessionFile === g.file);
+					if (prior) return prior.status === 'pending' && prior.recoveryOwner?.workId === w.workId ? prior.id : undefined;
+					if (records.some(s => this.matchesCurrentSession(s) && (s.status === 'delivering' || (s.status === 'pending' && (s.recoveryOwner || s.dueAt <= Date.now()+300000))))) return;
+					const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`, now = Date.now();
+					store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry}, recoveryOwner:{sessionKey:w.sessionKey,workId:w.workId},
+						message:'Read-only terminal check-in: report current status only. No task, tool or worker replay.', status:'pending', createdAt:now, dueAt:now+300000,
+						originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };
+					return id;
+				});
+				if (id === false) return 'ineligible';
+				if (!stable() || !id) return 'unavailable';
+				await this.armTimer(owner, ctx);
+				const timer = this.timer, rev = this.armRevision, rec = (await readStoreRaw(true)).schedules[id];
+				this.check(owner);
+				return stable() && timer && timer === this.timer && rev === this.armRevision && this.armedId === id && rec?.status === 'pending'
+					&& rec.targetSessionFile === g.file && rec.incident?.run === run && rec.incident.branchEntry === branchEntry && rec.incident.sessionId === g.id ? 'accepted' : 'unavailable';
+			});
+		})();
+		this.terminalPending = {key,result};
+		const clear = () => { if (this.terminalPending?.result === result) this.terminalPending = undefined; };
+		void result.then(clear,clear); return result;
+	}
+
+	// Receipt for existing coverage only. Do not arm a second timer, create
+	// work, or consume a claim while checking whether a near-term wake exists.
+	private async readArmedCoverage(run: string): Promise<{id: string; dueAt: number} | undefined> {
+		const g = this.participation, timer = this.timer, id = this.armedId, revision = this.armRevision;
+		if (!g || !g.file || !timer || !id || this.isTerminalInspection(g.ctx)) return;
+		const branchEntry = g.ctx.sessionManager.getBranch().at(-1)?.id;
+		const stable = () => this.valid(g) && !this.closed && !this.switchHeld && !g.uncertain && !this.firing
+			&& !this.pendingConfirmations.size && this.armRevision === revision && this.timer === timer && this.armedId === id;
+		if (!stable()) return;
+		const covered = await this.track(g.ctx, async owner => {
+			const store = await readStoreRaw(true), rec = store.schedules[id];
+			this.check(owner);
+			const now = Date.now();
+			if (!rec || rec.id !== id || rec.status !== 'pending' || rec.coordinatorOwner || rec.targetSessionFile !== g.file
+				|| !this.matchesCurrentSession(rec) || this.isSuppressed(rec.dueAt) || rec.dueAt <= now || rec.dueAt > now + 300_000) return;
+			if (rec.kind || rec.recoveryOwner) {
+				const work = rec.recoveryOwner && store.recovery?.works[rec.recoveryOwner.sessionKey];
+				if (rec.kind !== 'settle-inspection-v1' || rec.incident?.run !== run || rec.incident.branchEntry !== branchEntry || rec.incident.sessionId !== g.id
+					|| !work || work.workId !== rec.recoveryOwner?.workId || work.consumed || store.recovery?.blocked || !this.eligible(work, g.ctx)) return;
+			}
+			return {id, dueAt:rec.dueAt};
+		});
+		return stable() && g.ctx.sessionManager.getBranch().at(-1)?.id === branchEntry ? covered : undefined;
 	}
 
 	// Hold new wake dispatch while previously admitted Scheduler work drains
@@ -1592,7 +1696,11 @@ class SchedulerRuntime {
 				});
 			}
 			return value as T;
-		}, () => this.checkLocal(owner));
+		}, () => {
+			// A changed model/tree epoch is not by itself loss of the physical owner.
+			if (owner.active && owner.version !== this.generation && this.valid(g)) return false;
+			this.checkLocal(owner);
+		});
 		void result.then(value => { finish(); resolve(value); }, error => { this.unknown(g); finish(); reject(error); });
 		return operation;
 	}
@@ -2018,10 +2126,11 @@ class SchedulerRuntime {
 			return;
 		}
 		if (entries.length === 0) return;
-		const observed = new Map<string, { at: number; text: string }>();
+		const observed = new Map<string, { at: number; text: string; entryId?: string }>();
 		for (const entry of entries) {
 			if (!entry || typeof entry !== "object") continue;
 			const candidate = entry as {
+				id?: string;
 				type?: string;
 				timestamp?: string;
 				message?: { role?: string; timestamp?: number; content?: unknown };
@@ -2034,7 +2143,7 @@ class SchedulerRuntime {
 			const entryTimestamp = candidate.timestamp ? Date.parse(candidate.timestamp) : Number.NaN;
 			observed.set(
 				id,
-				{ text, at: Math.max(
+				{ text, entryId: !observed.has(id) && typeof candidate.id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(candidate.id) ? candidate.id : undefined, at: Math.max(
 					Number.isFinite(entryTimestamp) ? entryTimestamp : 0,
 					typeof candidate.message.timestamp === "number" ? candidate.message.timestamp : 0,
 				) },
@@ -2053,6 +2162,7 @@ class SchedulerRuntime {
 					|| observation.text !== buildWakeEnvelope(rec, rec.triggeredAt)
 					|| (pending && (!pending.sent || pending.envelope !== observation.text))) continue;
 				rec.status = "delivered";
+				rec.deliveryEntryId = observation.entryId;
 				rec.deliveredAt = Math.max(Date.now(), observation.at);
 				rec.updatedAt = rec.deliveredAt;
 				confirmed.push({ id, pending });
@@ -2109,7 +2219,8 @@ class SchedulerRuntime {
 			if (rec.recoveryOwner) {
 				work = store.recovery?.works[rec.recoveryOwner.sessionKey];
 				if (!ctx || this.recoveryState(store, ctx).blocked || !work || work.workId !== rec.recoveryOwner.workId
-					|| work.consumed || !this.eligible(work, ctx)) {
+					|| work.consumed || !this.eligible(work, ctx) || (rec.incident && (rec.incident.sessionId !== work.sessionId
+						|| !ctx.sessionManager.getBranch().some(entry => entry.id === rec.incident!.branchEntry)))) {
 					rec.status = "cancelled";
 					rec.cancelledAt = Date.now();
 					return null;
@@ -2176,7 +2287,7 @@ class SchedulerRuntime {
 
 		this.check(owner);
 		const envelope = buildWakeEnvelope(claim.claimed, claim.triggeredAt!);
-		if (claim.work) this.recoveryGuard = { generation, inputRevision, work: claim.work };
+		if (claim.work) this.recoveryGuard = { generation, inputRevision, work: claim.work, terminal: id.startsWith('settle-') };
 		pending.envelope = envelope;
 		pending.sent = true;
 		// Sending this wake consumes the current safe boundary. Keep all other
@@ -2732,6 +2843,7 @@ class SchedulerRuntime {
 		}
 		const matching = Object.values(store.schedules).filter(r => (r.status === "pending" || r.status === "delivering")
 			&& r.kind !== "watchdog-v1" && this.matchesCurrentSession(r));
+		if (matching.some(r => r.kind === 'settle-inspection-v1' && r.recoveryOwner?.workId === w.workId)) return;
 		if (matching.some(r => !r.recoveryOwner)) { this.retireOwned(store, w); return; }
 		if (matching.length) {
 			// Refresh only an unclaimed owned inspection's context, not its due time,
@@ -2792,7 +2904,7 @@ class SchedulerRuntime {
 			if (rec?.recoveryOwner && rec.triggeredAt && this.matchesCurrentSession(rec) && text === buildWakeEnvelope(rec, rec.triggeredAt)) {
 				const work = store.recovery?.works[rec.recoveryOwner.sessionKey];
 				if (work && rec.recoveryOwner.workId === work.workId)
-					this.recoveryGuard = { generation, inputRevision: this.inputRevision, work: { ...work } };
+					this.recoveryGuard = { generation, inputRevision: this.inputRevision, work: { ...work }, terminal: rec.kind === 'settle-inspection-v1' };
 				return false;
 			}
 			// An ordinary scheduler receipt is ordinary accepted work, not an
@@ -2990,7 +3102,23 @@ class SchedulerRuntime {
 			content: this.inspectionText(claim), details: { workId: claim.workId } }], continue: true };
 	}
 
+	isTerminalInspection(ctx: ExtensionContext): boolean {
+		if (this.recoveryGuard?.terminal) return true;
+		// On reload the accepted entry can outlive all in-memory guards, and
+		// the store may no longer be readable. A reserved inspection envelope
+		// can narrow tool admission, never grant it. Do not wait for I/O to
+		// restore the restriction or infer ordinary authority from a missing row.
+		const entry = ctx.sessionManager?.getBranch?.().slice().reverse().find(e => e.type === 'message' && e.message.role === 'user');
+		return entry?.type === 'message' && /^\[Agent Scheduler Wake-Up\]\r?\nSchedule: #settle-/.test(this.messageText(entry.message));
+	}
+
 	guardTool(event: ToolCallEvent, ctx: ExtensionContext) {
+		if (this.isTerminalInspection(ctx)) {
+			const readOnly = ['read','grep','find','ls'].includes(event.toolName)
+				|| (event.toolName === 'agent_scheduler' && event.input.action === 'inspect' && Object.keys(event.input).length === 1);
+			if (!readOnly) return {block:true, reason:'Terminal check-in is read-only; no work or tool replay.', terminate:true};
+			if (event.toolName === 'agent_scheduler') return; // inspectReadOnly performs its own current-generation admission
+		}
 		const guard = this.recoveryGuard;
 		if (!guard) return;
 		const valid = this.current(guard.generation, ctx) && guard.inputRevision === this.inputRevision && this.eligible(guard.work, ctx);
@@ -3001,6 +3129,28 @@ class SchedulerRuntime {
 					&& (event.input.workState ? ["paused", "stopped", "done"].includes(String(event.input.workState))
 						: Object.keys(event.input).every(key => ["action", "workId"].includes(key))))));
 		if (!valid || !inspect) return { block: true, reason: "Owned recovery is read-only inspection/status only; no tool/worker replay.", terminate: true };
+	}
+
+	async onToolCall(event: ToolCallEvent, ctx: ExtensionContext) {
+		// Enforce recovery restrictions independently of optional progress bookkeeping.
+		const refusal = this.guardTool(event, ctx);
+		if (refusal) return refusal;
+		if (event.toolName === "agent_scheduler") return; // executeTool has its own admission; inspect stays read-only.
+		if (["read", "grep", "find", "ls"].includes(event.toolName)) return;
+		const guard = this.recoveryGuard, generation = this.participation;
+		try {
+			await this.track(ctx, async owner => {
+				await this.captureOperation(owner, event, ctx);
+				await this.noteMutation(owner, ctx);
+			});
+		} catch {
+			// Failed bookkeeping is not evidence of progress or a clean mutation.
+			this.operations.delete(event.toolCallId);
+			if (generation === this.participation) this.recoveryUnavailable = true;
+		}
+		if (guard !== this.recoveryGuard || generation !== this.participation)
+			return { block: true, reason: "Scheduler participation changed during tool admission.", terminate: true };
+		return this.guardTool(event, ctx);
 	}
 
 	async noteMutation(owner: SchedulerOwner, ctx: ExtensionContext): Promise<void> {
@@ -3087,18 +3237,7 @@ function registerAgentScheduler(
 	pi.on("session_tree", (_event, ctx) => runtime.track(ctx, owner => { runtime.invalidate(owner); runtime.rearm(owner, ctx); }));
 	pi.on("model_select", (_event, ctx) => runtime.track(ctx, owner => { runtime.invalidate(owner); runtime.rearm(owner, ctx); }));
 	pi.on("thinking_level_select", (_event, ctx) => runtime.track(ctx, owner => { runtime.invalidate(owner); runtime.rearm(owner, ctx); }));
-	pi.on("tool_call", (event, ctx) => {
-		// Public observation owns no mutation-capable Scheduler frame, including
-		// discovery in own()'s suffix. Keep the actual owned-recovery restriction:
-		// inspect is not newly admitted as an automatic recovery tool.
-		if (event.toolName === "agent_scheduler" && event.input.action === "inspect") return runtime.guardTool(event, ctx);
-		return runtime.track(ctx, async owner => {
-			const refusal = runtime.guardTool(event, ctx);
-			if (refusal) return refusal;
-			await runtime.captureOperation(owner, event, ctx);
-			if (!["read", "grep", "find", "ls", "agent_scheduler"].includes(event.toolName)) await runtime.noteMutation(owner, ctx);
-		});
-	});
+	pi.on("tool_call", (event, ctx) => runtime.onToolCall(event, ctx));
 	pi.on("turn_end", (_event, ctx) => runtime.track(ctx, owner => runtime.rearm(owner, ctx)));
 	pi.on("context", (_event, ctx) => runtime.track(ctx, owner => runtime.onContext(owner, ctx)));
 	pi.on("agent_settled", (_event, ctx) => runtime.settledEvent(ctx));
@@ -3130,7 +3269,11 @@ function registerAgentScheduler(
 				if (Object.keys(params).some(k => k !== "action")) throw new Error("Observation accepts no mutation or routing fields");
 				return runtime.inspectReadOnly(ctx, _signal);
 			}
-			return runtime.track(ctx, owner => runtime.executeTool(owner, params, ctx));
+			if (runtime.isTerminalInspection(ctx)) throw new Error('Terminal check-in permits only read-only scheduler inspect');
+			return runtime.track(ctx, owner => {
+				if (runtime.isTerminalInspection(ctx)) throw new Error('Terminal check-in permits only read-only scheduler inspect');
+				return runtime.executeTool(owner, params, ctx);
+			});
 		},
 	});
 

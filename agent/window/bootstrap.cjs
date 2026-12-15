@@ -242,7 +242,7 @@ async function createRuntime(request, requestFile) {
  windows.bindWindowHostAdmission(() => hostOwnership.unsupported('unqualified external window launch'));
  const { composeExtensionHostBinding } = await import(pathToFileURL(path.join(dist, 'core', 'extensions', 'host-binding.js')).href);
  const { resolveExtensionSource, clearExtensionCache } = await import(pathToFileURL(path.join(dist, 'core', 'extensions', 'loader.js')).href);
- const { registerHostReloadLoader } = await import(pathToFileURL(path.join(dist, 'core', 'host-work.js')).href);
+ const { registerHostReloadLoader, registerTerminalObserver } = await import(pathToFileURL(path.join(dist, 'core', 'host-work.js')).href);
  let extensionHostBinding;
  await checkRuntimeSelection();
  // Only discovery declarations may refresh from the original launch source.
@@ -574,6 +574,12 @@ async function createRuntime(request, requestFile) {
     ...(route ? { thinkingLevel: route.thinkingLevel } : resources.thinkingLevel !== undefined ? { thinkingLevel: resources.thinkingLevel } : {}) });
    try {
     require('./retry-settings.cjs').guardWindowRetry(created.session);
+    if (owner) require('./terminal-checkin.cjs').bindTerminalCheckin({
+     session:created.session,owner,currentSession:()=>runtime?.session,register:registerTerminalObserver,native:schedulerOwner,
+     record:r=>console.error(`Scheduler check-in ${r.reason} ${r.key} ${r.status} due ${new Date(r.dueAt).toISOString()}`),
+     notifyUnavailable:()=>console.error('Scheduler check-in unavailable. No work replayed.'),
+     setTimer:(cb,ms)=>{const h=setTimeout(cb,ms);h.unref();return h;},
+    });
     await checkRuntimeSelection();
    } catch (e) { created.session.dispose(); throw e; }
    if (!created.session.model || (exact && created.modelFallbackMessage)) { created.session.dispose(); throw Error('Usual model unavailable.'); }
