@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
@@ -14,6 +15,10 @@ const packageFiles = ['package.json', 'node_modules/@earendil-works/pi-ai/packag
 const mirror = 'node_modules/@earendil-works/pi-ai/dist/shared-login/client.mjs';
 const installer = fileURLToPath(new URL('./install.mjs', import.meta.url));
 const backup = '.pinen-overlay-0.87.1/backup';
+const sharedLogin = new URL('../shared-login/', import.meta.url);
+const policyFile = 'patches/runtime-policy.json';
+const publishedPolicy = new URL(policyFile, sharedLogin);
+const require = createRequire(import.meta.url);
 function cli(root, action, preload) {
   const result = spawnSync(process.execPath, [...(preload ? ['--require', preload] : []), installer, action, root], {
     windowsHide: true, encoding: 'utf8', timeout: 60000,
@@ -63,14 +68,71 @@ test('check is read-only; full apply, mirrors, verify, idempotence and undo', as
 test('install path: real terminal observer and final recovery runtime pins, without import hooks', async t => {
   const root=fixture(t);await run('apply',root);
   const pins=Object.assign({}, ...['manifest-terminal.json','manifest-refresh.json'].map(file => JSON.parse(fs.readFileSync(new URL(file,import.meta.url)))));
-  const policy=JSON.parse(fs.readFileSync(new URL('../shared-login/patches/runtime-policy.json',import.meta.url))).targets;
   for(const [file,pin] of Object.entries(pins)){
     assert.equal(createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex'),pin);
-    assert.equal(policy[file],pin);
   }
+  const { validateInstallation } = require(fileURLToPath(new URL('runtime-binding.cjs', sharedLogin)));
+  assert.equal(validateInstallation(path.join(root, 'dist/index.js'), { kind: 'sdk' }), root);
   const host=await import(pathToFileURL(path.join(root,'dist/core/host-work.js')));
   const session={};const off=host.registerTerminalObserver(session,()=>{});off();
   assert.match(await run('verify',root),/Verified/);await run('undo',root);assert.match(await run('check',root),/Stock Pi/);
+});
+
+test('publishing the binding and policy keeps a retained launcher working before upgrade', async t => {
+  const root = fixture(t);
+  writePreviousOverlay(root);
+  const shared = path.join(root, 'fixture-shared-login');
+  fs.mkdirSync(path.join(shared, 'patches'), { recursive: true });
+  // The old validator compares helper bytes including line endings. Use the
+  // reviewed installed bytes rather than this checkout's line endings.
+  for (const file of ['client.mjs', 'protocol.mjs', 'private-state.mjs', 'selector.cjs', 'presentation.cjs']) {
+    fs.copyFileSync(path.join(root, 'dist/shared-login', file), path.join(shared, file));
+  }
+  // Exact archived binding from 332b360. Reconstruct the deployed 79a563c
+  // policy from its path inventory and the reviewed hand-patch hashes.
+  const baseline = new URL('tests/fixtures/pre-overlay-publication/', sharedLogin);
+  const binding = path.join(shared, 'runtime-binding.cjs'), policy = path.join(shared, policyFile);
+  fs.copyFileSync(new URL('runtime-binding.cjs.fixture', baseline), binding);
+  const historicalPaths = JSON.parse(fs.readFileSync(new URL('runtime-policy.paths.json', baseline)));
+  const previousPins = new Map(files.map(({ file, after }) => [file, after]));
+  const legacyPolicy = Object.fromEntries(Object.entries(historicalPaths).map(([group, paths]) =>
+    [group, Object.fromEntries(paths.map(file => [file, previousPins.get(file)]))]));
+  const legacyPolicyText = JSON.stringify(legacyPolicy, null, 2) + '\n';
+  assert.equal(stockHash(legacyPolicyText), '9f65397322d653fc23a556c9bf7469df62c24c59aeda12fda2633188f572d8f5');
+  fs.writeFileSync(policy, legacyPolicyText);
+  const retained = require(binding);
+  const cli = path.join(root, 'dist/bundle/cli.js');
+  assert.equal(retained.validateFreshWindowTarget(cli), root);
+
+  // Publish on disk without reloading the running caller or touching the SDK.
+  fs.copyFileSync(publishedPolicy, policy);
+  assert.equal(retained.validateFreshWindowTarget(cli), root, 'publication alone cannot stop new windows');
+  fs.copyFileSync(new URL('runtime-binding.cjs', sharedLogin), binding);
+  assert.equal(retained.validateFreshWindowTarget(cli), root);
+  delete require.cache[binding];
+  delete require.cache[require.resolve(policy)];
+  const fresh = require(binding);
+  assert.equal(fresh.validateFreshWindowTarget(cli), root);
+
+  const rel = 'dist/core/host-work.js';
+  const target = path.join(root, rel), previous = fs.readFileSync(target);
+  assert.match(await run('apply', root), /Applied and verified/);
+  assert.equal(fresh.validateFreshWindowTarget(cli), root);
+  assert.equal(fresh.validateInstallation(cli), root);
+  assert.throws(() => retained.validateFreshWindowTarget(cli), /SHARED_LOGIN_RUNTIME_UNSUPPORTED/,
+    'the old caller does not gain authority over the new overlay; stop and restart it for apply');
+
+  // A later single-profile publication cannot inherit the upgrade overrides.
+  const changedPolicy = JSON.parse(fs.readFileSync(publishedPolicy));
+  changedPolicy.targets[rel] = '0'.repeat(64);
+  fs.writeFileSync(policy, JSON.stringify(changedPolicy));
+  assert.throws(() => fresh.validateFreshWindowTarget(cli), /SHARED_LOGIN_RUNTIME_UNSUPPORTED/);
+  fs.copyFileSync(publishedPolicy, policy);
+
+  fs.writeFileSync(target, previous);
+  for (const admit of [retained.validateFreshWindowTarget, fresh.validateFreshWindowTarget, fresh.validateInstallation]) {
+    assert.throws(() => admit(cli), /SHARED_LOGIN_RUNTIME_UNSUPPORTED/, 'mixed tree must not reach a launch');
+  }
 });
 
 const stockHash = value => createHash('sha256').update(value).digest('hex');

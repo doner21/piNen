@@ -1,0 +1,33 @@
+{
+  "targets": [
+    "node_modules/@earendil-works/pi-ai/dist/auth/oauth/openai-codex.js",
+    "dist/cli.js",
+    "dist/bundle/cli.js",
+    "dist/main.js",
+    "dist/migrations.js",
+    "dist/cli/auth-check.js",
+    "dist/cli/credential-print.js",
+    "dist/core/model-runtime.js",
+    "dist/core/runtime-credentials.js",
+    "dist/core/auth-storage.js",
+    "node_modules/@earendil-works/pi-ai/dist/compat.js",
+    "node_modules/@earendil-works/pi-ai/dist/models.js",
+    "node_modules/@earendil-works/pi-ai/dist/auth/resolve.js",
+    "dist/bundle/chunks/chunk-OJP47DM6.js",
+    "dist/bundle/chunks/chunk-RCZIEVGO.js",
+    "dist/core/agent-session.js",
+    "dist/core/agent-session-runtime.js",
+    "dist/core/cooperative-replacement.js",
+    "dist/core/host-work.js",
+    "dist/modes/interactive/host-controller.js",
+    "dist/modes/interactive/host-operations.js",
+    "dist/modes/interactive/interactive-mode.js"
+  ],
+  "diagnosticTargets": [
+    "node_modules/@earendil-works/pi-ai/dist/api/openai-codex-responses.js",
+    "dist/bundle/chunks/openai-codex-responses-QDSOTBBO.js"
+  ],
+  "unchangedTargets": [
+    "dist/index.js"
+  ]
+}
