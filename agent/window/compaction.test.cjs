@@ -48,7 +48,7 @@ for (const scenario of ['success', 'long tool turn', 'failure', 'model switch', 
    return { summary: 'One offline summary', details: { readFiles: [], modifiedFiles: [] } };
   };
   const handlers = new Map(), tools = new Map(), resumes = [];
-  exports.default({ on: (name, fn) => handlers.set(name, fn), registerTool: tool => tools.set(tool.name, tool), sendUserMessage: text => resumes.push(text) });
+  exports.default({ on: (name, fn) => handlers.set(name, fn), registerTool: tool => tools.set(tool.name, tool), sendMessage: ({ content }) => resumes.push(content) });
   let busy = true, invokes = 0;
   const real = session.extensionRunner.createContext();
   const ctx = { ...real, isIdle: () => !busy, compact: options => { invokes++; real.compact(options); } };
@@ -104,7 +104,7 @@ for (const outcome of ['retry succeeds', 'retries exhausted', 'aborted']) test(`
   let queue;
   const ext = await loadExtensionFromFactory(pi => exports.default({ ...pi, registerTool(tool) {
    if (tool.name === 'agent_compact') queue = tool.execute;
-  }, sendUserMessage: text => resumes.push(text) }), cwd, createEventBus(), createExtensionRuntime(), '<inline:queued-compaction>');
+  }, sendMessage: ({ content }) => resumes.push(content) }), cwd, createEventBus(), createExtensionRuntime(), '<inline:queued-compaction>');
   session.extensionRunner.extensions.push(ext);
   const ctx = session.extensionRunner.createContext();
   let queued;

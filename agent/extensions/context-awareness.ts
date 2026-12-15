@@ -72,7 +72,10 @@ export default function contextAwareness(pi: ExtensionAPI) {
           try {
             const message = success ? 'Context compacted. Continue the current task without repeating completed actions.' :
               'Compaction did not complete. Continue the current task with the existing context; do not repeat completed actions.';
-            void Promise.resolve(pi.sendUserMessage(message, { deliverAs: 'followUp' })).catch(() => {});
+            // Keep the continuation distinct from new owner input so an existing
+            // read-only scheduler inspection can retain its branch and deadline.
+            pi.sendMessage({ customType: 'context-awareness-compaction-resume', content: message, display: true },
+              { triggerTurn: true, deliverAs: 'followUp' });
           } catch { /* session switched or stopped */ }
         };
         if (latestSummary(ctx) !== request.summary) finish(true); // automatic compaction already did it

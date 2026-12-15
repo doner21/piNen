@@ -97,6 +97,7 @@ const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 1000;
 /** Bound the exact-request lookups in one read-only refresh wake. */
 const MAX_REFRESH_RUNS = 32;
+const TERMINAL_STATUS_MESSAGE = 'Read-only terminal check-in: report current status only. No task, tool or worker replay.';
 /** A `delivering` record older than this is considered crashed -> failed. */
 const STUCK_DELIVERING_MS = 10 * 60 * 1000;
 /** Bounded backoff for transient Windows contention while atomically replacing
@@ -742,8 +743,9 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 				&& (r.incident?.refresh === true ? r.recoveryOwner === undefined && r.incident.statusRoute === undefined :
 					r.incident?.refresh === undefined && r.recoveryOwner?.sessionKey === normalizeSessionFileKey(r.targetSessionFile) && typeof r.recoveryOwner.workId === 'string' && !!r.recoveryOwner.workId)
 				&& r.incident && [r.incident.sessionId,r.incident.branchEntry,r.incident.run].every(v => typeof v === 'string' && v.length > 0 && v.length <= 128)
-				&& (r.incident.additionalRefreshRuns === undefined || (r.incident.refresh === true && Array.isArray(r.incident.additionalRefreshRuns)
-					&& r.incident.additionalRefreshRuns.length < MAX_REFRESH_RUNS
+				&& (r.incident.additionalRefreshRuns === undefined || ((r.incident.refresh === true || r.incident.statusRoute !== undefined)
+					&& Array.isArray(r.incident.additionalRefreshRuns)
+					&& r.incident.additionalRefreshRuns.length + Number(r.incident.refresh === true) <= MAX_REFRESH_RUNS
 					&& r.incident.additionalRefreshRuns.every(run => typeof run === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(run))
 					&& new Set([r.incident.run, ...r.incident.additionalRefreshRuns]).size === r.incident.additionalRefreshRuns.length + 1))
 				&& (r.incident.statusRoute === undefined || (typeof r.incident.statusRoute === 'string' && r.incident.statusRoute.length > 0 && r.incident.statusRoute.length <= 8192))
@@ -1260,6 +1262,10 @@ class SchedulerRuntime {
 
 	private terminalPending?: { key: string; result: Promise<'accepted' | 'unavailable' | 'ineligible'> };
 
+	private refreshRuns(incident: NonNullable<ScheduleRecord['incident']>): string[] {
+		return [...(incident.refresh ? [incident.run] : []), ...(Array.isArray(incident.additionalRefreshRuns) ? incident.additionalRefreshRuns : [])];
+	}
+
 	private refreshMessage(runs: string[]): string {
 		const lookups = runs.map(run => {
 			const file = outcomePath(run);
@@ -1311,7 +1317,7 @@ class SchedulerRuntime {
 						&& !s.coordinatorOwner && !s.watchdogOwner && !s.successorInMinutes && !s.predecessorId && !s.successorId
 						&& s.originSessionFile === g.file && s.targetSessionFile === g.file && this.matchesCurrentSession(s);
 					const staleInspection = (s: ScheduleRecord) => exactUnclaimed(s) && s.kind === 'settle-inspection-v1'
-						&& s.incident?.sessionId === g.id && !this.incidentCurrent(s.incident, ctx);
+						&& s.incident?.sessionId === g.id && !this.inspectionCurrent(store, s, ctx);
 					const w = identity && store.recovery?.works[identity.sessionKey];
 					// Legacy coverage has no incident fence. Only the exact unclaimed
 					// inspection of this session's work may be replaced, not an ordinary wake.
@@ -1326,22 +1332,22 @@ class SchedulerRuntime {
 					const competingWake = (s: ScheduleRecord) => s.kind !== 'watchdog-v1' && this.matchesCurrentSession(s)
 						&& (s.status === 'delivering' || s.status === 'pending' && ((!refresh && s.recoveryOwner) || s.dueAt <= now + 300_000));
 					if (refresh) {
-						const sameSessionRefresh = records.filter(s => s.targetSessionFile === g.file && this.matchesCurrentSession(s)
-							&& s.incident?.refresh && s.incident.sessionId === g.id);
-						const prior = sameSessionRefresh.find(s => s.incident!.run === run || (Array.isArray(s.incident!.additionalRefreshRuns)
-							&& s.incident!.additionalRefreshRuns.includes(run)));
+						const inspections = records.filter(s => s.kind === 'settle-inspection-v1' && s.targetSessionFile === g.file
+							&& this.matchesCurrentSession(s) && s.incident?.sessionId === g.id);
+						const prior = inspections.find(s => this.refreshRuns(s.incident!).includes(run));
 						if (prior) return prior.status === 'pending' ? prior.id : false;
-						const open = sameSessionRefresh.find(s => exactUnclaimed(s) && !superseded.has(s));
+						const open = inspections.find(s => exactUnclaimed(s) && s.dueAt > now && s.dueAt <= now + 300_000
+							&& !!(s.incident!.refresh || s.incident!.statusRoute) && this.inspectionCurrent(store, s, ctx));
 						if (legacy.length > 1 || records.some(s => s !== open && !superseded.has(s) && competingWake(s))) return;
 						if (open) {
 							const incident = open.incident!;
-							const additionalRefreshRuns = [...(incident.additionalRefreshRuns ?? []), run];
-							if (additionalRefreshRuns.length >= MAX_REFRESH_RUNS) return;
+							if (this.refreshRuns(incident).length >= MAX_REFRESH_RUNS) return;
 							retire(superseded, now);
-							incident.additionalRefreshRuns = additionalRefreshRuns;
-							open.message = this.refreshMessage([incident.run, ...additionalRefreshRuns]);
+							incident.additionalRefreshRuns = [...(incident.additionalRefreshRuns ?? []), run];
+							const refreshMessage = this.refreshMessage(this.refreshRuns(incident));
+							open.message = incident.refresh ? refreshMessage : `${TERMINAL_STATUS_MESSAGE}\n\n${refreshMessage}`;
 							open.updatedAt = now;
-							return open.id; // Keep the original deadline and one delivery.
+							return open.id; // Preserve the primary incident, original deadline and single delivery.
 						}
 						retire(superseded, now);
 						const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
@@ -1361,7 +1367,7 @@ class SchedulerRuntime {
 					retire(superseded, now);
 					const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
 					store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,statusRoute:identity.route}, recoveryOwner:{sessionKey:w.sessionKey,workId:w.workId},
-						message:'Read-only terminal check-in: report current status only. No task, tool or worker replay.', status:'pending', createdAt:now, dueAt:now+300000,
+						message:TERMINAL_STATUS_MESSAGE, status:'pending', createdAt:now, dueAt:now+300000,
 						originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };
 					return id;
 				});
@@ -1397,11 +1403,9 @@ class SchedulerRuntime {
 			if (!rec || store.schedules[rec.id] !== rec || rec.coordinatorOwner || rec.targetSessionFile !== g.file
 				|| rec.dueAt <= now || rec.dueAt > now + 300_000) return;
 			if (refresh || rec.kind || rec.recoveryOwner) {
-				const work = rec.recoveryOwner && store.recovery?.works[rec.recoveryOwner.sessionKey];
 				const incident = rec.incident;
-				if (rec.kind !== 'settle-inspection-v1' || !incident || refresh !== !!incident.refresh
-					|| (incident.run !== run && !incident.additionalRefreshRuns?.includes(run)) || !this.incidentCurrent(incident, g.ctx)
-					|| (!incident.refresh && (!work || work.workId !== rec.recoveryOwner?.workId || store.recovery?.blocked || !this.claimEligible(work, incident, g.ctx)))) return;
+				if (!incident || (refresh ? !this.refreshRuns(incident).includes(run) : incident.refresh || incident.run !== run)
+					|| !this.inspectionCurrent(store, rec, g.ctx)) return;
 			}
 			return {id:rec.id, dueAt:rec.dueAt};
 		});
@@ -1689,6 +1693,7 @@ class SchedulerRuntime {
 					&& rec.watchdogOwner?.sessionKey === work.sessionKey && rec.watchdogOwner.sessionId === work.sessionId
 					&& rec.watchdogOwner.workId === work.workId && work.watchdog.slots.length < 2
 					&& (work.watchdog.slots.length === 0 || work.watchdog.slots[0].outcome === "delivered");
+				if (rec.kind === 'settle-inspection-v1') return this.inspectionCurrent(store, rec, ctx);
 				return !rec.recoveryOwner || (!work.consumed && rec.recoveryOwner.sessionKey === work.sessionKey
 					&& rec.recoveryOwner.workId === work.workId);
 			});
@@ -2305,15 +2310,14 @@ class SchedulerRuntime {
 			const rec = store.schedules[id];
 			if (!this.current(generation, ctx) || !this.canInjectAtBoundary(ctx)
 				|| inputRevision !== this.inputRevision || !rec || rec.status !== "pending" || !this.matchesCurrentSession(rec)) return null;
-			if (rec.incident?.refresh && (!ctx || !this.incidentCurrent(rec.incident, ctx))) {
+			if (rec.kind === 'settle-inspection-v1' && (!ctx || !this.inspectionCurrent(store, rec, ctx))) {
 				rec.status = 'cancelled'; rec.cancelledAt = Date.now(); return null;
 			}
 			let work: WorkState | undefined;
 			if (rec.recoveryOwner) {
 				work = store.recovery?.works[rec.recoveryOwner.sessionKey];
-				if (!ctx || this.recoveryState(store, ctx).blocked || !work || work.workId !== rec.recoveryOwner.workId
-					|| !this.claimEligible(work, rec.incident, ctx) || (rec.incident && (rec.incident.sessionId !== work.sessionId
-						|| !ctx.sessionManager.getBranch().some(entry => entry.id === rec.incident!.branchEntry)))) {
+				if (!ctx || !work || (rec.kind !== 'settle-inspection-v1' && (this.recoveryState(store, ctx).blocked
+					|| work.workId !== rec.recoveryOwner.workId || work.consumed || !this.eligible(work, ctx)))) {
 					rec.status = "cancelled";
 					rec.cancelledAt = Date.now();
 					return null;
@@ -2375,7 +2379,7 @@ class SchedulerRuntime {
 		this.pendingConfirmations.set(id, pending);
 		if (!this.current(generation, ctx) || inputRevision !== this.inputRevision || !this.canInjectAtBoundary(ctx)
 			|| (claim.incident?.refresh && (!ctx || !this.incidentCurrent(claim.incident, ctx)))
-			|| (claim.work && (!ctx || !(claim.incident?.statusRoute ? this.claimEligible(claim.work, claim.incident, ctx) : this.eligible(claim.work, ctx))))) {
+			|| (claim.work && (!ctx || !(claim.incident?.statusRoute ? this.statusWorkCurrent(claim.work, claim.incident, ctx) : this.eligible(claim.work, ctx))))) {
 			// An unsent status check can retain its deadline through a switch. A
 			// consumed automatic claim is never refunded, including interrupted sends.
 			if (claim.work && !claim.incident?.statusRoute) await this.failClaim(owner, id, pending);
@@ -2405,13 +2409,16 @@ class SchedulerRuntime {
 
 	// -- timer -------------------------------------------------------------
 
-	private timerCandidates(store: SchedulerStore, ctx?: ExtensionContext) {
-		const key = this.cwdKey(), now = Date.now();
+	private timerCandidates(store: SchedulerStore, ctx?: ExtensionContext, retryBusyInspection = false) {
+		const key = this.cwdKey(), now = Date.now(), canInject = this.canInjectAtBoundary(ctx);
 		if (!key) return [];
+		const wakeAt = (r: ScheduleRecord) => !canInject && r.kind === 'settle-inspection-v1' && r.dueAt <= now
+			? now + MIN_DELAY_MS : r.dueAt;
 		return Object.values(store.schedules)
 			.filter(r => r.status === 'pending' && scheduleMatchesSession(r, key, this.sessionFile)
-				&& !this.isSuppressed(r.dueAt) && (r.kind === 'watchdog-v1' || r.dueAt > now || this.canInjectAtBoundary(ctx)))
-			.sort((a, b) => a.dueAt - b.dueAt);
+				&& !this.isSuppressed(r.dueAt) && (r.kind === 'watchdog-v1' || r.dueAt > now || canInject
+					|| (retryBusyInspection && r.kind === 'settle-inspection-v1' && !this.boundaryBlocked)))
+			.sort((a, b) => wakeAt(a) - wakeAt(b));
 	}
 
 	/** Arm the single session timer at the earliest pending schedule for cwd. */
@@ -2424,14 +2431,16 @@ class SchedulerRuntime {
 		if (!key) return;
 		const store = await this.readObservedStore(owner, ctx);
 		if (this.switchHeld || revision !== this.armRevision || !this.current(generation, ctx)) return;
-		const [earliest] = this.timerCandidates(store, ctx);
+		const [earliest] = this.timerCandidates(store, ctx, true);
 		if (!earliest) return;
 		const now = Date.now();
 		const delta = earliest.dueAt - now;
-		// A due record discovered during input/tool work waits for agent_settled.
-		// Do not spin a zero-delay timer while the boundary is blocked.
-		if (delta <= 0 && earliest.kind !== "watchdog-v1" && !this.canInjectAtBoundary(ctx)) return;
-		const delay = delta <= 0 ? 0 : Math.min(delta, MAX_TIMER_MS);
+		// Ordinary busy turns re-arm at settlement. Standalone compaction can
+		// make an otherwise open boundary busy without another agent_settled.
+		// Keep a timer for the overdue read-only inspection, not a new deadline.
+		const blocked = delta <= 0 && earliest.kind !== 'watchdog-v1' && !this.canInjectAtBoundary(ctx);
+		if (blocked && (earliest.kind !== 'settle-inspection-v1' || this.boundaryBlocked)) return;
+		const delay = delta <= 0 ? (blocked ? MIN_DELAY_MS : 0) : Math.min(delta, MAX_TIMER_MS);
 		this.armedId = earliest.id;
 		const handle = setTimeout(() => {
 			if (this.switchHeld || !this.current(generation, ctx) || revision !== this.armRevision || this.timer !== handle) return;
@@ -2890,24 +2899,46 @@ class SchedulerRuntime {
 		return w.state === 'active' || w.state === 'provisional' || (w.state === 'done' && w.status === 'provisional work settled');
 	}
 
-	// Model/thinking changes append metadata, not a new turn. A read-only
-	// incident can follow that suffix without changing its deadline or the
-	// work item's original route. Other branch edits still disqualify it.
+	// Compaction appends to the raw branch. The tool's tagged continuation
+	// (context-awareness.ts) can add its own turn, but not new owner input.
 	private incidentCurrent(incident: NonNullable<ScheduleRecord['incident']>, ctx: ExtensionContext): boolean {
 		if (incident.sessionId !== ctx.sessionManager.getSessionId() || ctx.signal?.aborted) return false;
 		const branch = ctx.sessionManager.getBranch();
 		const anchor = branch.findIndex(entry => entry.id === incident.branchEntry);
 		if (anchor < 0 && !(incident.refresh && incident.branchEntry === 'empty')) return false;
-		const suffix = branch.slice(anchor + 1);
-		return suffix.length ? suffix.every(entry => entry.type === 'model_change' || entry.type === 'thinking_level_change')
-			: !incident.statusRoute || this.identity(ctx)?.route === incident.statusRoute;
+		let routeChanged = false, continuation = false;
+		const continuationOutputs = new Set<string>();
+		for (const entry of branch.slice(anchor + 1)) {
+			if (entry.type === 'model_change' || entry.type === 'thinking_level_change') { routeChanged = true; continue; }
+			if (entry.type === 'compaction') continue;
+			if (entry.type === 'custom_message' && entry.customType === 'context-awareness-compaction-resume') { continuation = true; continue; }
+			if (entry.type === 'message' && entry.message.role === 'system') continue;
+			if (continuation && entry.type === 'message' && (entry.message.role === 'assistant' || entry.message.role === 'toolResult')) {
+				continuationOutputs.add(entry.id); continue;
+			}
+			// Pi omits failed provider attempts during retries; do not allow edits
+			// to the original incident or to unrelated inputs.
+			if (entry.type === 'context_edit' && entry.replacement === null && continuationOutputs.has(entry.targetId)) continue;
+			return false;
+		}
+		return routeChanged || !incident.statusRoute || this.identity(ctx)?.route === incident.statusRoute;
 	}
 
-	private claimEligible(w: WorkState, incident: ScheduleRecord['incident'], ctx: ExtensionContext): boolean {
-		if (!incident?.statusRoute) return !w.consumed && this.eligible(w, ctx);
+	// Use the same branch/work proof for counting coverage and taking the claim.
+	private inspectionCurrent(store: SchedulerStore, rec: ScheduleRecord, ctx: ExtensionContext): boolean {
+		const incident = rec.incident;
+		if (rec.kind !== 'settle-inspection-v1' || !incident) return false;
+		if (incident.refresh) return this.incidentCurrent(incident, ctx);
+		const owner = rec.recoveryOwner, w = owner && store.recovery?.works[owner.sessionKey];
+		return !!w && w.workId === owner?.workId && !this.recoveryState(store, ctx).blocked
+			&& (incident.statusRoute ? this.statusWorkCurrent(w, incident, ctx)
+				: !w.consumed && this.eligible(w, ctx) && this.incidentCurrent(incident, ctx));
+	}
+
+	private statusWorkCurrent(w: WorkState, incident: NonNullable<ScheduleRecord['incident']>, ctx: ExtensionContext): boolean {
 		const i = this.identity(ctx);
 		return !!i && this.statusWork(w) && w.sessionKey === i.sessionKey && w.sessionId === i.sessionId
-			&& this.incidentCurrent(incident, ctx) && i.branch.some(e => e.id === w.anchor);
+			&& i.branch.some(e => e.id === w.anchor) && this.incidentCurrent(incident, ctx);
 	}
 
 	private eligible(w: WorkState, ctx: ExtensionContext): boolean {
@@ -2970,6 +3001,11 @@ class SchedulerRuntime {
 		const recovery = this.recoveryState(store, ctx);
 		const w = identity && recovery.works[identity.sessionKey];
 		if (!w) return;
+		const matching = Object.values(store.schedules).filter(r => (r.status === 'pending' || r.status === 'delivering')
+			&& r.kind !== 'watchdog-v1' && this.matchesCurrentSession(r)
+			&& (r.status === 'delivering' || r.kind !== 'settle-inspection-v1' || this.inspectionCurrent(store, r, ctx)));
+		const ownedInspection = (r: ScheduleRecord) => r.kind === 'settle-inspection-v1' && r.recoveryOwner?.workId === w.workId;
+		if (matching.some(r => r.status === 'pending' && ownedInspection(r))) return;
 		const conditional = Object.values(store.schedules).some(rec => rec.status === "pending" && rec.recoveryConditional
 			&& rec.recoveryOwner?.sessionKey === w.sessionKey && rec.recoveryOwner.workId === w.workId);
 		if (recovery.blocked || !this.eligible(w, ctx) || w.consumed
@@ -2977,9 +3013,7 @@ class SchedulerRuntime {
 			this.retireOwned(store, w);
 			return;
 		}
-		const matching = Object.values(store.schedules).filter(r => (r.status === "pending" || r.status === "delivering")
-			&& r.kind !== "watchdog-v1" && this.matchesCurrentSession(r));
-		if (matching.some(r => r.kind === 'settle-inspection-v1' && r.recoveryOwner?.workId === w.workId)) return;
+		if (matching.some(ownedInspection)) return;
 		if (matching.some(r => !r.recoveryOwner)) { this.retireOwned(store, w); return; }
 		if (matching.length) {
 			// Refresh only an unclaimed owned inspection's context, not its due time,
@@ -3214,13 +3248,13 @@ class SchedulerRuntime {
 			// A real managed observer makes the decision after final settlement. Never
 			// spend a legacy continuation or its budget on an intermediate boundary.
 			if (event.outcome === 'error' && final?.stopReason === 'error' && storeOwner.hasTerminalObserver(this.capability, ctx.sessionManager)) return;
-			if (!this.eligible(w, ctx)) { this.retireOwned(store, w); return; }
 			if (event.outcome !== "error" || final?.stopReason !== "error") {
 				// Preserve existing conditional coverage through chained boundaries;
 				// successful provisional authority is retired at agent_settled.
 				this.ensureCoverage(store, ctx);
 				return;
 			}
+			if (!this.eligible(w, ctx)) { this.retireOwned(store, w); return; }
 			if (w.consumed) { w.status = "exhausted; inspect explicitly"; this.retireOwned(store, w); return; }
 			// Narrow categories only; raw provider payload is never persisted/reported.
 			const text = final.errorMessage ?? "";
@@ -3257,7 +3291,7 @@ class SchedulerRuntime {
 			const readOnly = ['read','grep','find','ls'].includes(event.toolName)
 				|| (event.toolName === 'agent_scheduler' && event.input.action === 'inspect' && Object.keys(event.input).length === 1);
 			if (!readOnly) return {block:true, reason:'Terminal check-in is read-only; no work or tool replay.', terminate:true};
-			if (event.toolName === 'agent_scheduler') return; // inspectReadOnly performs its own current-generation admission
+			return; // Status-only admission does not grant authority on the work item's original route.
 		}
 		const guard = this.recoveryGuard;
 		if (!guard) return;
@@ -3276,7 +3310,8 @@ class SchedulerRuntime {
 		const refusal = this.guardTool(event, ctx);
 		if (refusal) return refusal;
 		if (event.toolName === "agent_scheduler") return; // executeTool has its own admission; inspect stays read-only.
-		if (["read", "grep", "find", "ls"].includes(event.toolName)) return;
+		// Compaction changes model context, not the work's mutation disposition.
+		if (["read", "grep", "find", "ls", "agent_compact"].includes(event.toolName)) return;
 		const guard = this.recoveryGuard, generation = this.participation;
 		try {
 			await this.track(ctx, async owner => {
