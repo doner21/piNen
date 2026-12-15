@@ -1190,6 +1190,8 @@ class SchedulerRuntime {
 	/** Set as soon as ordinary input begins. A due timer must then wait for
 	 *  agent_settled instead of starting an overlapping prompt during tool work. */
 	private boundaryBlocked = false;
+	private pendingInputs = new Set<object>();
+	private get boundaryReserved(): boolean { return this.boundaryBlocked || this.pendingInputs.size !== 0; }
 	private switchHeld: SchedulerGeneration | undefined;
 	/** Claimed records remain here until their wake user entry is observable in
 	 *  the durable session tree. Calling sendUserMessage is not confirmation. */
@@ -1499,6 +1501,7 @@ class SchedulerRuntime {
 		this.cwd = ctx.cwd;
 		this.sessionFile = sessionFileOf(ctx);
 		const generation = this.generation;
+		this.pendingInputs.clear();
 		this.boundaryBlocked = !this.contextIsIdle(ctx);
 		const startedAt = Date.now();
 		// A successful `new` is the only lifecycle event that authoritatively links
@@ -1553,6 +1556,7 @@ class SchedulerRuntime {
 		g.retiring = true; g.known = false; g.revision++;
 		try { g.lease?.dispose(); } catch (error) { errors.push(error); }
 		this.closed = true;
+		this.pendingInputs.clear();
 		// Native retirement has no live extension invocation; only invalidate local state there.
 		try { this.invalidateWatchdog(true, ctx !== undefined); } catch (error) { errors.push(error); }
 		this.operations.clear();
@@ -1601,7 +1605,7 @@ class SchedulerRuntime {
 	}
 
 	/** Ordinary input owns the next run. Do not race it with a due external wake. */
-	onInput(owner: SchedulerOwner, event: { text?: string; source?: string }, ctx: ExtensionContext): void {
+	onInput(owner: SchedulerOwner, event: { text?: string; source?: string; onPreflightDone?: (fn: (admitted: boolean) => void) => void }, ctx: ExtensionContext): void {
 		const ownWake =
 			event.source === "extension" &&
 			[...this.pendingConfirmations.values()].some(
@@ -1616,7 +1620,17 @@ class SchedulerRuntime {
 		// A queued input must not unguard the still-running inspection. Clear the
 		// guard only when the new ordinary user entry is actually accepted below.
 		this.finalAssistant = undefined;
-		this.boundaryBlocked = true;
+		if (typeof event.onPreflightDone === 'function') {
+			const generation = owner.generation, reservation = {};
+			this.pendingInputs.add(reservation);
+			event.onPreflightDone(admitted => {
+				if (!this.pendingInputs.delete(reservation) || !this.valid(generation, ctx) || this.closed) return;
+				// Only admission hands this reservation to the run's settle latch.
+				// Rejection must not clear a different input or an in-flight run.
+				if (admitted) this.boundaryBlocked = true;
+				else if (!this.boundaryReserved) void this.external('inputPreflight', ctx, next => this.armTimer(next, ctx));
+			});
+		} else this.boundaryBlocked = true; // Older SDK: settlement is the only release signal.
 		this.rearm(owner, ctx);
 	}
 
@@ -1663,7 +1677,7 @@ class SchedulerRuntime {
 
 	private async warnMissingWake(owner: SchedulerOwner, ctx: ExtensionContext, generation: number, inputRevision: number): Promise<void> {
 		const g = owner.generation;
-		const healthy = () => !!g.binding && this.capability !== undefined && !this.boundaryBlocked && this.settledTui(ctx, generation, inputRevision)
+		const healthy = () => !!g.binding && this.capability !== undefined && !this.boundaryReserved && this.settledTui(ctx, generation, inputRevision)
 			&& !this.settledStopRequested && this.finalAssistant?.stopReason !== "aborted" && !this.recoveryUnavailable
 			&& !this.watchdogFailed && g.known && !g.uncertain && !g.reads && g.owned.size === 1
 			&& !this.firing && !this.pendingConfirmations.size;
@@ -1752,7 +1766,7 @@ class SchedulerRuntime {
 	}
 	private observe(g: SchedulerGeneration) {
 		return { idle: this.valid(g) && g.known && !g.reads && !g.owned.size && !g.uncertain && !g.delivering
-			&& !this.firing && !this.pendingConfirmations.size && !g.due.some(due => due <= Date.now()), revision: g.revision };
+			&& !this.firing && !this.pendingConfirmations.size && !this.pendingInputs.size && !g.due.some(due => due <= Date.now()), revision: g.revision };
 	}
 	private check(owner: SchedulerOwner): void {
 		storeOwner.assertStorage();
@@ -1901,7 +1915,7 @@ class SchedulerRuntime {
 	}
 
 	private canInjectAtBoundary(ctx?: ExtensionContext): boolean {
-		return !this.closed && !this.switchHeld && !this.boundaryBlocked && this.contextIsIdle(ctx);
+		return !this.closed && !this.switchHeld && !this.boundaryReserved && this.contextIsIdle(ctx);
 	}
 
 	private async publishSessionLease(owner: SchedulerOwner): Promise<void> {
@@ -2417,7 +2431,7 @@ class SchedulerRuntime {
 		return Object.values(store.schedules)
 			.filter(r => r.status === 'pending' && scheduleMatchesSession(r, key, this.sessionFile)
 				&& !this.isSuppressed(r.dueAt) && (r.kind === 'watchdog-v1' || r.dueAt > now || canInject
-					|| (retryBusyInspection && r.kind === 'settle-inspection-v1' && !this.boundaryBlocked)))
+					|| (retryBusyInspection && r.kind === 'settle-inspection-v1' && !this.boundaryReserved)))
 			.sort((a, b) => wakeAt(a) - wakeAt(b));
 	}
 
@@ -2439,7 +2453,7 @@ class SchedulerRuntime {
 		// make an otherwise open boundary busy without another agent_settled.
 		// Keep a timer for the overdue read-only inspection, not a new deadline.
 		const blocked = delta <= 0 && earliest.kind !== 'watchdog-v1' && !this.canInjectAtBoundary(ctx);
-		if (blocked && (earliest.kind !== 'settle-inspection-v1' || this.boundaryBlocked)) return;
+		if (blocked && (earliest.kind !== 'settle-inspection-v1' || this.boundaryReserved)) return;
 		const delay = delta <= 0 ? (blocked ? MIN_DELAY_MS : 0) : Math.min(delta, MAX_TIMER_MS);
 		this.armedId = earliest.id;
 		const handle = setTimeout(() => {
@@ -2805,7 +2819,7 @@ class SchedulerRuntime {
 			const w = work, wd = w.watchdog!;
 			const valid = () => this.current(generation, ctx) && revision === this.watchdogRevision && !this.watchdogSuppressed
 				&& w.state === "active" && this.eligible(w, ctx) && !!(w.remainingObligation?.task.trim() || w.nextTask.trim())
-				&& ctx.isIdle() === true && ctx.hasPendingMessages() === false && !this.boundaryBlocked && !this.recoveryGuard && w.worker === "none" && w.mutation === "clear";
+				&& ctx.isIdle() === true && ctx.hasPendingMessages() === false && !this.boundaryReserved && !this.recoveryGuard && w.worker === "none" && w.mutation === "clear";
 			if (!valid()) return;
 			const observation = await this.bridge("observe", { sessionId: w.sessionId, sessionFile: sessionFileOf(ctx), facts: wd });
 			if (!observation || !valid() || !observation.valid() || observation.quietMs < 30 * 60_000 || wd.slots.length >= 2
@@ -3403,8 +3417,8 @@ function registerAgentScheduler(
 	});
 
 	// Another process can insert a schedule while this runtime has no timer for
-	// it. Input discovers that state but reserves the current run for the input;
-	// agent_settled is the only busy->idle injection boundary. `context` confirms
+	// it. Input reserves the boundary through preflight and, if admitted, through
+	// agent_settled. A rejected input releases only its reservation. `context` confirms
 	// that a scheduler wake user turn was actually appended before finalization.
 	pi.on("input", (event, ctx) => runtime.track(ctx, owner => runtime.onInput(owner, event, ctx)));
 	pi.on("message_end", (event, ctx) => runtime.track(ctx, owner => runtime.onMessageEnd(owner, event.message, ctx)));

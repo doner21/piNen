@@ -20,7 +20,7 @@ export function retireTerminalObservation(session) {
 export function beginTerminalObservation(session, messages) {
  const row=terminalOwners.get(session); if(!row) return;
  const runner=session.extensionRunner, manager=session.sessionManager, generation=runner.participationGeneration;
- const id=session.sessionId, file=session.sessionFile, model=session.model, thinking=session.thinkingLevel;
+ const id=session.sessionId, file=session.sessionFile;
  const anchor=manager.getLeafId();
  // A successful turn is only a candidate for a store check. Match this run's
  // single text input to a new user entry, never a historical branch message.
@@ -30,7 +30,9 @@ export function beginTerminalObservation(session, messages) {
  const scheduled=typeof text==='string' && text.startsWith('[Agent Scheduler Wake-Up]\\nSchedule: #sched-') && Number.isSafeInteger(input.timestamp);
  const inputTime=input?.timestamp;
  const run=terminalRunId(); row.active=run;
- return async reason=>{
+ // A tool can switch routes within this same run. Fence settlement against
+ // the final route, not the route before the tool executed.
+ return async (reason, model, thinking)=>{
   if(row.active!==run || terminalOwners.get(session)!==row) return;
   row.active=undefined;
   if (!['provider-error','settle-error','uncovered-work'].includes(reason) || !file || !id || session._agentRunAbortRequested ||
@@ -67,12 +69,32 @@ export function withRunnerSettle(source){
                         continue;
                     }
                     const message = err instanceof Error`);
- return source.slice(0,start)+body+`        if (settleFailures.length === 1) throw settleFailures[0];
+ let result=source.slice(0,start)+body+`        if (settleFailures.length === 1) throw settleFailures[0];
         if (settleFailures.length) throw new AggregateError(settleFailures, 'Extension settle handlers failed', {cause:settleFailures[0]});
 `+source.slice(end);
+ result=once(result,'async emitInput(text, images, source, streamingBehavior)', 'async emitInput(text, images, source, streamingBehavior, onPreflightDone)');
+ return once(result,'                        streamingBehavior,\n', '                        streamingBehavior,\n                        onPreflightDone,\n');
 }
 export function withTerminalRun(source){
  let src=withSettleCleanup(source);
+ // Input observers run before provider preflight. A rejected or intercepted
+ // attempt has no agent_settled event; close its exact reservation here.
+ src=once(src,'async _runInputHandlers(text, images, source, streamingBehavior)', 'async _runInputHandlers(text, images, source, streamingBehavior, onPreflightDone)');
+ src=once(src,'this._extensionRunner.emitInput(text, images, source, streamingBehavior)', 'this._extensionRunner.emitInput(text, images, source, streamingBehavior, onPreflightDone)');
+ src=once(src,'        const preflightResult = options?.preflightResult;\n        let messages;',`        const preflightResult = options?.preflightResult;
+        const preflightObservers = new Set();
+        const onPreflightDone = callback => { if (typeof callback === 'function') preflightObservers.add(callback); };
+        let admitted = false, messages;`);
+ src=once(src,'this.isStreaming ? options?.streamingBehavior : undefined);','this.isStreaming ? options?.streamingBehavior : undefined, onPreflightDone);');
+ src=once(src,'                preflightResult?.(true);\n                return;\n            }\n            // Flush', '                preflightResult?.(true);\n                admitted = true;\n                return;\n            }\n            // Flush');
+ src=once(src,'                messages.unshift(updateMessage);\n        }','                messages.unshift(updateMessage);\n            preflightResult?.(true);\n            admitted = true;\n        }');
+ src=once(src,'        if (!messages) {\n            return;\n        }\n        preflightResult?.(true);\n        await this._runAgentPrompt(messages);',`        finally {
+            for (const callback of preflightObservers) {
+                try { callback(admitted); } catch {} // Never mask the preflight result.
+            }
+            preflightObservers.clear();
+        }
+        if (messages) await this._runAgentPrompt(messages);`);
  const disposeGuard='    dispose() {\n        if (this._cooperativeReplacement?.ownedDelivery(this))\n            throw new Error("Cooperative replacement owns disposal");';
  src=once(src,disposeGuard,disposeGuard+'\n        try { retireTerminalObservation(this); } catch {}');
  src=once(src,'    async _runAgentPrompt(messages) {','    async _runAgentPrompt(messages) {\n        let report; try { report = beginTerminalObservation(this, messages); } catch {}\n        let disposition, failed = false, beforeSettle = false, original;');
@@ -87,9 +109,10 @@ export function withTerminalRun(source){
         this._runSystemPromptOptions = undefined;
         try { this._flushPendingBashMessages(); } catch(e) {cleanup.push(e);}
         try { this._flushPendingCustomMessages(); } catch(e) {cleanup.push(e);}
+        const finalModel = this.model, finalThinking = this.thinkingLevel;
         try { await this._emitAgentSettled(); } catch(e) {cleanup.push(e);}
         // A reporter failure must not mask the original run or settle outcome.
-        try { await report?.(disposition==='aborted' ? undefined : cleanup.length || beforeSettle ? 'settle-error' : !failed && disposition==='error' ? 'provider-error' : !failed && disposition==='stop' ? 'uncovered-work' : undefined); } catch {}
+        try { await report?.(disposition==='aborted' ? undefined : cleanup.length || beforeSettle ? 'settle-error' : !failed && disposition==='error' ? 'provider-error' : !failed && disposition==='stop' ? 'uncovered-work' : undefined, finalModel, finalThinking); } catch {}
         const failures = failed ? [original,...cleanup] : cleanup;
         if(failures.length===1) throw failures[0];
         if(failures.length) throw new AggregateError(failures,'Agent run and cleanup failed',{cause:failures[0]});

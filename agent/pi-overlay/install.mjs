@@ -11,9 +11,15 @@ const pkg = '@earendil-works/pi-coding-agent', ver = '0.87.1';
 const aiPrefix = 'node_modules/@earendil-works/pi-ai/';
 const tuiPrefix = 'node_modules/@earendil-works/pi-tui/';
 // Known extended overlay preimages; rebuild from the authenticated stock originals.
+const priorTerminal = {
+  'dist/core/agent-session.js': '32ae1b90f72daae11ebcfd57320005702ada38f1c42ee4c1de5646ed556291e9',
+  'dist/core/extensions/runner.js': 'ded267e3ccc52044010d276895a8bbcd33a652344fc448a5dd560e8619c64cd3',
+  'dist/core/host-work.js': '4e2056e2e6a456557c2df6f0fb02579bb5642312cac9d04051fde3da86300716',
+};
 const priorRefresh = {
+  'dist/core/agent-session.js': '938cf43ae51951a8c295b048a5416e9f97e1a323cceb46b714a626835f1039e6',
   'dist/core/agent-session-runtime.js': ['98615736fcfeb5c0779347af66ae85484fc3596417113305a1277c8a14a75403', 'ae89b3729f0911b3219ff4506397ee02553c9b7c8e83fc8f376cd2470d16cee5', '0fd9282463ebfcc09b5bdb964a9fbe8fc6b1b85010c8f73eaf17df249f494954'],
-  'dist/core/extensions/runner.js': ['26fc9d021c7055188597e21d074cf292d38573d8e104fa59fd11bb91613c3319', '3ccd10bd238422e08fd5b7fc20d23fe6a02dea1a17a6411cc5e805d01c51f58e'],
+  'dist/core/extensions/runner.js': ['26fc9d021c7055188597e21d074cf292d38573d8e104fa59fd11bb91613c3319', '3ccd10bd238422e08fd5b7fc20d23fe6a02dea1a17a6411cc5e805d01c51f58e', 'e433512123724beaa7ce639ccc5d98bdfc9fc11a0d29097b2c5c900f3fa35caf'],
   'dist/core/extensions/types.d.ts': ['3dac26dc7644e4531f200a3fed3baf01d943ef16f4f8a0fbe870e8d56713cb24', '0b2abb200df3e36244bafcaa6b5c0cf8ccd92ce6d0ec661ac3a2c988d02f8753', '3dc41e6b9470b0c433649a05b3aad69c41c12f3a6ba9792ccddb0dea9f7885cf'],
   'dist/modes/interactive/host-controller.js': 'e3f44a9e24654a8b452c8ce79c58a480ac73ef0e5bd1a956050765c4bf50422c',
   'dist/modes/interactive/interactive-mode.js': '8f4faa57476536a1d4289832c5323e505b83b31347095642120a7d9c0c6f3fe4',
@@ -121,6 +127,7 @@ function loadManifest(refresh = true) {
     const row = data.files.find(x=>x.file===file);
     if (!row || !hex(pins[file]) || row.after===pins[file]) fail(`Invalid terminal postimage: ${file}`);
     row.previous=row.after; row.after=pins[file];
+    row.refreshPrevious = [priorTerminal[file]];
   }
   if (refresh) {
     const pins = JSON.parse(fs.readFileSync(new URL('./manifest-refresh.json', import.meta.url)));
@@ -129,7 +136,7 @@ function loadManifest(refresh = true) {
       const row = [...data.files, ...tui.files].find(x => x.file === file);
       if (!row || !hex(pins[file]) || row.after === pins[file]) fail(`Invalid refresh postimage: ${file}`);
       row.refreshBase = row.after;
-      row.refreshPrevious = [priorRefresh[file] ?? []].flat();
+      row.refreshPrevious = [...(row.refreshPrevious ?? []), priorRefresh[file] ?? []].flat();
       row.after = pins[file];
     }
   }

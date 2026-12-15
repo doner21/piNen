@@ -1,9 +1,9 @@
 {
   "dist/core/cooperative-participation.js": "24d356133d05fbc7a861c3dc528d1da3912577ad66bedc5b4677ceb7719b6939",
-  "dist/core/agent-session.js": "938cf43ae51951a8c295b048a5416e9f97e1a323cceb46b714a626835f1039e6",
+  "dist/core/agent-session.js": "d941033b134e3978bdae7d092905d35edf0556553d5cae091c72f1f2041b3388",
   "dist/core/agent-session-runtime.js": "85024f0906fe6eb13aa78946be7bc604f2a3b788611fb51f70dfba75a59f93a2",
   "dist/core/extensions/host-binding.js": "875b936e1b4038b743bd7f6720f102d0cc25241ec37470e5d5d2f55b7b7ae6b4",
-  "dist/core/extensions/runner.js": "e433512123724beaa7ce639ccc5d98bdfc9fc11a0d29097b2c5c900f3fa35caf",
+  "dist/core/extensions/runner.js": "980ebf8e65734874fe5aa4608aa237ec85c74b52ea046687c08d66bf13b53938",
   "dist/core/extensions/types.d.ts": "d59a0be47fabddc58ff5406b9bef7804587f6b5d998879b3262ebb757e7a1de8",
   "dist/modes/interactive/host-operations.js": "52e633015830f7cbcc37f6a19effdbf40116e9004b4e7cb3f3a3570d7f53b6c6",
   "dist/modes/interactive/host-controller.js": "6a7ad2f2f8bce074357c5225adddeed0e536dd8c9381e4412356d48605322823",
