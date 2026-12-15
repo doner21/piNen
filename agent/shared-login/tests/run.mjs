@@ -38,6 +38,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     TEMP: scratch, TMP: scratch, TMPDIR: scratch, HOME: scratch, USERPROFILE: scratch,
     XDG_CACHE_HOME: scratch, NODE_COMPILE_CACHE: path.join(scratch, 'compile'),
     PI_OFFLINE: '1', PI_SKIP_VERSION_CHECK: '1', PI_TELEMETRY: '0',
+    ...(process.env.SHARED_LOGIN_TEST_SDK ? { SHARED_LOGIN_TEST_SDK: canonical(path.resolve(process.env.SHARED_LOGIN_TEST_SDK)) } : {}),
     SHARED_LOGIN_TEST_ROOT: scratch, SHARED_LOGIN_RED: process.argv.includes('--red') ? '1' : '0', SHARED_LOGIN_BUNDLE_ONLY: process.argv.includes('--bundle-only') ? '1' : '0', SHARED_LOGIN_CODE_ONLY: process.argv.includes('--code-only') ? '1' : '0' };
   const script = path.resolve(fileURLToPath(new URL(process.argv[2] ?? './service.test.mjs', import.meta.url)));
   const child = spawn(process.execPath, [script], { cwd: scratch, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });

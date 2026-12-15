@@ -1307,14 +1307,17 @@ class SchedulerRuntime {
 					const records = Object.values(store.schedules);
 					const prior = records.find(s => s.incident?.run === run && s.incident.sessionId === g.id && s.incident.branchEntry === branchEntry && s.targetSessionFile === g.file);
 					if (prior) return prior.status === 'pending' && prior.recoveryOwner?.workId === w.workId ? prior.id : undefined;
-					// The legacy before-settle hook may already have booked a short
-					// inspection. Only supersede an unclaimed inspection of this exact
-					// work after the ordinary delivery and branch have been verified.
-					const legacy = records.filter(s => s.status === 'pending' && !s.kind && !s.claimToken && !s.triggeredAt
-						&& !s.coordinatorOwner && !s.watchdogOwner && !s.incident && !s.successorInMinutes && !s.predecessorId && !s.successorId
-						&& s.originSessionFile === g.file && s.targetSessionFile === g.file && s.recoveryOwner?.sessionKey === w.sessionKey && s.recoveryOwner.workId === w.workId);
-					if (legacy.length > 1 || records.some(s => s !== legacy[0] && this.matchesCurrentSession(s) && (s.status === 'delivering' || (s.status === 'pending' && (s.recoveryOwner || s.dueAt <= Date.now()+300000))))) return;
-					if (legacy.length) { legacy[0].status = 'cancelled'; legacy[0].cancelledAt = legacy[0].updatedAt = Date.now(); }
+					// Replace only an unclaimed inspection of this exact work: either
+					// a legacy before-settle booking or a terminal booking pinned to
+					// an older leaf. A claim or unrelated coverage still wins.
+					const superseded = records.filter(s => s.status === 'pending' && !s.claimToken && !s.triggeredAt
+						&& !s.coordinatorOwner && !s.watchdogOwner && !s.successorInMinutes && !s.predecessorId && !s.successorId
+						&& s.originSessionFile === g.file && s.targetSessionFile === g.file && s.recoveryOwner?.sessionKey === w.sessionKey && s.recoveryOwner.workId === w.workId
+						&& ((!s.kind && !s.incident) || (s.kind === 'settle-inspection-v1' && s.incident?.sessionId === g.id
+							&& s.incident.statusRoute === identity.route && s.incident.branchEntry !== branchEntry
+							&& identity.branch.some(e => e.id === s.incident?.branchEntry))));
+					if (superseded.length > 1 || records.some(s => s !== superseded[0] && this.matchesCurrentSession(s) && (s.status === 'delivering' || (s.status === 'pending' && (s.recoveryOwner || s.dueAt <= Date.now()+300000))))) return;
+					if (superseded.length) { superseded[0].status = 'cancelled'; superseded[0].cancelledAt = superseded[0].updatedAt = Date.now(); }
 					const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`, now = Date.now();
 					store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,statusRoute:identity.route}, recoveryOwner:{sessionKey:w.sessionKey,workId:w.workId},
 						message:'Read-only terminal check-in: report current status only. No task, tool or worker replay.', status:'pending', createdAt:now, dueAt:now+300000,
@@ -1406,9 +1409,23 @@ class SchedulerRuntime {
 			await this.initialize(owner, event, ctx);
 			return this.valid(g) && g.known ? "completed" as const : "unknown" as const;
 		});
-		if (g.lease?.startup) return g.lease.startup.run(() => initialize());
-		const end = g.lease?.beginActivity();
-		return initialize(end);
+		const activate = () => {
+			if (g.lease?.startup) return g.lease.startup.run(() => initialize());
+			return initialize(g.lease?.beginActivity());
+		};
+		if (event.managedRefresh) {
+			// Register the exact successor now. Lease publication, branch
+			// reconciliation and timer dispatch need the published generation.
+			const { signal } = event.managedRefresh;
+			const cancel = () => g.lease?.dispose();
+			event.managedRefresh.deferActivation(async () => {
+				signal.removeEventListener('abort', cancel);
+				if (await activate() !== 'completed') throw Error('Scheduler receiver unavailable');
+			}, 0);
+			signal.addEventListener('abort', cancel, { once: true });
+			return Promise.resolve();
+		}
+		return activate();
 	}
 
 	private async initialize(owner: SchedulerOwner, event: SessionStartEvent, ctx: ExtensionContext): Promise<void> {

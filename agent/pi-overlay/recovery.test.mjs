@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import offline from '../extensions/tests/fixture-terminal-sdk.cjs';
@@ -13,13 +14,15 @@ const { AgentSessionRuntime } = await load('core/agent-session-runtime.js');
 const { SessionManager } = await load('core/session-manager.js');
 const { HostOperations } = await load('modes/interactive/host-operations.js');
 const { StdinBuffer } = await import(pathToFileURL(join(pkg, 'node_modules/@earendil-works/pi-tui/dist/stdin-buffer.js')).href);
-for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construction-late', 'setup-rejected', 'rebind-rejected', 'rebind-late', 'kickoff-rejected', 'success']) {
+for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construction-late', 'setup-rejected', 'rebind-rejected', 'rebind-late', 'binder-rejected', 'binder-late', 'startup-rejected', 'startup-late', 'kickoff-rejected', 'success']) {
  test(`managed /new: ${fault}, preserves live predecessor until publication`, async t => {
   const cwd = mkdtempSync(join(tmpdir(), 'managed-refresh-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const predecessor = (await offline(pkg, SessionManager.inMemory(cwd), cwd)).session;
   const services = { cwd, agentDir: cwd };
   let candidate, runtime, retired = 0, unlocked = 0, kickoff = 0, published = 0;
+  let attempts = 0, startup = 0, afterStartup = 0;
+  const binderFault = /^(binder|startup)-/.test(fault);
   const events = [], failures = [], seen = [];
   const nativeDispose = predecessor.dispose.bind(predecessor);
   predecessor.dispose = () => { retired++; return nativeDispose(); };
@@ -31,6 +34,12 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
    if (fault === 'construction-rejected') throw new Error('fixture factory error');
    if (fault === 'construction-late') await gate();
    candidate = (await offline(pkg, sessionManager, cwd)).session;
+   attempts++;
+   candidate.extensionRunner.extensions.push({ path: 'refresh-fixture', handlers: new Map([['session_start', [async () => {
+    startup++;
+    if (attempts === 1 && fault === 'startup-rejected') throw Error('fixture startup error');
+    if (attempts === 1 && fault === 'startup-late') await gate();
+   }, () => { afterStartup++; }]]]), tools: new Map(), commands: new Map(), shortcuts: new Map(), flags: new Map() });
    return { session: candidate, services, diagnostics: [] };
   };
   runtime = new AgentSessionRuntime(predecessor, services, factory);
@@ -47,12 +56,19 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
    assert.equal(seen.length, 0);
    return drain;
   };
-  runtime.setRebindSession(async () => {});
+  runtime.setRebindSession(async (session, _participation, _ownership, { binding }) => {
+   assert.equal(runtime.session, predecessor);
+   assert.equal(retired, 0);
+   if (attempts === 1 && fault === 'binder-rejected') throw Error('fixture binder error');
+   if (attempts === 1 && fault === 'binder-late') await gate();
+   await session.bindExtensions({ mode: 'tui', managedRefresh: binding });
+   return () => { published++; assert.equal(runtime.session, session); assert.equal(retired, 1); };
+  });
   runtime.prepareRefreshRebind = async (session, current) => {
    assert.ok(current()); assert.equal(runtime.session, predecessor); assert.equal(retired, 0);
    if (fault === 'rebind-rejected') throw new Error('fixture presentation error');
    if (fault === 'rebind-late') await gate();
-   return () => { published++; assert.equal(runtime.session, session); assert.equal(retired, 1); };
+   assert.ok(session);
   };
   const result = await runtime.newSession({
    refreshRequestId: 'new-1-fixture', onProgress: e => events.push(e),
@@ -74,7 +90,54 @@ for (const fault of ['guard-refused', 'veto', 'construction-rejected', 'construc
    await predecessor.sendUserMessage('Old session still accepts work');
    assert.ok(predecessor.sessionManager.getBranch().some(e => e.type === 'message' && e.message.role === 'assistant'));
   }
-  if (committed) assert.ok(events.findIndex(e => e.stage === 'apply' && e.outcome === 'fulfilled') < events.findIndex(e => e.stage === 'retirement'));
+  if (committed) assert.ok(events.findIndex(e => e.stage === 'startup' && e.outcome === 'fulfilled') < events.findIndex(e => e.stage === 'apply'));
+  if (binderFault) {
+   assert.equal(result.failure.stage, 'startup');
+   assert.equal(result.failure.code, fault.endsWith('-late') ? 'deadline' : 'rejected');
+   assert.equal(startup, +(fault.startsWith('startup')));
+   assert.equal(afterStartup, 0, 'later startup handlers must not run after failure/timeout');
+   runtime.retainRefreshInput = undefined;
+   assert.deepEqual(await runtime.newSession(), { cancelled: false });
+   assert.equal(afterStartup, 1);
+   assert.equal(published, 1);
+   assert.equal(retired, 1);
+  }
   await runtime.dispose();
  });
 }
+
+test('named inline veto and handler ordinal survive the installed runner and exact-request receipt', async t => {
+ const cwd = mkdtempSync(join(tmpdir(), 'managed-veto-'));
+ const prevHome = process.env.PI_HOME;
+ process.env.PI_HOME = cwd;
+ t.after(() => {
+  if (prevHome === undefined) delete process.env.PI_HOME; else process.env.PI_HOME = prevHome;
+  rmSync(cwd, { recursive: true, force: true });
+ });
+ const require = createRequire(join(pkg, 'package.json'));
+ const { createJiti } = require('jiti');
+ const jiti = createJiti(import.meta.url, { fsCache: false });
+ const { createReplacementObservation, resolveCanonicalNewSessionDiagnosticsPath } = await jiti.import('../extensions/agent-new-session/diagnostics.ts');
+ const { loadExtensionFromFactory } = await load('core/extensions/loader.js');
+ const { createExtensionRuntime, createEventBus } = await load('index.js');
+ const manager = SessionManager.inMemory(cwd);
+ const { session } = await offline(pkg, manager, cwd);
+ const runner = session.extensionRunner;
+ runner.extensions.push(await loadExtensionFromFactory(pi => {
+  pi.on('session_before_switch', () => undefined);
+  pi.on('session_before_switch', () => ({ cancel: true }));
+ }, cwd, createEventBus(), createExtensionRuntime(), '<inline:switch-admission>'));
+ const runtime = new AgentSessionRuntime(session, { cwd }, () => assert.fail('veto must stop construction'));
+ runtime.setManagedRefresh({ deadlineMs: 5000 });
+ runtime.setSessionSwitchGuard(() => () => {});
+ const id = 'new-1-inline-veto';
+ const result = await runtime.newSession({ refreshRequestId: id, onProgress: createReplacementObservation(id, false).onProgress });
+ const file = join(dirname(resolveCanonicalNewSessionDiagnosticsPath()), 'agent-new-session-outcomes', `${id}.json`);
+ const outcome = JSON.parse(readFileSync(file, 'utf8'));
+ assert.equal(outcome.schemaVersion, 2);
+ assert.equal(outcome.committed, false);
+ assert.equal(outcome.failureCode, 'veto');
+ assert.deepEqual(result.failure.veto, { extension: 'inline/switch-admission', handler: 2 });
+ assert.deepEqual(outcome.veto, result.failure.veto);
+ await runtime.dispose();
+});

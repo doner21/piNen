@@ -13,9 +13,9 @@ async function load(){
  if(typeof host.registerTerminalObserver==='function')return [await import(pathToFileURL(p.join(sdkRoot,'dist/index.js')).href),host];
  throw Error('Use the installed piNen SDK with the terminal overlay applied');
 }
-for(const scenario of ['available','provider-sse-before-settle','provider-sse-exhausted','provider-sse-old-route','late-settle-failure','retry-success','retry-abort','refresh-refused','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
+for(const scenario of ['available','provider-sse-before-settle','provider-sse-twice','provider-sse-exhausted','provider-sse-old-route','late-settle-failure','retry-success','retry-abort','refresh-refused','unavailable','unavailable-dispose','unavailable-prequarantined','scheduled-active','scheduled-paused','scheduled-stopped','scheduled-success-last-wake','scheduled-success-receipt','scheduled-success-native','scheduled-success-uncovered','scheduled-success-default-target','scheduled-success-wrong-entry','scheduled-success-exhausted','scheduled-success-changed-route','scheduled-success-auto-exhausted','scheduled-success-auto-no-receipt'])test(`offline SDK terminal event, restricted scheduler ${scenario}`,async()=>{
  const late=scenario==='late-settle-failure',sse=scenario.startsWith('provider-sse-'), retry=sse||scenario.startsWith('retry-');
- const refresh=scenario==='refresh-refused', delays=[];
+ const refresh=scenario==='refresh-refused', twice=scenario==='provider-sse-twice', runs=twice?2:1, delays=[];
  const unavailable=scenario.startsWith('unavailable'),scheduled=scenario.startsWith('scheduled-'),success=scenario.startsWith('scheduled-success-');
  const [sdk,host]=await load(),root=fs.realpathSync(fs.mkdtempSync(p.join(os.tmpdir(),'offline-terminal-')));let session,owner,unbind,expectQuarantine=false,disposed=false;
  try{const launch=await S.createFreshSchedulerLaunch(root),dir=S.createFreshSchedulerNamespace(launch.capability),req=p.join(launch.directory,'request.json');
@@ -47,6 +47,7 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-ex
   if(late)events.get('agent_settled').push(()=>{if(!captured.length)throw lateError;});
   runner.extensions.push({path:'fixture-registered-boundaries',handlers:events,tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
  }
+ if(twice)runner.extensions.push({path:'fixture-input',handlers:new Map([['input',[e=>handlers.input(e,ctx)]]]),tools:new Map(),commands:new Map(),shortcuts:new Map(),flags:new Map()});
  let prompt='Offline terminal validation.';
  if(scheduled){
   // Historical ordinary delivery in this disposable store, not a live claim or a new grant.
@@ -79,8 +80,20 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-ex
   if(refresh) await Promise.all([unbind.notify({run:'new-1-refused',reason:'refresh-error'}),unbind.notify({run:'new-1-refused',reason:'refresh-error'})]);
   else if(late)await assert.rejects(session.sendUserMessage(prompt),e=>e===lateError);
   else await session.sendUserMessage(prompt);
+  if(twice){
+   const snap=JSON.parse(fs.readFileSync(store,'utf8'));
+   const first=Object.values(snap.schedules).find(r=>r.status==='pending'&&r.kind==='settle-inspection-v1');
+   assert.equal(first.incident.branchEntry,manager.getLeafId());
+   await session.sendUserMessage('Second offline timeout.');
+   const after=JSON.parse(fs.readFileSync(store,'utf8'));
+   assert.equal(after.schedules[first.id].status,'cancelled');
+   assert.equal(await S.readTerminalCoverage(owner,session,first.incident.run),undefined);
+   assert.equal(Object.values(after.recovery.works)[0].consumed,Object.values(snap.recovery.works)[0].consumed);
+   assert.deepEqual(logs.map(r=>r.status),['durable','durable']);
+   assert.equal(fallback.length+notices.length,0);
+  }
  } finally {global.setTimeout=realTimer;}
- if(sse)assert.deepEqual(delays,[2000,4000,8000]);
+ if(sse)assert.deepEqual(delays,Array.from({length:runs},()=>[2000,4000,8000]).flat());
  if(scenario.startsWith('retry-')){
   assert.deepEqual(delays,scenario==='retry-success'?[2000]:[]);
   assert.equal(offline.calls(),scenario==='retry-success'?2:1);
@@ -88,7 +101,7 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-ex
  }
  if(sse){const current=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).recovery.works)[0],prior=Object.values(JSON.parse(before).recovery.works)[0];assert.equal(current.consumed,prior.consumed);assert.equal(current.route,prior.route);}
  if(late){const work=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).recovery.works)[0];assert.equal(work.state,'done','a status notice cannot revive completed work');}
- assert.equal(offline.calls(),refresh?0:sse?4:1);
+ assert.equal(offline.calls(),refresh?0:sse?4*runs:1);
  if(!refresh)assert.equal(manager.getBranch().findLast(e=>e.message?.role==='assistant')?.message.stopReason,success||late?'stop':'error');
  if(success){
   const saved=JSON.parse(fs.readFileSync(store,'utf8')).schedules['sched-origin-abcdef'];
@@ -121,7 +134,7 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-ex
  if(['scheduled-paused','scheduled-stopped'].includes(scenario)){
   const after=JSON.parse(fs.readFileSync(store,'utf8')),old=JSON.parse(before);assert.deepEqual(after.schedules,old.schedules);assert.deepEqual(after.recovery.works,old.recovery.works);assert.equal(fallback.length+logs.length+notices.length,0);return;
  }
- assert.equal(submits,1,'one decision for eligible uncovered work');assert.equal(logs.length,1);assert.equal(logs[0].reason,refresh?'refresh-error':late?'settle-error':success?'uncovered-work':'provider-error');
+ assert.equal(submits,runs,'one decision per incident for eligible uncovered work');assert.equal(logs.length,runs);assert.equal(logs[0].reason,refresh?'refresh-error':late?'settle-error':success?'uncovered-work':'provider-error');
  const pending=Object.values(JSON.parse(fs.readFileSync(store,'utf8')).schedules).filter(r=>r.status==='pending');if(scenario==='scheduled-success-last-wake'){assert.equal(pending.length,1);assert.equal(pending[0].kind,'settle-inspection-v1');assert.ok(pending[0].dueAt-Date.now()>240000);}
  else assert.ok(pending.some(r=>r.id===later.details.id));
  if(!unavailable){assert.equal(logs[0].status,'durable');const incident=pending.filter(r=>r.kind==='settle-inspection-v1');assert.equal(incident.length,1);const r=incident[0];assert.equal(r.targetSessionFile,session.sessionFile);assert.equal(r.incident.branchEntry,manager.getLeafId());assert.deepEqual(await S.readTerminalCoverage(owner,session,r.incident.run),{status:'verified',id:r.id,dueAt:r.dueAt});assert.equal([...timers.values()].filter(t=>t.ms>5000).length,1);assert.equal(fallback.length,0);
@@ -136,8 +149,8 @@ for(const scenario of ['available','provider-sse-before-settle','provider-sse-ex
    const confirmed=JSON.parse(fs.readFileSync(store,'utf8'));assert.equal(confirmed.schedules[r.id].status,'delivered');assert.deepEqual(confirmed.recovery?.works,work);
    const reopened=sdk.SessionManager.open(session.sessionFile,p.join(root,'sessions'),root);
    assert.equal(reopened.getBranch().filter(e=>e.message?.content?.[0]?.text===captured[0]).length,1);
-   assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true);assert.equal(offline.calls(),refresh?1:sse?5:2);
-   assert.equal(submits,1);assert.equal(logs.length,1);assert.equal(captured.length,1);
+   assert.equal((await handlers.tool_call({toolName:'write',input:{}},ctx))?.block,true);assert.equal(offline.calls(),refresh?1:sse?4*runs+1:2);
+   assert.equal(submits,runs);assert.equal(logs.length,runs);assert.equal(captured.length,1);
   }
  }
  else if(scenario==='unavailable-dispose'){

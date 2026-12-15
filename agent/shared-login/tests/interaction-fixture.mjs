@@ -26,7 +26,7 @@ export async function oauthFixture(root) {
   const hooks=registerHooks({load(url,ctx,next){if(url==='node:http')return {format:'module',shortCircuit:true,source:'export const createServer = (...args) => globalThis.fixtureInteractionHTTP.createServer(...args);'};return next(url,ctx);}});
   const restore=installFixtureTransport((...args)=>{if(!fixture.fetch)throw Error('FIXTURE_EXTERNAL_NETWORK_FORBIDDEN');return fixture.fetch(...args);});
   try {
-    const graphs=prepareGraphs(root); fixture.adapter=await codexAdapter(graphs.root);
+    const graphs=await prepareGraphs(root); fixture.adapter=await codexAdapter(graphs.root);
     await import('node:http'); await import('node:crypto');
   } catch(error) { hooks.deregister();restore();delete globalThis.fixtureInteractionHTTP;throw error; }
   fixture.callback = link => {

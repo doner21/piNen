@@ -35,7 +35,7 @@ for(const object of [fs,fsp])for(const name of ['existsSync','statSync','lstatSy
 syncBuiltinESMExports();
 async function check(name,fn){try{await fn();console.log('PASS '+name);}catch(e){failures.push(name);console.error('FAIL '+name+': '+e.message);}}
 try {
- const graphs = prepareGraphs(path.join(root,'sdk'),!red);
+ const graphs = await prepareGraphs(path.join(root,'sdk'),!red);
  await check('both actual installed bridge imports and complete dependency closure',async()=>{
   for(const dir of ['dist/shared-login','node_modules/@earendil-works/pi-ai/dist/shared-login']) {
    const bridge = await import(pathToFileURL(path.join(graphs.root,dir,'client.mjs')).href);

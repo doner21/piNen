@@ -1593,7 +1593,8 @@ export default function telegramPi(pi: ExtensionAPI): void {
 	// -- session lifecycle -------------------------------------------------
 
 	pi.on("session_start", async (event, ctx) => {
-		if (topics) await topics.start(ctx);
+		if (topics) await topics.start(ctx, event.managedRefresh);
+		else if (event.managedRefresh) event.managedRefresh.deferActivation(() => runtime.onSessionStart(event, ctx));
 		else runtime.onSessionStart(event, ctx);
 	});
 

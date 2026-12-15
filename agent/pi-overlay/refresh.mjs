@@ -16,16 +16,32 @@ export function withRefreshRuntime(source) {
     async _managedNewSession(options, progress) {
         const policy = this.#managedRefresh, old = this.session, services = this.services;
         const runner = old.extensionRunner, manager = old.sessionManager, model = old.model, thinking = old.thinkingLevel;
-        const generation = runner.participationGeneration;
+        const generation = runner.participationGeneration, leaf = manager.getLeafId();
         const abort = new AbortController();
         const current = () => !abort.signal.aborted && this.session === old && this.services === services &&
             old.extensionRunner === runner && old.sessionManager === manager && old.model === model && old.thinkingLevel === thinking &&
-            runner.participationGeneration === generation;
+            runner.participationGeneration === generation && manager.getLeafId() === leaf;
         let candidate, release, drain, committed = false, stage = 'guard';
+        const activations = [];
+        let accepting = false;
+        const refresh = {
+            signal: abort.signal, current, predecessor: old,
+            deferActivation(activate, priority = 1) {
+                if (!accepting || !current() || typeof activate !== 'function') throw new Error('Stale refresh startup registration');
+                activations.push({ activate, priority });
+            },
+        };
+        const binding = Object.freeze({ signal: refresh.signal, deferActivation: refresh.deferActivation });
         const timeout = Object.freeze({ timeout: true });
         let deadline;
-        const expired = new Promise((_, reject) => { deadline = setTimeout(() => { abort.abort(); reject(timeout); }, policy.deadlineMs); });
-        const bound = (work, discard) => Promise.race([expired, Promise.resolve().then(work).then(value => {
+        const expired = new Promise((_, reject) => { deadline = setTimeout(() => {
+            if (!committed) abort.abort();
+            reject(timeout);
+        }, policy.deadlineMs); });
+        const bound = (work, discard) => Promise.race([expired, Promise.resolve().then(() => {
+            if (abort.signal.aborted) throw timeout;
+            return work();
+        }).then(value => {
             if (abort.signal.aborted && discard) discard(value);
             return value;
         })]);
@@ -67,9 +83,12 @@ export function withRefreshRuntime(source) {
             candidate = await bound(() => createHostRuntime(this, {
                 cwd: this.cwd, agentDir: services.agentDir, sessionManager: next,
                 sessionStartEvent: { type: 'session_start', reason: 'new', previousSessionFile },
-                managedRefresh: { signal: abort.signal, current, predecessor: old },
+                managedRefresh: refresh,
             }, () => {}), discard);
             if (!current()) throw new Error('Refresh predecessor changed');
+            const successor = candidate.session;
+            successor.managedRefreshInput = () => committed && this.session === successor;
+            this.cooperativeReplacement?.attach(successor); // does not change its live target
             done();
             enter('setup');
             if (options?.setup) {
@@ -79,27 +98,42 @@ export function withRefreshRuntime(source) {
             }
             done();
             enter('rebind');
-            const publishUI = await bound(() => this.prepareRefreshRebind?.(candidate.session, current));
-            if ((this.rebindSession && typeof publishUI !== 'function') || !current() || !old.isIdle)
-                throw new Error('Refresh presentation not ready');
+            const rebind = this.rebindSession;
+            await bound(() => this.prepareRefreshRebind?.(candidate.session, current));
+            if (!current() || !old.isIdle) throw new Error('Refresh presentation not ready');
+            done();
+            enter('startup');
+            accepting = true;
+            const publishUI = await bound(() => rebind?.(candidate.session, undefined, undefined, { binding, current }));
+            accepting = false;
+            if ((rebind && typeof publishUI !== 'function') || this.rebindSession !== rebind || !current() || !old.isIdle || !candidate.session.isIdle)
+                throw new Error('Refresh startup not ready');
             done();
             enter('apply');
+            if (!current() || !old.isIdle) throw new Error('Refresh predecessor changed');
             // There is no await between the last identity check and publication.
             // Neither the predecessor nor its live grants were retired to get here.
             this.apply(candidate);
             committed = true;
+            const failures = [];
             done();
             enter('retirement');
-            const failures = [];
             // Emit exact predecessor shutdown only after publication. UI teardown
             // belongs to the staged successor binder, not to a stale context.
             try { await bound(() => emitSessionShutdownEvent(runner, { type: 'session_shutdown', reason: 'new', targetSessionFile: next.getSessionFile() })); }
             catch (error) { failures.push(error); }
             try { old.dispose(); } catch (error) { failures.push(error); }
             if (failures.length) progress?.(stage, 'warning'); else done();
-            enter('startup');
-            // The post-publication binder owns real UI/startup; never repeat it.
-            if (publishUI) await bound(publishUI);
+            enter('activation');
+            let activationFailed = false;
+            try { publishUI?.(); } catch { activationFailed = true; }
+            // Exclusive receiver operations (writes/leases/topic inheritance)
+            // are registered during the real bind, and run once at cutover.
+            for (const { activate } of activations.sort((a, b) => a.priority - b.priority)) {
+                try { await bound(() => { if (this.session === candidate.session) return activate(); }); }
+                catch { activationFailed = true; }
+            }
+            if (activationFailed) { progress?.(stage, 'warning'); return report('activation-warning'); }
             done();
             enter('with-session');
             if (options?.withSession) {
@@ -119,6 +153,8 @@ export function withRefreshRuntime(source) {
             return report(error === timeout ? 'deadline' : 'rejected');
         } finally {
             clearTimeout(deadline);
+            accepting = false;
+            activations.length = 0;
             if (!committed) { abort.abort(); discard(candidate); }
             try { await release?.(); } finally { drain?.(); }
         }
@@ -137,7 +173,7 @@ export function withRefreshRuntime(source) {
  return source;
 }
 export function withRefreshController(source) {
- return replace(source,
+ source = replace(source,
  '            const construct = replacement ? replacement.construct.bind(replacement) : this.operations.construct.bind(this.operations);',
  `            const refresh = options.managedRefresh;
             // Staging failures must not enter the live presentation ledger. The
@@ -145,6 +181,13 @@ export function withRefreshController(source) {
             const detached = refresh && new HostOperations(() => !this.#closed, () => undefined);
             const ledger = detached || this.operations;
             const construct = replacement ? replacement.construct.bind(replacement) : ledger.construct.bind(ledger);`);
+ source = replace(source, `                const current = (generation = participation, binding = participationBinding, boundSession = participationSession) => {
+                    if (this.#runtime !== runtime || runtime.session !== session || runtime.services !== services ||`, `                const current = (generation = participation, binding = participationBinding, boundSession = participationSession, staging = false) => {
+                    if (this.#runtime !== runtime || (staging ? !refresh?.current() : runtime.session !== session || runtime.services !== services) ||`);
+ source = replace(source, '                    if (transitioned || !current()) throw new Error("Host participation transition is stale");', `                    const staging = !!refresh && runtime.session === predecessor;
+                    if (transitioned || !current(participation, participationBinding, participationSession, staging))
+                        throw new Error("Host participation transition is stale");`);
+ return replace(source, '                    if (!current(expected, binding, session)) throw new Error("Host participation destination changed");', '                    if (!current(expected, binding, session, staging)) throw new Error("Host participation destination changed");');
 }
 export function withRefreshOperations(source) {
  return replace(source, '    /** Raw bytes enter the existing boundary FIFO before parser/editor effects. */', `    #refreshInput;
@@ -184,17 +227,137 @@ export function withRefreshInteractive(source) {
                 await this.joinInteractionOperations();
                 if (!current() || session.extensionRunner !== runner || session.sessionManager !== manager)
                     throw new Error("Stale refresh presentation plan");
-                return async () => {
-                    if (this.session !== session) throw new Error("Refresh publication changed");
-                    this.resetExtensionUI();
-                    await this.runtimeHost.rebindSession(session);
-                };
             };
         }
-        this.runtimeHost.setRebindSession(async (session, participation, ownership) => {`);
+        this.runtimeHost.setRebindSession(async (session, participation, ownership, refresh) => {
+            if (refresh) return this.bindRefreshSession(session, refresh);`)
+ .replace('    async bindCurrentSessionExtensions(participation) {\n        const session = this.session;', `    async bindRefreshSession(session, refresh) {
+        const check = () => {
+            if (!refresh.current()) throw new Error('Stale refresh binder');
+            session.extensionRunner.assertActive();
+        };
+        check();
+        const effects = [];
+        let live;
+        // Startup can configure the successor UI, not interact with the live
+        // predecessor. Buffer only synchronous setters; dialogs need ingress
+        // and cannot be driven during refresh.
+        const old = this.createExtensionUIContext();
+        const ui = {};
+        for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(old))) {
+            if (typeof descriptor.value !== 'function') {
+                Object.defineProperty(ui, key, { enumerable: true, get: () => live ? live[key] : (check(), old[key]) });
+                continue;
+            }
+            ui[key] = (...args) => {
+                if (live) return live[key](...args);
+                check();
+                if (key === 'getEditorText') return '';
+                if (key === 'getEditorComponent') return undefined;
+                if (key === 'getAllThemes' || key === 'getTheme' || key === 'getToolsExpanded') return old[key](...args);
+                if (key === 'onTerminalInput') {
+                    let removed = false, remove;
+                    effects.push(() => { if (!removed) remove = live[key](...args); });
+                    return () => { removed = true; remove?.(); };
+                }
+                if (!key.startsWith('set') && key !== 'notify' && key !== 'addAutocompleteProvider' && key !== 'pasteToEditor' || key === 'setTheme')
+                    throw new Error('Interactive UI unavailable while staging refresh');
+                effects.push(() => live[key](...args));
+            };
+        }
+        const participation = this.options.cooperativeParticipation?.prepareRefresh(session, session.cooperativeReplacementBoundary, refresh.current);
+        await this.bindCurrentSessionExtensions(participation?.binding, { session, binding: refresh.binding, ui });
+        check();
+        return () => {
+            if (this.session !== session) throw new Error('Stale refresh presentation');
+            participation?.publish();
+            this.unsubscribe?.();
+            this.resetExtensionUI();
+            this.applyRuntimeSettings();
+            this.renderCurrentSessionState();
+            this.subscribeToAgent();
+            live = this.createExtensionUIContext();
+            const failures = [];
+            for (const effect of effects.splice(0)) {
+                try { effect(); } catch (error) { failures.push(error); }
+            }
+            this.finishSessionExtensionPresentation(session);
+            this.bindPresentationNotifications();
+            this.updateEditorBorderColor();
+            this.updateTerminalTitle();
+            // Refresh uses the same configured theme; discovery/count updates
+            // are cosmetic and may not hold or undo the receiver cutover.
+            void Promise.resolve(this.updateAvailableProviderCount()).catch(() => {});
+            if (failures.length) throw new AggregateError(failures, 'Refresh presentation effects failed');
+        };
+    }
+    async bindCurrentSessionExtensions(participation, refresh) {
+        const session = refresh?.session ?? this.session;`)
+ .replace('const cooperativeParticipation = participation === undefined', 'const cooperativeParticipation = !refresh && participation === undefined')
+ .replace('            ...(!this.hostOperations ? { uiContext: this.createExtensionUIContext() } : {}),', `            ...(refresh ? { managedRefresh: refresh.binding } : {}),
+            ...(!this.hostOperations ? { uiContext: refresh?.ui ?? this.createExtensionUIContext() } : {}),`)
+ .replace('        if (this.hostOperations) {\n            prepareHostUIContext(bindings, session, () => this.createExtensionUIContext());\n        }\n        await session.bindExtensions(bindings);', `        if (this.hostOperations) {
+            prepareHostUIContext(bindings, session, () => refresh?.ui ?? this.createExtensionUIContext());
+        }
+        if (refresh) {
+            const abort = bindings.abortHandler, shutdown = bindings.shutdownHandler, onError = bindings.onError;
+            bindings.abortHandler = () => { if (this.session === session) abort(); };
+            bindings.shutdownHandler = () => { if (this.session === session) shutdown(); };
+            bindings.onError = error => { if (this.session === session) onError(error); };
+        }
+        await session.bindExtensions(bindings);
+        if (!refresh) this.finishSessionExtensionPresentation(session);
+    }
+    finishSessionExtensionPresentation(session) {`);
+}
+export function withRefreshParticipation(source) {
+ source = replace(source, 'map(([id, slot]) => Object.freeze({ id, observe: () => {\n            const registration = slot.registration;', `map(([id]) => Object.freeze({ id, observe: () => {
+            const slot = this.#slots.get(id);
+            const registration = slot.registration;`);
+ return replace(source, '    /** Ordinary binding never grants reserved-mode admission. */', `    /** Keep existing participant registrations and observations live until commit. */
+    prepareRefresh(session, boundary, current) {
+        if (!current() || !boundary || session.cooperativeReplacementBoundary !== boundary)
+            throw new Error('Refresh participation requires the exact staged session');
+        const runner = session.extensionRunner, manager = session.sessionManager;
+        const id = session.sessionId, file = session.sessionFile;
+        const slots = new Map([...this.#slots.keys()].map(id => [id, { revision: 0, pending: 0 }]));
+        let published = false;
+        const generation = { valid: () => {
+            try { runner.assertActive(); } catch { return false; }
+            return (published ? this.#generation === generation : current()) && session.extensionRunner === runner &&
+                runner.sessionManager === manager && session.sessionManager === manager && session.sessionId === id &&
+                session.sessionFile === file && session.cooperativeReplacementBoundary === boundary;
+        } };
+        const binding = new SessionParticipation(session, boundary, generation, slots);
+        return { binding, publish: () => {
+            if (published || boundary.target !== session) throw new Error('Stale refresh participation');
+            for (const [id, slot] of slots) slot.revision += this.#slots.get(id).revision + 1;
+            this.#generation?.revoke?.();
+            this.#slots = slots;
+            this.#generation = generation;
+            published = true;
+        } };
+    }
+    /** Ordinary binding never grants reserved-mode admission. */`);
+}
+export function withRefreshSession(source) {
+ source = replace(source, '    async _cooperativeInput(method, args) {', `    managedRefreshInput;
+    async _cooperativeInput(method, args) {
+        if (this.managedRefreshInput && !this.managedRefreshInput()) throw new Error('Refresh candidate does not own input');`);
+ source = replace(source, '    async bindExtensions(bindings) {', `    async bindExtensions(bindings) {
+        const refresh = bindings.managedRefresh;
+        refresh?.signal.throwIfAborted();
+        this._extensionRunner.assertActive();`);
+ return replace(source, `        else await this._extensionRunner.emit(this._sessionStartEvent);
+        await this.extendResourcesFromExtensions(this._sessionStartEvent.reason === "reload" ? "reload" : "startup");`, `        else await this._extensionRunner.emit(refresh ? { ...this._sessionStartEvent, managedRefresh: refresh } : this._sessionStartEvent);
+        refresh?.signal.throwIfAborted();
+        await this.extendResourcesFromExtensions(this._sessionStartEvent.reason === "reload" ? "reload" : "startup", refresh?.signal);
+        refresh?.signal.throwIfAborted();`)
+ .replace('    async extendResourcesFromExtensions(reason) {', '    async extendResourcesFromExtensions(reason, signal) {')
+ .replace('        if (skillPaths.length === 0 && promptPaths.length === 0 && themePaths.length === 0) {', '        signal?.throwIfAborted();\n        if (skillPaths.length === 0 && promptPaths.length === 0 && themePaths.length === 0) {');
 }
 export function withRefreshRunner(source) {
- return replace(source, `                            return result;
+ source = replace(source, `                            return result;
                         }
                     }
                 }
@@ -202,13 +365,22 @@ export function withRefreshRunner(source) {
                     // Preserve failure`, `                            if (event.type !== 'session_before_switch') return result;
                             const path = ext.path.replace(/\\\\/g, '/');
                             const marker = path.lastIndexOf('/extensions/');
-                            const extension = marker >= 0 ? path.slice(marker + 12) : path.split('/').slice(-2).join('/');
+                            const inline = /^<inline:([a-zA-Z0-9_-]{1,64})>$/.exec(path);
+                            const extension = inline ? 'inline/' + inline[1] : marker >= 0 ? path.slice(marker + 12) : path.split('/').slice(-2).join('/');
                             return { cancel: true, veto: { extension, handler: handlers.indexOf(handler) + 1 } };
                         }
                     }
                 }
                 catch (err) {
                     // Preserve failure`);
+ source = replace(source, '        const shutdownFailures = [];\n        const settleFailures = [];\n        for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {\n            for (const handler of handlers) {', `        const shutdownFailures = [];
+        const settleFailures = [];
+        const refresh = event.type === 'session_start' ? event.managedRefresh : undefined;
+        for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
+            for (const handler of handlers) {
+                refresh?.signal.throwIfAborted();`);
+ return replace(source, '                    // Preserve failure before ordinary reporting consumes the handler error.', `                    if (refresh) throw err;
+                    // Preserve failure before ordinary reporting consumes the handler error.`);
 }
 export function withRefreshBinding(source) {
  return replace(source, '        loadCleanupFailure: error => native.loadCleanupFailure?.(error),\n        sessionFailure: error => native.sessionFailure?.(error),', `        // The adapter decides whether a failure belongs to staging or to the
@@ -229,10 +401,14 @@ export function withRefreshStdin(source) {
                 if (work && !work.current()) { this.clear(); return; }`);
 }
 export function withRefreshTypes(source) {
- source = replace(source, '    readonly stage: "host" | "before-switch" | "preparation" | "retirement" | "construction" | "apply" | "setup" | "rebind" | "with-session";\n    readonly outcome: "pending" | "fulfilled" | "rejected" | "cancelled";', `    readonly stage: "host" | "guard" | "before-switch" | "preparation" | "retirement" | "construction" | "apply" | "setup" | "rebind" | "startup" | "with-session";
+ source = replace(source, '    readonly stage: "host" | "before-switch" | "preparation" | "retirement" | "construction" | "apply" | "setup" | "rebind" | "with-session";\n    readonly outcome: "pending" | "fulfilled" | "rejected" | "cancelled";', `    readonly stage: "host" | "guard" | "before-switch" | "preparation" | "retirement" | "construction" | "apply" | "setup" | "rebind" | "startup" | "activation" | "with-session";
     readonly outcome: "pending" | "fulfilled" | "rejected" | "cancelled" | "warning";
     readonly veto?: RefreshVeto;
     readonly failure?: RefreshFailure;`);
+ source = replace(source, 'export interface SessionStartEvent {', `export interface SessionStartEvent {
+    /** Managed /new startup runs before publication. Exclusive receivers acquire
+     * their live lease only at cutover. */
+    readonly managedRefresh?: { readonly signal: AbortSignal; deferActivation(activate: () => unknown, priority?: number): void };`);
  source = replace(source, 'export interface NewSessionProgress {', `export interface RefreshVeto { readonly extension: string; readonly handler: number; }
 export interface RefreshFailure {
     readonly stage: NewSessionProgress['stage'];
@@ -245,7 +421,7 @@ export interface NewSessionProgress {`);
  return replace(source, '        withSession?: (ctx: ReplacedSessionContext) => Promise<void>;\n    }): Promise<{\n        cancelled: boolean;\n    }>;\n    /** Fork', '        withSession?: (ctx: ReplacedSessionContext & { reportKickoffFailure?: () => void }) => Promise<void>;\n    }): Promise<{\n        cancelled: boolean;\n        failure?: RefreshFailure;\n    }>;\n    /** Fork');
 }
 export const refreshTransforms = new Map([
- ['dist/core/agent-session-runtime.js', withRefreshRuntime], ['dist/core/extensions/host-binding.js', withRefreshBinding],
+ ['dist/core/cooperative-participation.js', withRefreshParticipation], ['dist/core/agent-session.js', withRefreshSession], ['dist/core/agent-session-runtime.js', withRefreshRuntime], ['dist/core/extensions/host-binding.js', withRefreshBinding],
  ['dist/core/extensions/runner.js', withRefreshRunner], ['dist/core/extensions/types.d.ts', withRefreshTypes], ['dist/modes/interactive/host-operations.js', withRefreshOperations],
  ['dist/modes/interactive/host-controller.js', withRefreshController], ['dist/modes/interactive/interactive-mode.js', withRefreshInteractive],
  ['node_modules/@earendil-works/pi-tui/dist/stdin-buffer.js', withRefreshStdin],

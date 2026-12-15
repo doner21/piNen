@@ -24,12 +24,13 @@ test('real SDK compaction threshold follows the active model at 75%', async () =
  }
 });
 
-for (const scenario of ['success', 'failure', 'model switch', 'session shutdown']) test(`queued compaction: ${scenario}`, async () => {
+for (const scenario of ['success', 'long tool turn', 'failure', 'model switch', 'session shutdown']) test(`queued compaction: ${scenario}`, async () => {
  const ts = require('typescript'), exports = {};
  const input = fs.readFileSync(path.resolve(__dirname, '../extensions/context-awareness.ts'), 'utf8');
  const fakeTimers = new Map();
+ let clockShift = 0;
  vm.runInNewContext(ts.transpileModule(input, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, {
-  exports, require: id => id === '@sinclair/typebox' ? { Type: { Object: () => ({}) } } : require(id), Date,
+  exports, require: id => id === '@sinclair/typebox' ? { Type: { Object: () => ({}) } } : require(id), Date: class extends Date { static now() { return Date.now() + clockShift; } },
   setTimeout(fn) { const key = {}; fakeTimers.set(key, fn); return key; }, clearTimeout(key) { fakeTimers.delete(key); },
  });
  const cwd = process.cwd(), { SessionManager } = await load('index.js');
@@ -55,14 +56,20 @@ for (const scenario of ['success', 'failure', 'model switch', 'session shutdown'
   assert.equal((await request()).details.coalesced, true);
   const tick = () => { const [key, fn] = [...fakeTimers][0] ?? []; fakeTimers.delete(key); fn?.(); };
   tick(); assert.equal(invokes, 0);
+  if (scenario === 'long tool turn') {
+   clockShift = 121_000;
+   tick();
+   assert.equal(invokes + resumes.length, 0);
+   assert.equal(fakeTimers.size, 1, 'an accepted request stays queued while the tool turn is busy');
+  }
   busy = false;
   if (scenario === 'model switch') handlers.get('model_select')();
   if (scenario === 'session shutdown') handlers.get('session_shutdown')();
   tick(); tick();
   for (let n = 0; invokes && !resumes.length && n < 40; n++) await pause(10);
-  const expected = +(scenario === 'success' || scenario === 'failure');
+  const expected = +(['success', 'long tool turn', 'failure'].includes(scenario));
   assert.equal(invokes, expected); assert.equal(resumes.length, expected);
-  assert.equal(manager.getBranch().filter(entry => entry.type === 'compaction').length, +(scenario === 'success'));
+  assert.equal(manager.getBranch().filter(entry => entry.type === 'compaction').length, +(['success', 'long tool turn'].includes(scenario)));
   assert.equal(manager.getBranch().filter(entry => entry.type === 'message' && entry.message.role === 'user').length, 4);
  } finally { session.dispose(); }
 });

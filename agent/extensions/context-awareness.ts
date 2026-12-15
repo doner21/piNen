@@ -51,7 +51,7 @@ function fmt(u: { tokens: number | null; contextWindow: number; percent: number 
 
 export default function contextAwareness(pi: ExtensionAPI) {
   // Tool calls cannot await compaction: the SDK must finish the tool turn first.
-  let pending: { ctx: any; summary?: string; deadline: number } | undefined;
+  let pending: { ctx: any; summary?: string } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let retired = false;
   const latestSummary = (ctx: any) => ctx.sessionManager.getBranch().findLast((entry: any) => entry.type === 'compaction')?.id;
@@ -63,7 +63,6 @@ export default function contextAwareness(pi: ExtensionAPI) {
       const request = pending;
       if (!request || retired) return;
       const { ctx } = request;
-      if (Date.now() >= request.deadline) { clear(); return; }
       try {
         if (!ctx.isIdle() || ctx.hasPendingMessages()) { drain(); return; }
         const finish = (success: boolean) => {
@@ -94,7 +93,7 @@ export default function contextAwareness(pi: ExtensionAPI) {
     parameters: Type.Object({}),
     async execute(_id, _params, _signal, _update, ctx) {
       const coalesced = !!pending;
-      if (!pending) { pending = { ctx, summary: latestSummary(ctx), deadline: Date.now() + 120_000 }; drain(); }
+      if (!pending) { pending = { ctx, summary: latestSummary(ctx) }; drain(); }
       return { content: [{ type: 'text', text: coalesced ? 'Compaction already queued.' : 'Compaction queued for idle; you can finish this step.' }], details: { status: 'queued', coalesced } };
     },
   });

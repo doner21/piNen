@@ -267,10 +267,15 @@ async function createRuntime(request, requestFile) {
  };
  const selfAdmission = pi => {
   for (const event of ['input', 'session_before_switch', 'session_before_fork', 'model_select', 'thinking_level_select']) pi.on(event, cancelSelf);
-  pi.on('session_start', (_event, ctx) => {
-   const session = runtime.session, runner = session.extensionRunner;
-   const binding = targetBinding();
-   handover.bindHost(ctx.sessionManager, { current: binding.current, request: (caller, input) => requestSelfHandover(caller, input, session, runner) });
+  pi.on('session_start', (event, ctx) => {
+   const bind = () => {
+    const session = runtime.session, runner = session.extensionRunner;
+    const binding = targetBinding();
+    handover.bindHost(ctx.sessionManager, { current: binding.current, request: (caller, input) => requestSelfHandover(caller, input, session, runner) });
+   };
+   if (event.managedRefresh) { event.managedRefresh.deferActivation(bind); return; }
+   bind();
+   const session = runtime.session;
    if (request.handover && !request.handoverConsumed) {
     request.handoverConsumed = true;
     const abort = new AbortController(); let started = false;
@@ -467,11 +472,15 @@ async function createRuntime(request, requestFile) {
  // Register the exact closures before the first inline or typed load. Only
  // this bootstrap composition separates ordinary owner-enabled file loads from
  // native Scheduler authority. Static inventory is warning-only, not coverage.
+ const inlineExtensions = [
+  { name: 'switch-admission', factory: admission }, { name: 'new-session-route', factory: newRoute.extension },
+  { name: 'prepared-admission', factory: preparedAdmission }, { name: 'self-handover-admission', factory: selfAdmission },
+ ];
  const composeBinding = (native, ownership) => composeExtensionHostBinding(native, {
   schedulerEntry: path.join(path.dirname(canonicalOwnerPath), 'index.ts'),
   telegramEntry: request.telegramExtension,
   windowEntry: path.join(__dirname, '..', 'extensions', 'window', 'index.ts'),
-  factories: [admission, newRoute.extension, preparedAdmission, selfAdmission],
+  factories: inlineExtensions.map(row => row.factory),
   resolveSource: entry => resolveExtensionSource(entry, request.folder),
   ownership, boundary: () => runtime?.cooperativeReplacement,
  });
@@ -489,7 +498,7 @@ async function createRuntime(request, requestFile) {
   await checkRuntimeSelection();
   check();
   const loaderOptions = { cwd, agentDir: request.agentDir, settingsManager, extensionHostBinding: binding,
-   extensionFactories: [admission, newRoute.extension, preparedAdmission, selfAdmission], noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true };
+   extensionFactories: inlineExtensions, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true };
   services = await sdk.createAgentSessionServices({ cwd, agentDir: request.agentDir, settingsManager, hostOwnership: producerOwnership,
    resourceLoaderOptions: resourceModule.loaderOptions(loaderOptions, resources) });
   await checkRuntimeSelection();

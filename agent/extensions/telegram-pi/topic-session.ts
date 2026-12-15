@@ -281,7 +281,7 @@ export class TopicSession {
  private safe(value: unknown): string { return core.redact(value, process.env.TELEGRAM_BOT_TOKEN); }
  private notify(text: string, error = false) { if (this.ctx?.hasUI) this.ctx.ui.notify(this.safe(text), error ? 'warning' : 'info'); }
  private model() { return this.ctx?.model ? `${this.ctx.model.provider}/${this.ctx.model.id}` : ''; }
- async start(ctx: ExtensionContext) {
+ async start(ctx: ExtensionContext, refresh?: import('@earendil-works/pi-coding-agent').SessionStartEvent['managedRefresh']) {
   // Registration is the only prospective bookkeeping allowed before external admission.
   if (this.starting || (this.generation?.valid && this.generation.transition?.kind === 'startup')) throw Error('Session startup is busy');
   const sm = ctx.sessionManager, id = sm.getSessionId(), file = sm.getSessionFile(), cwd = ctx.cwd;
@@ -478,6 +478,17 @@ export class TopicSession {
   if (capability !== undefined) {
    if (!capability || typeof capability.run !== 'function') { generation.valid = false; generation.lease?.dispose(); throw Error('Startup ownership unavailable'); }
    return capability.run(() => run(true));
+  }
+  if (refresh) {
+   // A topic can have only one live owner. Complete local registration above,
+   // then inherit only at cutover, after the predecessor releases the topic.
+   const cancel = () => { generation.valid = false; generation.lease?.dispose(); };
+   refresh.deferActivation(async () => {
+    refresh.signal.removeEventListener('abort', cancel);
+    await run(false);
+   });
+   refresh.signal.addEventListener('abort', cancel, { once: true });
+   return;
   }
   await run(false);
  }
