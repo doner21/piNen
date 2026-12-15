@@ -10,6 +10,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const windows = require('./window.cjs');
 const { tryRefreshFence } = require('./refresh-fence.cjs');
+const { isRefreshRequestId } = require('../extensions/agent-new-session/outcome-path.cjs');
 function switchNotice(ctx, notice) {
  try { ctx?.ui.notify(notice, 'warning'); return; } catch {}
  try { console.error(notice); } catch {}
@@ -664,7 +665,7 @@ async function createRuntime(request, requestFile) {
     let ctx;
     try { ctx = session.extensionRunner.createContext(); } catch {}
     switchNotice(ctx, `Session refresh ${error.code} (${error.stage}). ${error.committed ? 'Replacement kept; no kickoff replayed.' : 'Previous session kept.'}`);
-    const run = /^new-\d+-[a-z0-9-]{1,64}$/i.test(requestId ?? '') ? requestId : `refresh-${randomUUID()}`;
+    const run = isRefreshRequestId(requestId) ? requestId : `refresh-${randomUUID()}`;
     void Promise.resolve(terminalCheckins.get(session)?.notify?.({ run, reason: 'refresh-error' })).catch(() => {});
    });
   } });

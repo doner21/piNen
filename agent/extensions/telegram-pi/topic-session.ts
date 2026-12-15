@@ -87,6 +87,8 @@ export class TopicSession {
  private deliveryEpoch = 0;
  private heartbeatBusy = false;
  private heartbeatAttempt?: LifecycleScope;
+ private refreshCommitPending?: SendGeneration;
+ private refreshCommitBusy = false;
  private transportUnconfirmed = false;
  private launchPrompt?: string;
  private launchActive = false;
@@ -520,9 +522,10 @@ export class TopicSession {
      if (await run(false) !== 'completed') throw Error('Telegram startup unconfirmed');
      return;
     }
-    const owner = this.beginLifecycle('inherit', true);
-    await this.runLifecycle(owner, () => this.lifecycleRequest(owner, 'refresh_commit_v1', { topic: owner.topic, registration: owner.registration }));
-    this.startHeartbeat();
+    this.refreshCommitPending = generation;
+    this.startHeartbeat(); // A slow or unavailable router cannot strand a published successor.
+    const first = await this.reconcileRefreshCommit();
+    if (!first && !await this.reconcileRefreshCommit()) throw Error('Successor topic unconfirmed');
     await this.heartbeat(); // Reconcile coverage only after host publication.
     if (this.transportUnconfirmed || !this.client?.socket || this.client.socket.destroyed) throw Error('Successor topic unconfirmed');
    });
@@ -534,8 +537,34 @@ export class TopicSession {
  private startHeartbeat() {
   if (!this.timer) { this.timer = setInterval(() => { void this.heartbeat(); }, 20000); this.timer.unref?.(); }
  }
+ private async reconcileRefreshCommit() {
+  const generation = this.refreshCommitPending;
+  if (!generation) return true;
+  if (this.stopped || this.generation !== generation || this.refreshCommitBusy) return false;
+  let owner: LifecycleScope;
+  try { owner = this.beginLifecycle('reconnect'); } catch { return false; }
+  this.refreshCommitBusy = true;
+  try {
+   await this.runLifecycle(owner, async () => {
+    if (!owner.socket || owner.socket.destroyed) {
+     this.transportUnconfirmed = true;
+     const timer = setTimeout(() => owner.client.expireTransport(owner.socket), 1500);
+     try { await this.connectLifecycle(owner); } finally { clearTimeout(timer); }
+    }
+    // Only this exact idempotent control exchange may be reissued. Never
+    // retry a delivery, send, or the refresh/kickoff itself.
+    const timer = setTimeout(() => owner.client.expireRefreshCommit(owner.socket), 1500);
+    try { await this.lifecycleRequest(owner, 'refresh_commit_v1', { topic: owner.topic, registration: owner.registration }); }
+    finally { clearTimeout(timer); }
+    if (this.refreshCommitPending === generation) this.refreshCommitPending = undefined;
+   });
+   return true;
+  } catch { return false; }
+  finally { this.refreshCommitBusy = false; }
+ }
  private async heartbeat() {
   if (this.stopped || this.transferred || this.handoverRequest || !this.registered) return;
+  if (this.refreshCommitPending && !await this.reconcileRefreshCommit()) return;
   if (this.heartbeatBusy) {
    // One existing 20s tick bounds this control exchange, not user/model work.
    // Cancel only heartbeat/reconnect ACK waits; never cancel/replay a send.
@@ -716,7 +745,7 @@ export class TopicSession {
  }
  private async lifecycleRequest(s: LifecycleScope, action: LifecycleAction, params: any = {}) {
   const registration = action === 'inherit' || action === 'logon';
-  const mutation = registration || ['logoff', 'refresh_commit_v1', 'local_message_control_v1', 'watchdog_observation_v1', 'local_message_send_v1'].includes(action);
+  const mutation = registration || ['logoff', 'local_message_control_v1', 'watchdog_observation_v1', 'local_message_send_v1'].includes(action);
   this.checkLifecycle(s);
   // For registration, once we enter the request even a synchronous throw is
   // treated conservatively; only the read-only probe can report not attempted.
@@ -776,7 +805,7 @@ export class TopicSession {
   else {
    const status = await this.probeRegistration(s);
    this.checkRegistrationTransport(s); // The validated reply must belong to this exact owner and live socket.
-   if (refreshFrom && !status.capabilities?.includes('same_window_refresh_v1')) return null;
+   if (refreshFrom && !status.capabilities?.includes('same_window_refresh_reconcile_v1')) return null;
   }
   if (label?.trim()) { this.identity.label = label.trim(); this.identity.explicitLabel = true; }
   this.checkLifecycle(s);
@@ -909,6 +938,7 @@ export class TopicSession {
   return this.closeGeneration();
  }
  private closeGeneration() {
+  this.refreshCommitPending = undefined;
   if (this.shutdownPromise) return this.shutdownPromise;
   const generation = this.generation, client = this.client;
   if (generation) generation.valid = false;

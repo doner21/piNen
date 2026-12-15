@@ -667,14 +667,13 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 				"of shared cwd/PI_HOME. Do not replay or override a legitimate cancellation.",
 			"The old session and all its in-memory state will be torn down. Only " +
 				"filesystem state (such as agent_scheduler schedules) survives.",
-			"The scheduled continuation's FIRST action must be to READ " +
-				"<PI_HOME>/agent/agent-new-session-diagnostics.json (default ~/.pi/agent/" +
-				"agent-new-session-diagnostics.json) and compare requestId with the exact returned ID. " +
-				"For that ID: polling means end the turn for idle; cancelled means the current " +
-				"session was preserved, report once without automatic replay/override. Failed " +
-				"means report the unconfirmed outcome once, not proof that replacement never happened. " +
-				"A valid exact-ID record at <PI_HOME>/agent/agent-new-session-refreshes/<requestId>.jsonl " +
-				"may confirm shutdown; absence/partial records are inconclusive.",
+			"Using that exact ID (or the one in the refresh check-in), first read " +
+				"<PI_HOME>/agent/agent-new-session-outcomes/<requestId>.json (PI_HOME defaults to ~/.pi). " +
+				"Match requestId and distinguish veto, publication (apply/committed) and kickoff. " +
+				"If absent or inconclusive, check only matching shared agent-new-session-diagnostics.json " +
+				"for bridge phase, and agent-new-session-refreshes/<requestId>.jsonl for shutdown. " +
+				"Polling means end the turn for idle; cancelled or failed means report once, without replay or override. " +
+				"Missing or mismatched evidence is unknown. Never replay the kickoff or infer resumed work from shutdown.",
 			"This bridge uses pi.sendUserMessage with expandPromptTemplates:true only " +
 				"after Pi is stably idle. Do not remove that option or call it directly " +
 				"from the active tool turn; otherwise the slash command may become plain " +
@@ -720,9 +719,8 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 						text:
 							`A new-session switch is already in progress (phase: ${phase}, ` +
 							`request: ${activeRequestId}). No new switch scheduled. Wait for the ` +
-							`current attempt to finish (read the canonical Pi-home file ` +
-							`<PI_HOME>/agent/agent-new-session-diagnostics.json; ` +
-							`~/.pi/agent/agent-new-session-diagnostics.json by default).`,
+							`current attempt to finish. Look up <PI_HOME>/agent/agent-new-session-outcomes/${activeRequestId}.json first; ` +
+							`use shared diagnostics for bridge phase only if the ID matches.`,
 					}],
 					details: { command: NEW_SESSION_COMMAND, deferred: false, coalesced: true, phase, requestId: activeRequestId },
 				};
@@ -741,10 +739,9 @@ export default function agentNewSession(pi: ExtensionAPI): void {
 							"session is torn down; the new session starts with a clean context window. " +
 							"Shutdown is confirmed via session_shutdown{reason:new}, not proof of successor kickoff. STOP now — do " +
 							"no further work in this runtime. Work resumes from the kickoff in the new " +
-							"session; the fallback wake reads <PI_HOME>/agent/agent-new-session-diagnostics.json " +
-							"first, correlates this exact returned request ID (other IDs are UNKNOWN), " +
-							"and ends its turn at once if this request is still 'polling'. " +
-							"Cancellation preserves the current session and must not be automatically replayed.",
+							`session; the fallback first reads <PI_HOME>/agent/agent-new-session-outcomes/${activeRequestId}.json. ` +
+							"Use shared diagnostics for bridge phase only if the ID matches; end the turn if still polling. " +
+							"Shutdown does not prove resumed work. Do not replay the kickoff or an explicit cancellation.",
 					},
 				],
 				details: { command: NEW_SESSION_COMMAND, deferred: true, requestId: activeRequestId, phase: "polling" },

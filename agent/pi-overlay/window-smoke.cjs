@@ -8,7 +8,9 @@ const { randomUUID } = require('node:crypto');
 const { pathToFileURL } = require('node:url');
 const { setTimeout: delay } = require('node:timers/promises');
 async function main() {
-  if (process.platform !== 'win32' || process.argv.length !== 3) throw Error('Expected the absolute path of a disposable installed agent directory on Windows');
+  const fault = process.argv[3];
+  if (process.platform !== 'win32' || process.argv.length < 3 || process.argv.length > 4 ||
+      (fault && !['commit-save', 'commit-ack'].includes(fault))) throw Error('Expected a disposable Windows agent directory and optional commit-save or commit-ack');
   const agent = await fs.realpath(process.argv[2]);
   const pkg = path.join(agent, 'runtime', 'node_modules', '@earendil-works', 'pi-coding-agent');
   const w = require(path.join(agent, 'window', 'window.cjs'));
@@ -24,6 +26,7 @@ async function main() {
   const receipt = path.join(root, 'child-shutdown.json');
   const resumeLate = path.join(root, 'release-late-startup');
   const bindingConfirmed = path.join(root, 'successor-online');
+  const deliveryConfirmed = path.join(root, 'delivery-confirmed');
   const scheduler = path.join(agent, 'extensions', 'agent-scheduler', 'index.ts');
   await fs.writeFile(path.join(declaration, 'settings.json'), JSON.stringify({ defaultProvider: 'refresh-fixture', defaultModel: 'offline', packages: [], extensions: [scheduler], quietStartup: true }));
   // Use the real installed adapter and Scheduler, with a local stream so
@@ -34,6 +37,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {createAssistantMessageEventStream} from ${JSON.stringify(path.join(pkg, 'node_modules', '@earendil-works', 'pi-ai', 'dist', 'index.js'))};
 const release = ${JSON.stringify(resumeLate)};
 const online = ${JSON.stringify(bindingConfirmed)};
+const delivered = ${JSON.stringify(deliveryConfirmed)};
 const trace = ${JSON.stringify(receipt)};
 const emit = row => { let before = {}; try { before = JSON.parse(readFileSync(trace,'utf8')); } catch {} writeFileSync(trace,JSON.stringify({...before,...row})); };
 export default function (pi) {
@@ -102,8 +106,12 @@ export default function (pi) {
       let seen = 0;
       try { seen = JSON.parse(readFileSync(trace,'utf8')).wakes ?? 0; } catch {}
       emit({ wakes: seen + 1 });
+    }
+    if (event.text.includes('smoke-topic-ingress')) {
+      const seen = JSON.parse(readFileSync(trace,'utf8'));
+      emit({ inbound: (seen.inbound ?? 0) + 1, receiver: ctx.sessionManager.getSessionFile() });
       clearTimeout(timer);
-      timer = setTimeout(() => ctx.shutdown(), 300);
+      timer = setInterval(() => { if (existsSync(delivered) && ctx.isIdle()) ctx.shutdown(); }, 100);
     }
   });
   pi.on('agent_settled', () => {
@@ -112,7 +120,7 @@ export default function (pi) {
     send('/smoke-refresh ' + attempt, 1400);
   });
   pi.on('session_shutdown', event => {
-    clearTimeout(timer);
+    clearInterval(timer);
     if (event.reason !== 'new') emit({ closed: true });
   });
 }
@@ -148,6 +156,21 @@ export default function (pi) {
     }
     return result;
   };
+  const save = router.save.bind(router), commit = router.completeRefresh.bind(router);
+  let attempts = 0, commitFaults = 0;
+  router.save = op => {
+    if (op && fault === 'commit-save' && commitFaults === 0) { commitFaults++; throw Error('Fixture failed refresh commit save'); }
+    return save(op);
+  };
+  router.completeRefresh = async (connection, request) => {
+    attempts++;
+    const result = await commit(connection, request);
+    if (fault === 'commit-ack' && commitFaults === 0) {
+      commitFaults++;
+      return new Promise(() => {}); // Suppress only the ACK; do not alter the result/state or close the socket.
+    }
+    return result;
+  };
   const service = await core.serve({ router, token: 'fixture-' + randomUUID(), poll: false });
   try {
     const { createJiti } = require(require.resolve('jiti', { paths: [pkg] }));
@@ -170,7 +193,7 @@ export default function (pi) {
     assert.equal(calls.filter(method => method === 'createForumTopic').length, 1);
     const binding = router.status().sessions.find(row => row.topic === 42);
     assert.ok(binding && binding.id && binding.pid > 0 && binding.sessionFile);
-    let topicDuringHang = false, topicAfterTimeout = false, successorOnline = false;
+    let topicDuringHang = false, topicAfterTimeout = false, successorOnline = false, inboundSent = false, inboundConfirmed = false;
     const rolledBack = new Set();
     for (let attempt = 0; attempt < 260; attempt++) {
       let ended;
@@ -208,6 +231,27 @@ export default function (pi) {
         successorOnline = true;
         await fs.writeFile(bindingConfirmed, 'confirmed', { flag:'wx' });
       }
+      if (successorOnline && ended?.kickoff && ended.wakes && !inboundSent) {
+        inboundSent = true;
+        assert.equal(router.refreshes.size, 0);
+        assert.equal(attempts, fault ? 2 : 1);
+        assert.equal(commitFaults, Number(!!fault));
+        await router.update({ update_id: 1, message: { chat: { id: -100, type: 'supergroup' }, from: { id: 101 },
+          message_thread_id: 42, text: 'smoke-topic-ingress' } });
+      }
+      if (inboundSent && ended?.inbound && !inboundConfirmed) {
+        const ticket = router.state.tickets['tg-1'];
+        if (['accepted', 'replied'].includes(ticket?.status)) {
+          const entries = (await fs.readFile(ended.successor, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+          const inputs = entries.filter(e => e.message?.role === 'user' && e.message.content.some(p => p.text?.includes('smoke-topic-ingress')));
+          if (inputs.length) {
+            assert.equal(inputs.length, 1);
+            assert.equal(ticket.session, ended.successorId);
+            inboundConfirmed = true;
+            await fs.writeFile(deliveryConfirmed, 'confirmed', { flag:'wx' });
+          }
+        }
+      }
       if (ended?.closed && ended.pid === binding.pid) {
         let absent = false;
         try { process.kill(ended.pid, 0); } catch (e) { if (e.code !== 'ESRCH') throw e; absent = true; }
@@ -234,8 +278,11 @@ export default function (pi) {
           assert.equal(ended.lateDispatch, undefined);
           assert.equal(ended.kickoff, 1);
           assert.equal(ended.wakes, 1);
+          assert.equal(ended.inbound, 1);
+          assert.equal(ended.receiver, ended.successor);
+          assert.ok(inboundConfirmed);
           assert.equal(calls.filter(method => method === 'createForumTopic').length, 1);
-          console.log('PASS: installed TUI startup rejection, timeout, topic refusal and unconfirmed transfer; original online binding and wakes preserved; exact successor online before one kickoff, one wake and clean exit');
+          console.log(`PASS (${fault ?? 'no commit fault'}): installed TUI rollback, one kickoff and scheduler wake, one real topic delivery to the durable successor, clean exit`);
           return;
         }
       }

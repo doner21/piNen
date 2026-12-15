@@ -1,6 +1,7 @@
 import { promises as fsp, readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import outcome from './outcome-path.cjs';
+const { diagnosticsDir, isRefreshRequestId, outcomePath } = outcome;
 import { randomUUID } from "node:crypto";
 
 export type Phase = "idle" | "polling" | "command-in-flight" | "verifying" | "done" | "failed" | "cancelled";
@@ -99,11 +100,11 @@ export function createReplacementObservation(requestId: string, hasKickoff: bool
 	// Neither a larger local counter nor matching recovered facts confer ownership.
 	let persistedBytes: string | undefined;
 	const persist = () => {
-		if (requestId.length > 96 || !/^new-\d+-[a-z0-9-]{0,64}$/i.test(requestId)) return;
+		const file = outcomePath(requestId);
+		if (!file) return;
 		let tmp: string | undefined;
 		try {
-			const dir = resolve(dirname(resolveCanonicalNewSessionDiagnosticsPath()), "agent-new-session-outcomes");
-			const file = resolve(dir, `${requestId}.json`);
+			const dir = dirname(file);
 			try {
 				// Refuse ALL competing/recovered snapshots, including identical facts
 				// and missing stages. Never merge/adopt another recorder's progress.
@@ -188,13 +189,9 @@ function requestEpoch(requestId: string | undefined): number | undefined {
  */
 export function resolveCanonicalNewSessionDiagnosticsPath(
 	env: Readonly<Record<string, string | undefined>> = process.env,
-	userHome: string = homedir(),
+	userHome?: string,
 ): string {
-	const configuredPiHome = env.PI_HOME?.trim();
-	const piHome = configuredPiHome
-		? resolve(userHome, configuredPiHome)
-		: resolve(userHome, ".pi");
-	return resolve(piHome, "agent", DIAGNOSTICS_FILE);
+	return resolve(diagnosticsDir(env, userHome), DIAGNOSTICS_FILE);
 }
 
 function applyCanonicalDefaults(
@@ -253,8 +250,7 @@ async function recordConfirmedRefresh(
 	if (
 		patch.newSessionConfirmed !== true ||
 		patch.confirmedBy !== NEW_SESSION_CONFIRMATION ||
-		(patch.requestId?.length ?? 0) > 96 ||
-		!/^new-\d+-[a-z0-9-]{0,64}$/i.test(patch.requestId ?? "") ||
+		!isRefreshRequestId(patch.requestId) ||
 		!Number.isSafeInteger(patch.confirmedAt) || patch.confirmedAt! <= 0
 	) return;
 	const recordCwd = patch.cwd ?? cwd;

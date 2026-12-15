@@ -73,6 +73,7 @@ const nativeRequire = createRequire(__filename);
 const canonicalOwnerPath = realpathSync(join(dirname(__filename), "store-owner.cjs"));
 const storeOwner: typeof import('./store-owner.cjs') = nativeRequire(canonicalOwnerPath);
 const fsp = storeOwner.guardedSchedulerFileSystem(rawFsp);
+const { isRefreshRequestId, outcomePath } = nativeRequire('../agent-new-session/outcome-path.cjs');
 import { Type, type Static } from "typebox";
 
 // ---------------------------------------------------------------------------
@@ -1283,10 +1284,10 @@ class SchedulerRuntime {
 				return stable() ? this.scheduledSource(store,ctx) : undefined;
 			}) : undefined;
 			if (scheduled && !source) return 'ineligible';
-			if (await this.readArmedCoverage(run)) return stable() ? 'accepted' : 'unavailable';
+			if (await this.readArmedCoverage(run, refresh)) return stable() ? 'accepted' : 'unavailable';
 			if (!stable() || !branchEntry || !g.file) return 'unavailable';
-			return this.track(ctx, async owner => {
-				const id = await this.persistCurrentMutation(owner, store => {
+			const id = await this.track(ctx, async owner => {
+				const booked = await this.persistCurrentMutation(owner, store => {
 					if (!stable()) return;
 					if (scheduled && this.scheduledSource(store,ctx) !== source) return false;
 					const records = Object.values(store.schedules);
@@ -1300,16 +1301,22 @@ class SchedulerRuntime {
 					const retire = (rows: Set<ScheduleRecord>, now: number) => {
 						for (const s of rows) { s.status = 'cancelled'; s.cancelledAt = s.updatedAt = now; }
 					};
+					const now = Date.now();
+					const competingWake = (s: ScheduleRecord) => s.kind !== 'watchdog-v1' && this.matchesCurrentSession(s)
+						&& (s.status === 'delivering' || s.status === 'pending' && ((!refresh && s.recoveryOwner) || s.dueAt <= now + 300_000));
 					if (refresh) {
 						const prior = records.find(s => this.matchesCurrentSession(s) && s.incident?.refresh && s.incident.run === run && s.incident.sessionId === g.id);
 						if (prior) return prior.status === 'pending' ? prior.id : false;
 						const stale = new Set(records.filter(staleInspection));
-						const now = Date.now();
-						if (records.some(s => !stale.has(s) && this.matchesCurrentSession(s) && (s.status === 'delivering' || s.status === 'pending' && s.dueAt <= now + 300_000))) return;
+						if (records.some(s => !stale.has(s) && competingWake(s))) return;
 						retire(stale, now);
 						const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
+						const file = outcomePath(run);
+						const lookup = file
+							? `Refresh request: ${run}\nRead this exact outcome first: ${JSON.stringify(file)}. Verify the record's requestId before reporting veto, publication and kickoff separately. Missing or mismatched evidence is unknown.`
+							: 'Exact refresh request ID unavailable; the outcome is unknown. Do not substitute the shared diagnostics.';
 						store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,refresh:true},
-							message:'Read-only refresh check-in: report the exact refresh outcome only. No retry, kickoff or work replay.', status:'pending', createdAt:now, dueAt:now+300000,
+							message:`Read-only refresh check-in: report status only. ${lookup}\nShutdown does not establish kickoff or resumed work. No retry, kickoff or work replay.`, status:'pending', createdAt:now, dueAt:now+300000,
 							originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };
 						return id;
 					}
@@ -1325,8 +1332,8 @@ class SchedulerRuntime {
 					// the single booking of this exact work, as before.
 					const legacy = records.filter(s => exactUnclaimed(s) && !s.kind && !s.incident
 						&& s.recoveryOwner?.sessionKey === w.sessionKey && s.recoveryOwner.workId === w.workId);
-					const superseded = new Set([...legacy, ...records.filter(staleInspection)]), now = Date.now();
-					if (legacy.length > 1 || records.some(s => !superseded.has(s) && this.matchesCurrentSession(s) && (s.status === 'delivering' || (s.status === 'pending' && (s.recoveryOwner || s.dueAt <= now+300000))))) return;
+					const superseded = new Set([...legacy, ...records.filter(staleInspection)]);
+					if (legacy.length > 1 || records.some(s => !superseded.has(s) && competingWake(s))) return;
 					retire(superseded, now);
 					const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`;
 					store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,statusRoute:identity.route}, recoveryOwner:{sessionKey:w.sessionKey,workId:w.workId},
@@ -1334,14 +1341,12 @@ class SchedulerRuntime {
 						originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };
 					return id;
 				});
-				if (id === false) return 'ineligible';
-				if (!stable() || !id) return 'unavailable';
-				await this.armTimer(owner, ctx);
-				const timer = this.timer, rev = this.armRevision, rec = (await readStoreRaw(true)).schedules[id];
-				this.check(owner);
-				return stable() && timer && timer === this.timer && rev === this.armRevision && this.armedId === id && rec?.status === 'pending'
-					&& rec.targetSessionFile === g.file && rec.incident?.run === run && rec.incident.branchEntry === branchEntry && rec.incident.sessionId === g.id ? 'accepted' : 'unavailable';
+				if (stable() && booked) await this.armTimer(owner, ctx);
+				return booked;
 			});
+			if (id === false) return 'ineligible';
+			if (!stable() || !id) return 'unavailable';
+			return stable() && (await this.readArmedCoverage(run, refresh))?.id === id && stable() ? 'accepted' : 'unavailable';
 		})();
 		this.terminalPending = {key,result};
 		const clear = () => { if (this.terminalPending?.result === result) this.terminalPending = undefined; };
@@ -1350,7 +1355,7 @@ class SchedulerRuntime {
 
 	// Receipt for existing coverage only. Do not arm a second timer, create
 	// work, or consume a claim while checking whether a near-term wake exists.
-	private async readArmedCoverage(run: string): Promise<{id: string; dueAt: number} | undefined> {
+	private async readArmedCoverage(run: string, refresh = isRefreshRequestId(run) || run.startsWith('refresh-')): Promise<{id: string; dueAt: number} | undefined> {
 		const g = this.participation, timer = this.timer, id = this.armedId, revision = this.armRevision;
 		if (!g || !g.file || !timer || !id || this.isTerminalInspection(g.ctx)) return;
 		const branchEntry = g.ctx.sessionManager.getBranch().at(-1)?.id ?? 'empty';
@@ -1358,17 +1363,21 @@ class SchedulerRuntime {
 			&& !this.pendingConfirmations.size && this.armRevision === revision && this.timer === timer && this.armedId === id;
 		if (!stable()) return;
 		const covered = await this.track(g.ctx, async owner => {
-			const store = await readStoreRaw(true), rec = store.schedules[id];
+			const store = await readStoreRaw(true);
 			this.check(owner);
-			const now = Date.now();
-			if (!rec || rec.id !== id || rec.status !== 'pending' || rec.coordinatorOwner || rec.targetSessionFile !== g.file
-				|| !this.matchesCurrentSession(rec) || this.isSuppressed(rec.dueAt) || rec.dueAt <= now || rec.dueAt > now + 300_000) return;
-			if (rec.kind || rec.recoveryOwner) {
+			const armed = this.timerCandidates(store, g.ctx);
+			if (armed[0]?.id !== id) return; // Prove the current timer still covers this chain.
+			// A watchdog ahead of a model wake only re-arms the single timer. It
+			// neither supplies model coverage nor takes the delivery boundary.
+			const rec = armed.find(r => r.kind !== 'watchdog-v1'), now = Date.now();
+			if (!rec || store.schedules[rec.id] !== rec || rec.coordinatorOwner || rec.targetSessionFile !== g.file
+				|| rec.dueAt <= now || rec.dueAt > now + 300_000) return;
+			if (refresh || rec.kind || rec.recoveryOwner) {
 				const work = rec.recoveryOwner && store.recovery?.works[rec.recoveryOwner.sessionKey];
 				if (rec.kind !== 'settle-inspection-v1' || rec.incident?.run !== run || rec.incident.branchEntry !== branchEntry || rec.incident.sessionId !== g.id
 					|| (!rec.incident.refresh && (!work || work.workId !== rec.recoveryOwner?.workId || store.recovery?.blocked || !this.claimEligible(work, rec.incident, g.ctx)))) return;
 			}
-			return {id, dueAt:rec.dueAt};
+			return {id:rec.id, dueAt:rec.dueAt};
 		});
 		return stable() && (g.ctx.sessionManager.getBranch().at(-1)?.id ?? 'empty') === branchEntry ? covered : undefined;
 	}
@@ -2369,6 +2378,15 @@ class SchedulerRuntime {
 
 	// -- timer -------------------------------------------------------------
 
+	private timerCandidates(store: SchedulerStore, ctx?: ExtensionContext) {
+		const key = this.cwdKey(), now = Date.now();
+		if (!key) return [];
+		return Object.values(store.schedules)
+			.filter(r => r.status === 'pending' && scheduleMatchesSession(r, key, this.sessionFile)
+				&& !this.isSuppressed(r.dueAt) && (r.kind === 'watchdog-v1' || r.dueAt > now || this.canInjectAtBoundary(ctx)))
+			.sort((a, b) => a.dueAt - b.dueAt);
+	}
+
 	/** Arm the single session timer at the earliest pending schedule for cwd. */
 	private async armTimer(owner: SchedulerOwner, ctx?: ExtensionContext): Promise<void> {
 		if (this.closed || this.switchHeld) return;
@@ -2379,14 +2397,7 @@ class SchedulerRuntime {
 		if (!key) return;
 		const store = await this.readObservedStore(owner, ctx);
 		if (this.switchHeld || revision !== this.armRevision || !this.current(generation, ctx)) return;
-		const earliest = Object.values(store.schedules)
-			.filter(
-				(r) =>
-					r.status === "pending" &&
-					scheduleMatchesSession(r, key, this.sessionFile) &&
-					!this.isSuppressed(r.dueAt) && (r.kind === "watchdog-v1" || r.dueAt > Date.now() || this.canInjectAtBoundary(ctx)),
-			)
-			.sort((a, b) => a.dueAt - b.dueAt)[0];
+		const [earliest] = this.timerCandidates(store, ctx);
 		if (!earliest) return;
 		const now = Date.now();
 		const delta = earliest.dueAt - now;
@@ -2426,14 +2437,7 @@ class SchedulerRuntime {
 			if (!key) return;
 			const store = await this.readObservedStore(owner, ctx);
 			if (!this.current(generation, ctx) || revision !== this.armRevision) return;
-			const earliest = Object.values(store.schedules)
-				.filter(
-					(r) =>
-						r.status === "pending" &&
-						scheduleMatchesSession(r, key, this.sessionFile) &&
-						!this.isSuppressed(r.dueAt) && (r.kind === "watchdog-v1" || r.dueAt > Date.now() || this.canInjectAtBoundary(ctx)),
-				)
-				.sort((a, b) => a.dueAt - b.dueAt)[0];
+			const [earliest] = this.timerCandidates(store, ctx);
 			if (!earliest) return;
 			const now = Date.now();
 			if (earliest.dueAt > now) {
