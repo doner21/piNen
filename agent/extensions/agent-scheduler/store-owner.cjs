@@ -140,7 +140,10 @@ function attachSchedulerRuntime(owner, runtime) {
  const rec = ownerRecord(owner); if (rec.runtime || rec.state !== 'open' || !runtime?.session) fail(); rec.runtime = runtime;
 }
 function checkHost(rec) {
- if (rec.state !== 'open' || rec.uncertain) fail(); checkDesignation(rec.ns); checkIdentity(rec.claim);
+ if (rec.uncertain) fail(); checkOpenHostIdentity(rec);
+}
+function checkOpenHostIdentity(rec) {
+ if (rec.state !== 'open') fail(); checkDesignation(rec.ns); checkIdentity(rec.claim);
  checkIdentity(rec.seal.birth); checkIdentity(rec.seal.project); checkIdentity(rec.seal.launch); checkIdentity(rec.seal.request);
  if (digest(fs.readFileSync(rec.claim.path)) !== rec.claimHash || digest(fs.readFileSync(rec.seal.birth.path)) !== rec.birthHash
   || digest(fs.readFileSync(rec.seal.request.path)) !== rec.seal.hash) fail();
@@ -233,6 +236,17 @@ function registerSchedulerCleanup(grant, cleanup, unavailable, hold) {
 }
 // Deliberately separate from the ordinary extension event bus: a failed settle
 // handler cannot prevent the host from attempting a status-only notification.
+const terminalBindings = new WeakMap();
+// Only the host that actually installed the SDK observer may suppress the old boundary.
+function bindTerminalObserverOwner(owner,session) {
+ const host=ownerRecord(owner);checkOpenHostIdentity(host);
+ const binding={host};terminalBindings.set(session,binding);
+ return ()=>{if(terminalBindings.get(session)===binding)terminalBindings.delete(session);};
+}
+function hasTerminalObserver(grant,view) {
+ const row=factories.get(grant),session=row?.generation?.session;
+ return !!session && row.state==='active' && row.generation.extensionManager===view && row.rec.runtime?.session===session && terminalBindings.get(session)?.host===row.rec;
+}
 function registerSettleReceiver(grant, receiver, readCoverage) {
  if (grant === undefined) return;
  const row = factories.get(grant);
@@ -257,12 +271,19 @@ async function readTerminalCoverage(owner, session, run) {
 async function submitTerminalCheck(owner, session, outcome) {
  let dispatched=false;
  try {
-  const rec = ownerRecord(owner); checkHost(rec);
+  const rec = ownerRecord(owner); checkOpenHostIdentity(rec);
   if (rec.runtime?.session !== session || !outcome || !['provider-error','settle-error','uncovered-work'].includes(outcome.reason)
    || typeof outcome.run !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(outcome.run)) return 'ineligible';
   const rows = [...rec.generations].filter(r => r.state === 'active' && r.generation?.session === session);
   if (rows.length !== 1) return 'ineligible';
-  const row = rows[0], view=row.generation.extensionManager; validateFactory(row, view);
+  const row = rows[0], view=row.generation.extensionManager;
+  if (rec.uncertain) {
+   validateFactoryIdentity(row,view);
+   // Quarantine remains absolute for dispatch. Only the exact live owner's
+   // terminal failure can retain a local readback-only deadline.
+   return outcome.reason==='uncovered-work' ? 'ineligible' : 'unknown';
+  }
+  validateFactory(row, view);
   if (typeof row.settleReceiver !== 'function') return 'not-written';
   dispatched=true;
   const result = await row.settleReceiver(Object.freeze({run:outcome.run, reason:outcome.reason}));
@@ -282,7 +303,9 @@ function retireFactory(grant) {
 }
 async function joinFactory(grant) { const row = factories.get(grant); if (!row) fail(); await row.join; }
 function validateFactory(row, view) {
- checkHost(row.rec);
+ checkHost(row.rec); validateFactoryIdentity(row,view);
+}
+function validateFactoryIdentity(row, view) {
  const g = row.generation;
  if (row.state !== 'active' || !g || !row.rec.runtime || row.rec.runtime.session !== g.session || g.session.sessionManager !== g.manager
   || g.session.extensionRunner !== g.runner || g.manager.getSessionId() !== g.id || g.manager.getSessionFile() !== g.file
@@ -485,6 +508,13 @@ function guardedSchedulerFileSystem(io) {
    }
   },
   async unlink(file) { const op = currentStorage(); await remove(op, file); },
+  async discardStoreTemp(file) {
+   const op = currentStorage();
+   if (!file.startsWith(op.paths.store + '.') || !isTemp(op,file)) fail();
+   // A refusal before exclusive creation owns nothing to unlink. Once owned,
+   // keep all original inode checks and propagate any real cleanup failure.
+   if (op.owned.has(file)) await remove(op,file);
+  },
   captureLease(file) {
    const op = currentStorage(), id = op.owned.get(file);
    if (!id || path.dirname(file) !== op.paths.leases || !file.endsWith('.json')) fail();
@@ -618,7 +648,7 @@ function closeSchedulerHost(owner, failure) {
  })();
  return rec.close;
 }
-module.exports = { submitTerminalCheck, registerSettleReceiver, notifySchedulerSettled, readTerminalCoverage, isStaleSchedulerEpoch, validateSchedulerRequest, createFreshSchedulerLaunch, createFreshSchedulerNamespace, sealSchedulerLaunch, claimSchedulerHost, attachSchedulerRuntime, checkSchedulerSuccessor, holdSchedulerForSwitch,
+module.exports = { bindTerminalObserverOwner, hasTerminalObserver, submitTerminalCheck, registerSettleReceiver, notifySchedulerSettled, readTerminalCoverage, isStaleSchedulerEpoch, validateSchedulerRequest, createFreshSchedulerLaunch, createFreshSchedulerNamespace, sealSchedulerLaunch, claimSchedulerHost, attachSchedulerRuntime, checkSchedulerSuccessor, holdSchedulerForSwitch,
  createSchedulerHostAdapter, registerSchedulerCleanup, admitSharedNamespace: dir => { admitSharedNamespace(dir); },
  validateSchedulerGeneration: (grant, dir, view) => { validateSchedulerGeneration(grant, dir, view); }, runSchedulerStorage, storagePaths, assertStorage: () => { assertStorage(); }, schedulerDiscoveryDisposition, isRestrictedStorage,
  guardedSchedulerFileSystem, ownsSchedulerSessionFile, observeSchedulerGenerations, reconcileSchedulerClaim, serializeSchedulerMutation, stopSchedulerHost, closeSchedulerHost };

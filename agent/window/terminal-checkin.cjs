@@ -3,8 +3,11 @@ const {createCheckinBoundary}=require('../extensions/agent-scheduler/settle-chec
 // Install only on a managed SDK session. No public extension event, prompt, or
 // tool entry point. A read-only deadline can never dispatch a native submission.
 function bindTerminalCheckin({session,owner,currentSession,register,native,record,notifyUnavailable,setTimer=setTimeout,clearTimer=clearTimeout}) {
- let incident,scheduledDecision,closed=false;
- const retire=()=>{if(closed)return;closed=true;incident?.boundary.close();};
+ // Managed windows may start on the preceding SDK during an upgrade. Keep
+ // ordinary scheduling intact; a missing observer cannot promise a check-in.
+ if(typeof register !== 'function') return ()=>{};
+ let incident,scheduledDecision,releaseBinding,closed=false;
+ const retire=()=>{if(closed)return;closed=true;releaseBinding?.();incident?.boundary.close();};
  const unregister=register(session,async signal=>{
   if(closed || currentSession()!==session || !signal || !['provider-error','settle-error','uncovered-work'].includes(signal.reason)) return;
   const manager=session.sessionManager, runner=session.extensionRunner, generation=runner.participationGeneration;
@@ -46,6 +49,8 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
   row.promise=boundary.observe({session:file,branch:leaf,run:signal.run,reason:signal.reason,origin:text.startsWith('[Agent Scheduler Wake-Up]\n')?'scheduled':'ordinary',work:'none',final:true});
   return row.promise;
  },retire);
+ try { if(!closed)releaseBinding=native.bindTerminalObserverOwner?.(owner,session); }
+ catch(e){unregister();throw e;}
  return ()=>{try{retire();}finally{unregister();}};
 }
 module.exports={bindTerminalCheckin};

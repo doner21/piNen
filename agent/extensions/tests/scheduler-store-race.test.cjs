@@ -29,11 +29,12 @@ test('private settle notification reaches only its exact active session and disc
  await S.closeSchedulerHost(f.owner);assert.equal(await S.notifySchedulerSettled(f.owner,f.session,event),'unavailable');assert.equal(seen.length,1);
 });
 function barrier(){let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};}
-test('registered model_select and two tool cancellations leave exactly one armed timer for the surviving schedules',async t=>{
+for(const boundary of ['store read','before temp acquisition','committed cancel rearm','schedule publication'])test(`registered model_select at ${boundary} and two tool cancellations leave exactly one armed timer for the surviving schedules`,async t=>{
  const vm=require('node:vm'),ts=require('typescript'),handlers={},timers=new Map(),entered=barrier(),release=barrier();let tool,ctx,stall=false,arms=0,clockOffset=0;const sends=[];let dispatch;
  const clock=class extends Date {static now(){return Date.now()+clockOffset;}};
  const f=await setup(t,({grant,dir,entry,manager,root,file})=>{
-  const io={...fsp,async readFile(name,...args){const value=await fsp.readFile(name,...args);if(stall && name===p.join(dir,'scheduler.json')){stall=false;entered.resolve();await release.promise;}return value;}};
+  async function pause(){stall=false;entered.resolve();await release.promise;}
+  const io={...fsp,async rename(from,to){if(stall && boundary==='schedule publication' && to===p.join(dir,'scheduler.json'))await pause();return fsp.rename(from,to);},async readFile(name,...args){const value=await fsp.readFile(name,...args);if(stall && name===p.join(dir,'scheduler.json') && (boundary==='store read' || (boundary==='committed cancel rearm' && Object.values(JSON.parse(value).schedules).some(r=>r.status==='cancelled'))))await pause();return value;},async mkdir(name,...args){const value=await fsp.mkdir(name,...args);if(stall && boundary==='before temp acquisition' && name===dir && new Error().stack?.includes('writeStoreAtomic'))await pause();return value;}};
   const context=vm.createContext({exports:{},__filename:entry,process,console,Date:clock,require(name){if(name==='node:fs')return {...fs,promises:io};if(name==='@earendil-works/pi-ai')return {StringEnum:()=>({})};if(name==='@earendil-works/pi-coding-agent')return {getAgentDir:()=>dir};if(name==='typebox')return {Type:new Proxy({},{get:()=>()=>({})})};return require(name);},setTimeout(fn,ms){const h={};timers.set(h,{fn,ms});if(ms>5000)arms++;return h;},clearTimeout(h){timers.delete(h);}});
   vm.runInContext(ts.transpileModule(fs.readFileSync(entry,'utf8')+'\nglobalThis.register=registerAgentScheduler;', {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,context);
   ctx={sessionManager:manager,cwd:root,hasUI:false,isIdle:()=>true,model:{provider:'fixture',id:'first'}};fs.writeFileSync(file,'');
@@ -43,7 +44,24 @@ test('registered model_select and two tool cancellations leave exactly one armed
  await handlers.session_start({reason:'startup'},ctx);
  const exec=params=>tool.execute('id',params,undefined,undefined,ctx);
  const ids=[];for(const minutes of [3,6]){const res=await exec({action:'schedule',message:'fixture',delayMinutes:minutes,targetSessionFile:'current'});ids.push(res.details.id);}
+ if(boundary==='schedule publication'){
+  stall=true;const create=exec({action:'schedule',message:'earliest',delayMinutes:1,targetSessionFile:'current'});
+  await entered.promise;ctx.model={provider:'fixture',id:'second'};
+  try{await handlers.model_select({},ctx);assert.ok([...timers.values()].some(t=>t.ms>120000));}finally{release.resolve();}
+  const created=await create;const records=Object.values(JSON.parse(fs.readFileSync(f.store)).schedules);
+  assert.equal(records.filter(r=>r.message==='earliest' && r.id===created.details.id && r.status==='pending').length,1);
+  const armed=[...timers.values()].filter(t=>t.ms>5000);assert.equal(armed.length,1);
+  assert.ok(armed[0].ms<=60000,'timer must reflect the newly committed one-minute wake');assert.equal(sends.length,0);
+  await handlers.session_shutdown({},ctx);await S.closeSchedulerHost(f.owner);return;
+ }
  stall=true;const first=exec({action:'cancel',id:ids[0]});await entered.promise;
+ if(boundary==='committed cancel rearm'){
+  const joined=Promise.allSettled([first]);ctx.model={provider:'fixture',id:'second'};const change=handlers.model_select({},ctx);release.resolve();await change;
+  const [cancel]=await joined;const list=await exec({action:'list',status:'pending'});
+  assert.equal(list.details.count,1);assert.equal(cancel.status,'fulfilled');assert.equal(cancel.value.details.id,ids[0]);
+  assert.equal(JSON.parse(fs.readFileSync(f.store)).schedules[ids[0]].status,'cancelled');assert.equal([...timers.values()].filter(t=>t.ms>5000).length,1);
+  await handlers.session_shutdown({},ctx);await S.closeSchedulerHost(f.owner);return;
+ }
  const second=exec({action:'cancel',id:ids[1]});const both=Promise.allSettled([first,second]);ctx.model={provider:'fixture',id:'second'};
  arms=0;const change=handlers.model_select({},ctx);release.resolve();await change;
  const results=await both;assert.deepEqual(results.map(r=>r.reason?.code),['SCHEDULER_STALE_BEFORE_COMMIT','SCHEDULER_STALE_BEFORE_COMMIT']);
@@ -74,7 +92,7 @@ test('registered model_select and two tool cancellations leave exactly one armed
  assert.equal(await S.readTerminalCoverage(f.owner,f.session,'other-run'),undefined);
  assert.equal(await S.readTerminalCoverage(f.owner,{},incident.run),undefined);
  assert.equal(fs.readFileSync(f.store,'utf8'),receiptBytes,'receipt inspection cannot change the store');
- assert.equal(bounded[0].kind,'settle-inspection-v1');assert.deepEqual(bounded[0].incident,{run:incident.run,sessionId:'fixture',branchEntry:anchor});
+ assert.equal(bounded[0].kind,'settle-inspection-v1');assert.deepEqual(bounded[0].incident,{run:incident.run,sessionId:'fixture',branchEntry:anchor,statusRoute:JSON.stringify(['fixture','second',null,null,'high'])});
  assert.equal([...timers.values()].filter(t=>t.ms>5000).length,1,'single surviving timer');
  // Accepted inspection input must stay read-only even without an in-memory claim.
  branch.push({id:'receipt',type:'message',message:{role:'user',content:[{type:'text',text:`[Agent Scheduler Wake-Up]\nSchedule: #${bounded[0].id} (fixture)`}]}});

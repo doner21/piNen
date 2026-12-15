@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { run, assertStockVersion } from './install.mjs';
@@ -43,6 +44,19 @@ test('check is read-only; full apply, mirrors, verify, idempotence and undo', t 
   assert.match(run('check', root), /Stock Pi/);
   assert.match(run('apply', root), /originals retained/);
   assert.match(run('undo', root), /all stock hashes/);
+});
+
+test('terminal install path: real installed observer and all three runtime pins, without import hooks', async t => {
+  const root=fixture(t);run('apply',root);
+  const pins=JSON.parse(fs.readFileSync(new URL('./manifest-terminal.json',import.meta.url)));
+  const policy=JSON.parse(fs.readFileSync(new URL('../shared-login/patches/runtime-policy.json',import.meta.url))).targets;
+  for(const [file,pin] of Object.entries(pins)){
+    assert.equal(createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex'),pin);
+    assert.equal(policy[file],pin);
+  }
+  const host=await import(pathToFileURL(path.join(root,'dist/core/host-work.js')));
+  const session={};const off=host.registerTerminalObserver(session,()=>{});off();
+  assert.match(run('verify',root),/Verified/);run('undo',root);assert.match(run('check',root),/Stock Pi/);
 });
 
 test('previous installer bytes upgrade only the CLI chunk and retain exact stock undo', t => {

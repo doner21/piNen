@@ -15,10 +15,11 @@
     "node_modules/@earendil-works/pi-ai/dist/auth/resolve.js": "6a5d642b992569cad27b1c9261390a3569472b77c1a3559b81a3450462a223e2",
     "dist/bundle/chunks/chunk-OJP47DM6.js": "46ef6047529c07cd495b35505d075e4338b592d3da7e75df215405ff74bcb39f",
     "dist/bundle/chunks/chunk-RCZIEVGO.js": "9c5633702b97bb5f5b0d9cc1a5620443939c4a38de89470a635e41492a7a556d",
-    "dist/core/agent-session.js": "925486f3bbd03c5bae44c639e0a31387bbc0a0013dff08cce455e082ef66fbc7",
+    "dist/core/agent-session.js": "32ae1b90f72daae11ebcfd57320005702ada38f1c42ee4c1de5646ed556291e9",
+    "dist/core/extensions/runner.js": "ded267e3ccc52044010d276895a8bbcd33a652344fc448a5dd560e8619c64cd3",
     "dist/core/agent-session-runtime.js": "031af818bbb1f92f1296f5ab3813cb0ff55d898ecfa0fe4b6a755e3f93b8ec5d",
     "dist/core/cooperative-replacement.js": "af3769225d27e0c21880143e8a0386f4d9630fd98c3f61fde194653975423348",
-    "dist/core/host-work.js": "5c83fcd47455a602c84c8d3f10aaeb2c030b412db9b9d21938cd70c07b030d96",
+    "dist/core/host-work.js": "4e2056e2e6a456557c2df6f0fb02579bb5642312cac9d04051fde3da86300716",
     "dist/modes/interactive/host-controller.js": "b2b33d234d18c6be9ab2119cee061da1112e4fdbb5286d964a60919443ad533f",
     "dist/modes/interactive/host-operations.js": "7da7602560d1d0627f2759e983c6e44ece43f1d60b5f65098a05ef1c20c29511",
     "dist/modes/interactive/interactive-mode.js": "a52be51a73643f006280995b7fd91758613fb4be272249abeb7487112529be00"

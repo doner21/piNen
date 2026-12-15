@@ -3,6 +3,8 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
+import {withTerminalRun, withTerminalHost, withRunnerSettle} from './terminal-outcome.mjs';
+const terminalTransforms = new Map([['dist/core/agent-session.js',withTerminalRun],['dist/core/host-work.js',withTerminalHost],['dist/core/extensions/runner.js',withRunnerSettle]]);
 const pkg = '@earendil-works/pi-coding-agent', ver = '0.87.1';
 const aiPrefix = 'node_modules/@earendil-works/pi-ai/';
 const tuiPrefix = 'node_modules/@earendil-works/pi-tui/';
@@ -103,6 +105,13 @@ function loadManifest() {
   if (entry?.after !== autocomplete.previous) fail('Unexpected bundled autocomplete base');
   entry.previous = entry.after;
   entry.after = autocomplete.after;
+  const pins = JSON.parse(fs.readFileSync(new URL('./manifest-terminal.json',import.meta.url)));
+  if (Object.keys(pins).length !== terminalTransforms.size) fail('Unexpected terminal inventory');
+  for (const file of terminalTransforms.keys()) {
+    const row = data.files.find(x=>x.file===file);
+    if (!row || !hex(pins[file]) || row.after===pins[file]) fail(`Invalid terminal postimage: ${file}`);
+    row.previous=row.after; row.after=pins[file];
+  }
   // This receipt authenticates the original stock backups; neither their
   // hashes nor their order changed in the follow-up.
   return { digest: sha(Buffer.concat([raw, Buffer.from('\0'), tuiRaw, Buffer.from('\0' + mirrors.map(x => x.file).join('\0'))])), files: [...data.files, ...tui.files, ...mirrors] };
@@ -114,10 +123,18 @@ function hideAutocomplete(entry, previous) {
   if (sha(result) !== entry.after) fail(`Autocomplete patch hash mismatch: ${entry.file}`);
   return result;
 }
+function upgradeImage(entry, previous) {
+  if(entry.file===autocomplete.file) return hideAutocomplete(entry,previous);
+  const transform=terminalTransforms.get(entry.file);
+  if(!transform || sha(previous)!==entry.previous) fail(`Unexpected previous bytes: ${entry.file}`);
+  const result=Buffer.from(transform(previous.toString('utf8')));
+  if(sha(result)!==entry.after) fail(`Terminal patch hash mismatch: ${entry.file}`);
+  return result;
+}
 function postimage(entry, base) {
   const { file, before, after, spans, added } = entry;
   if ((base === null ? null : sha(base)) !== before) fail(`Stock hash mismatch: ${file}`);
-  if (before === null) return Buffer.from(added);
+  if (before === null) return entry.previous ? upgradeImage(entry,Buffer.from(added)) : Buffer.from(added);
   const lines = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(base).match(/[^\n]*\n|[^\n]+$/g) ?? [];
   let cursor = 0, out = '';
   for (const { at, remove, lines: replacement } of spans) {
@@ -127,7 +144,7 @@ function postimage(entry, base) {
   }
   const result = Buffer.from(out + lines.slice(cursor).join(''));
   if (sha(result) !== (entry.previous ?? after)) fail(`Patched hash mismatch: ${file}`);
-  return entry.previous ? hideAutocomplete(entry, result) : result;
+  return entry.previous ? upgradeImage(entry, result) : result;
 }
 function snapshot(root, files) {
   return files.map(entry => {
@@ -176,8 +193,8 @@ export function run(action, packageRoot) {
     if (!original && !applied && !upgrade) fail('Mixed state: inspect or undo before applying');
     if (original) for (const { entry, value } of plan) postimage(entry, value);
     if (upgrade) {
-      for (const { entry, value, state } of plan) if (state === 'previous') hideAutocomplete(entry, value);
-      return 'Previous overlay verified; bundled autocomplete update available';
+      for (const { entry, value, state } of plan) if (state === 'previous') upgradeImage(entry, value);
+      return 'Previous overlay verified; pinned overlay update available';
     }
     return original ? 'Stock Pi 0.87.1 verified; all 94 postimages build' : 'All 94 overlay files already applied';
   }
@@ -185,7 +202,7 @@ export function run(action, packageRoot) {
   if (action === 'apply' && applied) return 'All 94 overlay files already applied';
   if (action === 'undo' && original) return 'All 94 targets are stock';
   if (action === 'apply' && !original && !upgrade) fail('Mixed state: inspect or undo before applying');
-  const to = action === 'apply' ? plan.map(({ entry, value, state }) => state === 'previous' ? hideAutocomplete(entry, value) : state === 'stock' ? postimage(entry, value) : value) : restoreRows(root, plan, digest);
+  const to = action === 'apply' ? plan.map(({ entry, value, state }) => state === 'previous' ? upgradeImage(entry, value) : state === 'stock' ? postimage(entry, value) : value) : restoreRows(root, plan, digest);
   const stateDir = locate(root, storage, 'directory');
   fs.mkdirSync(stateDir, { recursive: true });
   const lock = locate(root, `${storage}/lock`, 'directory');

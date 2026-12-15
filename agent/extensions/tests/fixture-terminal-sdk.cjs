@@ -2,7 +2,7 @@
 // Disposable PC1 SDK session. No discovery, tools, provider transport or credentials.
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
-module.exports = async function offlineSession(sdkRoot, manager, cwd, {terminalError=false}={}) {
+module.exports = async function offlineSession(sdkRoot, manager, cwd, {terminalError=false,errorMessage='Offline fixture terminal failure'}={}) {
  const sdk = await import(pathToFileURL(path.join(sdkRoot,'dist/index.js')).href);
  const model={provider:'fixture',id:'offline',api:'offline',name:'offline',reasoning:false,input:['text'],contextWindow:16000,maxTokens:512};
  const modelRuntime={hasConfiguredAuth:p=>p==='fixture',getAvailable:()=>[],getAll:()=>[],getModel:()=>model,isUsingOAuth:()=>false};
@@ -15,7 +15,7 @@ module.exports = async function offlineSession(sdkRoot, manager, cwd, {terminalE
  session.agent.streamFunction=()=>{
   calls++;const message={role:'assistant',api:model.api,provider:model.provider,model:model.id,timestamp:Date.now(),stopReason:'stop',content:[{type:'text',text:'Fixture inspection complete.'}],
    usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};
-  if(terminalError){message.stopReason='error';message.content=[];message.errorMessage='Offline fixture terminal failure';}
+  if(terminalError){message.stopReason='error';message.content=[];message.errorMessage=errorMessage;}
   return {async *[Symbol.asyncIterator](){yield terminalError?{type:'error',reason:'error',error:message}:{type:'done',reason:'stop',message};},result:async()=>message};
  };
  return {session,calls:()=>calls};

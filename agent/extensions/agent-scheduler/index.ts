@@ -121,7 +121,7 @@ export type ScheduleCreatedBy = "tool" | "slash";
 
 export interface ScheduleRecord {
 	kind?: "watchdog-v1" | "settle-inspection-v1";
-	incident?: { sessionId: string; branchEntry: string; run: string };
+	incident?: { sessionId: string; branchEntry: string; run: string; statusRoute?: string };
 	watchdogOwner?: { sessionKey: string; sessionId: string; workId: string };
 	/** Explicit ownership, never inferred from a label. */
 	recoveryOwner?: { sessionKey: string; workId: string };
@@ -738,6 +738,7 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 				&& r.recoveryOwner && typeof r.targetSessionFile === 'string' && !!r.targetSessionFile && r.targetSessionFile === r.originSessionFile
 				&& r.recoveryOwner.sessionKey === normalizeSessionFileKey(r.targetSessionFile) && typeof r.recoveryOwner.workId === 'string' && !!r.recoveryOwner.workId
 				&& r.incident && [r.incident.sessionId,r.incident.branchEntry,r.incident.run].every(v => typeof v === 'string' && v.length > 0 && v.length <= 128)
+				&& (r.incident.statusRoute === undefined || (typeof r.incident.statusRoute === 'string' && r.incident.statusRoute.length > 0 && r.incident.statusRoute.length <= 8192))
 				&& r.watchdogOwner === undefined && r.coordinatorOwner === undefined && r.successorInMinutes === undefined && r.successorId === undefined && r.predecessorId === undefined);
 			const invalidCheck = !settle && (r.kind !== undefined || r.watchdogOwner !== undefined) && (r.kind !== "watchdog-v1" || !r.watchdogOwner
 				|| ![r.watchdogOwner.sessionKey, r.watchdogOwner.sessionId, r.watchdogOwner.workId].every(v => typeof v === "string" && !!v)
@@ -1070,8 +1071,8 @@ async function writeStoreAtomic(store: SchedulerStore, committed?: () => void): 
 		committed?.();
 	} finally {
 		// A successful rename consumes the temp path. On failure, remove only our
-		// private temp file; the existing destination is never unlinked.
-		await fsp.unlink(tmp);
+		// private temp file; refusal before acquisition has nothing to clean up.
+		await fsp.discardStoreTemp(tmp);
 	}
 }
 
@@ -1262,7 +1263,7 @@ class SchedulerRuntime {
 		const text = this.messageText(entry.message), id = /^\[Agent Scheduler Wake-Up\]\nSchedule: #(sched-[a-z0-9]+-[a-f0-9]{6})(?:\s|$)/.exec(text)?.[1];
 		const rec = id && store.schedules[id];
 		if (!rec || rec.id !== id || rec.kind || rec.incident || rec.watchdogOwner || rec.recoveryOwner || rec.coordinatorOwner || rec.status !== 'delivered'
-			|| rec.deliveryEntryId !== entry.id || !rec.claimToken || !rec.triggeredAt || !rec.deliveredAt || rec.targetSessionFile !== file || rec.originSessionFile !== file
+			|| rec.deliveryEntryId !== entry.id || !rec.claimToken || !rec.triggeredAt || !rec.deliveredAt || (rec.targetSessionFile ?? rec.originSessionFile) !== file || rec.originSessionFile !== file
 			|| !this.matchesCurrentSession(rec) || text !== buildWakeEnvelope(rec, rec.triggeredAt)) return;
 		return JSON.stringify([work.workId,entry.id,rec.id,rec.claimToken]);
 	}
@@ -1289,14 +1290,21 @@ class SchedulerRuntime {
 					if (scheduled && this.scheduledSource(store,ctx) !== source) return false;
 					const identity = this.identity(ctx), r = this.recoveryState(store, ctx), w = identity && r.works[identity.sessionKey];
 					if (r.blocked) return;
-					if (!w || ['stopped','paused','done'].includes(w.state)) return false;
-					if (w.consumed || !this.eligible(w, ctx)) return;
+					if (!identity || !w || w.sessionId !== identity.sessionId || w.sessionKey !== identity.sessionKey || !identity.branch.some(e => e.id === w.anchor)) return false;
+					if (scheduled ? (w.consumed || !this.eligible(w, ctx)) : !this.statusWork(w)) return false;
 					const records = Object.values(store.schedules);
 					const prior = records.find(s => s.incident?.run === run && s.incident.sessionId === g.id && s.incident.branchEntry === branchEntry && s.targetSessionFile === g.file);
 					if (prior) return prior.status === 'pending' && prior.recoveryOwner?.workId === w.workId ? prior.id : undefined;
-					if (records.some(s => this.matchesCurrentSession(s) && (s.status === 'delivering' || (s.status === 'pending' && (s.recoveryOwner || s.dueAt <= Date.now()+300000))))) return;
+					// The legacy before-settle hook may already have booked a short
+					// inspection. Only supersede an unclaimed inspection of this exact
+					// work after the ordinary delivery and branch have been verified.
+					const legacy = records.filter(s => s.status === 'pending' && !s.kind && !s.claimToken && !s.triggeredAt
+						&& !s.coordinatorOwner && !s.watchdogOwner && !s.incident && !s.successorInMinutes && !s.predecessorId && !s.successorId
+						&& s.originSessionFile === g.file && s.targetSessionFile === g.file && s.recoveryOwner?.sessionKey === w.sessionKey && s.recoveryOwner.workId === w.workId);
+					if (legacy.length > 1 || records.some(s => s !== legacy[0] && this.matchesCurrentSession(s) && (s.status === 'delivering' || (s.status === 'pending' && (s.recoveryOwner || s.dueAt <= Date.now()+300000))))) return;
+					if (legacy.length) { legacy[0].status = 'cancelled'; legacy[0].cancelledAt = legacy[0].updatedAt = Date.now(); }
 					const id = `settle-${(store.nextSeq++).toString(36)}-${randomHex(3)}`, now = Date.now();
-					store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry}, recoveryOwner:{sessionKey:w.sessionKey,workId:w.workId},
+					store.schedules[id] = { id, kind:'settle-inspection-v1', incident:{run,sessionId:g.id,branchEntry,...(scheduled ? {} : {statusRoute:identity.route})}, recoveryOwner:{sessionKey:w.sessionKey,workId:w.workId},
 						message:'Read-only terminal check-in: report current status only. No task, tool or worker replay.', status:'pending', createdAt:now, dueAt:now+300000,
 						originCwd:ctx.cwd, originCwdKey:normalizeCwdKey(ctx.cwd), originSessionFile:g.file, targetSessionFile:g.file };
 					return id;
@@ -1333,7 +1341,7 @@ class SchedulerRuntime {
 			if (rec.kind || rec.recoveryOwner) {
 				const work = rec.recoveryOwner && store.recovery?.works[rec.recoveryOwner.sessionKey];
 				if (rec.kind !== 'settle-inspection-v1' || rec.incident?.run !== run || rec.incident.branchEntry !== branchEntry || rec.incident.sessionId !== g.id
-					|| !work || work.workId !== rec.recoveryOwner?.workId || work.consumed || store.recovery?.blocked || !this.eligible(work, g.ctx)) return;
+					|| !work || work.workId !== rec.recoveryOwner?.workId || store.recovery?.blocked || !this.claimEligible(work, rec.incident, g.ctx)) return;
 			}
 			return {id, dueAt:rec.dueAt};
 		});
@@ -2219,14 +2227,16 @@ class SchedulerRuntime {
 			if (rec.recoveryOwner) {
 				work = store.recovery?.works[rec.recoveryOwner.sessionKey];
 				if (!ctx || this.recoveryState(store, ctx).blocked || !work || work.workId !== rec.recoveryOwner.workId
-					|| work.consumed || !this.eligible(work, ctx) || (rec.incident && (rec.incident.sessionId !== work.sessionId
+					|| !this.claimEligible(work, rec.incident, ctx) || (rec.incident && (rec.incident.sessionId !== work.sessionId
 						|| !ctx.sessionManager.getBranch().some(entry => entry.id === rec.incident!.branchEntry)))) {
 					rec.status = "cancelled";
 					rec.cancelledAt = Date.now();
 					return null;
 				}
-				work.consumed = 1;
-				work.status = "inspection wake claimed; result may be unknown";
+				if (!rec.incident?.statusRoute) {
+					work.consumed = 1;
+					work.status = "inspection wake claimed; result may be unknown";
+				}
 			}
 			const previousAttempt = rec.attempt;
 			const previousOverdue = rec.overdue;
@@ -2264,6 +2274,7 @@ class SchedulerRuntime {
 					targetSessionFile: rec.targetSessionFile,
 					claimToken,
 				} satisfies WakeEnvelopeInput,
+				incident: rec.incident,
 				previousAttempt,
 				previousOverdue,
 			};
@@ -2278,7 +2289,7 @@ class SchedulerRuntime {
 		};
 		this.pendingConfirmations.set(id, pending);
 		if (!this.current(generation, ctx) || inputRevision !== this.inputRevision || !this.canInjectAtBoundary(ctx)
-			|| (claim.work && (!ctx || !this.eligible(claim.work, ctx)))) {
+			|| (claim.work && (!ctx || !(claim.incident?.statusRoute ? this.claimEligible(claim.work, claim.incident, ctx) : this.eligible(claim.work, ctx))))) {
 			// A consumed automatic claim is never refunded, including interrupted sends.
 			if (claim.work) await this.failClaim(owner, id, pending);
 			else await this.releaseUnsentClaim(owner, id, pending);
@@ -2560,9 +2571,18 @@ class SchedulerRuntime {
 		if ("error" in created) {
 			return textResult(`Error: ${created.error}`);
 		}
-		if (!this.canForward(owner)) return textResult(`Scheduled #${created.id}; committed, forward work retired.`, { ...created, committed: true });
-		// Re-arm so the new earliest schedule is targeted.
-		await this.armTimer(owner, ctx);
+		// A model change can finish arming from the old store while this write
+		// publishes. Read the committed store under fresh authority for this
+		// same participation only; never retry creation or adopt a new session.
+		let refreshed = false;
+		if (this.valid(owner.generation, ctx) && !this.switchHeld) {
+			await this.external('afterScheduleCommit', ctx, async fresh => {
+				if (fresh.generation !== owner.generation || this.switchHeld) return;
+				await this.armTimer(fresh, ctx);
+				refreshed = this.canForward(fresh);
+			});
+		}
+		if (!refreshed) return textResult(`Scheduled #${created.id}; committed, timer refresh not confirmed.`, { ...created, committed: true });
 		const iso = new Date(created.dueAt).toISOString();
 		const inStr = formatDelay(created.dueAt - now);
 		return textResult(
@@ -2641,7 +2661,15 @@ class SchedulerRuntime {
 		});
 		if (result.ok) {
 			if (!this.canForward(owner)) return textResult(`Cancelled schedule #${result.id}; committed, forward work retired.`, { id: result.id, committed: true });
-			await this.armTimer(owner, ctx);
+			// A confirmed cancellation is not permission to repeat a mutation. Give
+			// the following timer discovery its own storage operation so an epoch
+			// change during its read is not classified as an ambiguous rename.
+			let armed = false;
+			await this.external('afterCancelCommit', ctx, async fresh => {
+				if (fresh.generation !== owner.generation || fresh.version !== owner.version) return;
+				await this.armTimer(fresh, ctx); armed = this.canForward(fresh);
+			});
+			if (!armed) return textResult(`Cancelled schedule #${result.id}; timer refresh not confirmed.`, {id:result.id, committed:true});
 			if (this.canForward(owner)) this.notify(ctx, `Cancelled schedule #${result.id}.`, "info");
 			return textResult(`Cancelled schedule #${result.id}.`, { id: result.id });
 		}
@@ -2772,6 +2800,19 @@ class SchedulerRuntime {
 		if (!file || !sessionId || !model || !branch.length) return undefined;
 		return { sessionKey: normalizeSessionFileKey(file), sessionId, branch,
 			route: JSON.stringify([model.provider, model.id, model.api, model.baseUrl, ctx.thinkingLevel ?? this.pi.getThinkingLevel()]) };
+	}
+
+	// An incident may report on an exhausted work item or a provisional item
+	// just closed by the settle handler. Explicit owner revocation still wins.
+	private statusWork(w: WorkState): boolean {
+		return w.state === 'active' || w.state === 'provisional' || (w.state === 'done' && w.status === 'provisional work settled');
+	}
+
+	private claimEligible(w: WorkState, incident: ScheduleRecord['incident'], ctx: ExtensionContext): boolean {
+		if (!incident?.statusRoute) return !w.consumed && this.eligible(w, ctx);
+		const i = this.identity(ctx);
+		return !!i && !ctx.signal?.aborted && this.statusWork(w) && w.sessionKey === i.sessionKey && w.sessionId === i.sessionId
+			&& incident.sessionId === i.sessionId && incident.statusRoute === i.route && incident.branchEntry === i.branch.at(-1)?.id && i.branch.some(e => e.id === w.anchor);
 	}
 
 	private eligible(w: WorkState, ctx: ExtensionContext): boolean {
@@ -3063,7 +3104,7 @@ class SchedulerRuntime {
 		const generation = this.generation;
 		const inputRevision = this.inputRevision;
 		const identity = this.identity(ctx);
-		if (!identity || this.closed) return;
+		if (!identity || this.closed || this.isTerminalInspection(ctx)) return;
 		// Entering this boundary is not settlement: other handlers can continue.
 		const final = this.finalAssistant;
 		const claim = await this.mutate(owner, store => {
@@ -3074,6 +3115,9 @@ class SchedulerRuntime {
 			if (event.outcome === "aborted" || final?.stopReason === "aborted" || ctx.signal?.aborted) {
 				w.state = "paused"; w.status = "aborted; automatic action suppressed"; this.retireOwned(store, w); return;
 			}
+			// A real managed observer makes the decision after final settlement. Never
+			// spend a legacy continuation or its budget on an intermediate boundary.
+			if (event.outcome === 'error' && final?.stopReason === 'error' && storeOwner.hasTerminalObserver(this.capability, ctx.sessionManager)) return;
 			if (!this.eligible(w, ctx)) { this.retireOwned(store, w); return; }
 			if (event.outcome !== "error" || final?.stopReason !== "error") {
 				// Preserve existing conditional coverage through chained boundaries;
