@@ -243,7 +243,7 @@ async function createRuntime(request, requestFile) {
  windows.bindWindowHostAdmission(() => hostOwnership.unsupported('unqualified external window launch'));
  const { composeExtensionHostBinding } = await import(pathToFileURL(path.join(dist, 'core', 'extensions', 'host-binding.js')).href);
  const { resolveExtensionSource, clearExtensionCache } = await import(pathToFileURL(path.join(dist, 'core', 'extensions', 'loader.js')).href);
- const { registerHostReloadLoader, registerTerminalObserver } = await import(pathToFileURL(path.join(dist, 'core', 'host-work.js')).href);
+ const { registerHostReloadLoader, registerTerminalObserver, startedJobWatchAfter } = await import(pathToFileURL(path.join(dist, 'core', 'host-work.js')).href);
  let extensionHostBinding;
  const terminalCheckins = new WeakMap();
  await checkRuntimeSelection();
@@ -596,7 +596,7 @@ async function createRuntime(request, requestFile) {
     require('./retry-settings.cjs').guardWindowRetry(created.session);
     if (refresh && !refresh.current()) throw Error('Refresh candidate expired');
     if (owner) terminalCheckins.set(created.session, require('./terminal-checkin.cjs').bindTerminalCheckin({
-     session:created.session,owner,currentSession:()=>runtime?.session,register:registerTerminalObserver,native:schedulerOwner,
+     session:created.session,owner,currentSession:()=>runtime?.session,register:registerTerminalObserver,startedJobWatchAfter,native:schedulerOwner,
      record:r=>console.error(`Scheduler check-in ${r.reason} ${r.key} ${r.status} due ${new Date(r.dueAt).toISOString()}`),
      notifyUnavailable:()=>console.error('Scheduler check-in unavailable. No work replayed.'),
      setTimer:(cb,ms)=>{const h=setTimeout(cb,ms);h.unref();return h;},

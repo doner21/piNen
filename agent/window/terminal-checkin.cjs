@@ -2,7 +2,7 @@
 const {createCheckinBoundary}=require('../extensions/agent-scheduler/settle-checkin.cjs');
 // Install only on a managed SDK session. No public extension event, prompt, or
 // tool entry point. A read-only deadline can never dispatch a native submission.
-function bindTerminalCheckin({session,owner,currentSession,register,native,record,notifyUnavailable,setTimer=setTimeout,clearTimer=clearTimeout}) {
+function bindTerminalCheckin({session,owner,currentSession,register,startedJobWatchAfter,native,record,notifyUnavailable,setTimer=setTimeout,clearTimer=clearTimeout}) {
  // Managed windows may start on the preceding SDK during an upgrade. Keep
  // ordinary scheduling intact; a missing observer cannot promise a check-in.
  if(typeof register !== 'function') return ()=>{};
@@ -64,7 +64,7 @@ function bindTerminalCheckin({session,owner,currentSession,register,native,recor
   return decision;
  };
  const unregister=register(session,notify,retire);
- try { if(!closed)releaseBinding=native.bindTerminalObserverOwner?.(owner,session); }
+ try { if(!closed)releaseBinding=native.bindTerminalObserverOwner?.(owner,session,startedJobWatchAfter); }
  catch(e){unregister();throw e;}
  return Object.assign(()=>{try{retire();}finally{unregister();}}, { notify });
 }

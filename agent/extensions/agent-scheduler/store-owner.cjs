@@ -241,14 +241,25 @@ function registerSchedulerCleanup(grant, cleanup, unavailable, hold) {
 // handler cannot prevent the host from attempting a status-only notification.
 const terminalBindings = new WeakMap();
 // Only the host that actually installed the SDK observer may suppress the old boundary.
-function bindTerminalObserverOwner(owner,session) {
+function bindTerminalObserverOwner(owner,session,startedJobWatchAfter) {
  const host=ownerRecord(owner);checkOpenHostIdentity(host);
- const binding={host};terminalBindings.set(session,binding);
+ const binding={host,startedJobWatchAfter};terminalBindings.set(session,binding);
  return ()=>{if(terminalBindings.get(session)===binding)terminalBindings.delete(session);};
 }
-function hasTerminalObserver(grant,view) {
+function terminalBinding(grant,view) {
  const row=factories.get(grant),session=row?.generation?.session;
- return !!session && row.state==='active' && row.generation.extensionManager===view && row.rec.runtime?.session===session && terminalBindings.get(session)?.host===row.rec;
+ if (!session || row.state!=='active' || row.generation.extensionManager!==view || row.rec.runtime?.session!==session) return;
+ const binding=terminalBindings.get(session);
+ if (binding?.host===row.rec) return binding;
+}
+function hasTerminalObserver(grant,view) {
+ return !!terminalBinding(grant,view);
+}
+function isJobWatchRunAfter(grant,view,userEntryId) {
+ try {
+  const binding=terminalBinding(grant,view);
+  return binding?.startedJobWatchAfter?.(binding.host.runtime.session,userEntryId)===true;
+ } catch { return false; }
 }
 function registerSettleReceiver(grant, receiver, readCoverage) {
  if (grant === undefined) return;
@@ -653,7 +664,7 @@ function closeSchedulerHost(owner, failure) {
  })();
  return rec.close;
 }
-module.exports = { bindTerminalObserverOwner, hasTerminalObserver, submitTerminalCheck, registerSettleReceiver, notifySchedulerSettled, readTerminalCoverage, isStaleSchedulerEpoch, validateSchedulerRequest, createFreshSchedulerLaunch, createFreshSchedulerNamespace, sealSchedulerLaunch, claimSchedulerHost, attachSchedulerRuntime, checkSchedulerSuccessor, holdSchedulerForSwitch,
+module.exports = { bindTerminalObserverOwner, hasTerminalObserver, isJobWatchRunAfter, submitTerminalCheck, registerSettleReceiver, notifySchedulerSettled, readTerminalCoverage, isStaleSchedulerEpoch, validateSchedulerRequest, createFreshSchedulerLaunch, createFreshSchedulerNamespace, sealSchedulerLaunch, claimSchedulerHost, attachSchedulerRuntime, checkSchedulerSuccessor, holdSchedulerForSwitch,
  createSchedulerHostAdapter, registerSchedulerCleanup, admitSharedNamespace: dir => { admitSharedNamespace(dir); },
  validateSchedulerGeneration: (grant, dir, view) => { validateSchedulerGeneration(grant, dir, view); }, runSchedulerStorage, storagePaths, assertStorage: () => { assertStorage(); }, schedulerDiscoveryDisposition, isRestrictedStorage,
  guardedSchedulerFileSystem, ownsSchedulerSessionFile, observeSchedulerGenerations, reconcileSchedulerClaim, serializeSchedulerMutation, stopSchedulerHost, closeSchedulerHost };

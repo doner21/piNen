@@ -3129,7 +3129,7 @@ class SchedulerRuntime {
 			wake.inspectionEnded = true;
 			if (this.recoveryGuard?.claim === wake) this.recoveryGuard = undefined;
 		}
-		if (this.isTerminalInspection(ctx)) return; // status-only input never reopens work
+		if (this.isTerminalInspection(ctx, true)) return; // status-only input never reopens work
 		const watchdogResponse = !!(await this.bridge("owned", { text }));
 		this.check(owner);
 		this.watchdogResponse = watchdogResponse;
@@ -3356,7 +3356,7 @@ class SchedulerRuntime {
 			&& !this.boundaryReserved && this.contextIsIdle(ctx) && !ctx.hasPendingMessages());
 	}
 
-	isTerminalInspection(ctx: ExtensionContext): boolean {
+	isTerminalInspection(ctx: ExtensionContext, acceptingUserEntry = false): boolean {
 		if (this.recoveryGuard?.terminal || [...this.pendingConfirmations.values()].some(p => p.incident?.refresh && p.sent
 			&& p.preflight !== 'rejected' && !p.inspectionEnded)) return true;
 		// On reload the accepted entry can outlive all in-memory guards, and
@@ -3364,7 +3364,8 @@ class SchedulerRuntime {
 		// can narrow tool admission, never grant it. Do not wait for I/O to
 		// restore the restriction or infer ordinary authority from a missing row.
 		const entry = ctx.sessionManager?.getBranch?.().slice().reverse().find(e => e.type === 'message' && e.message.role === 'user');
-		return entry?.type === 'message' && /^\[Agent Scheduler Wake-Up\]\r?\nSchedule: #settle-/.test(this.messageText(entry.message));
+		return entry?.type === 'message' && /^\[Agent Scheduler Wake-Up\]\r?\nSchedule: #settle-/.test(this.messageText(entry.message))
+			&& (acceptingUserEntry || !storeOwner.isJobWatchRunAfter(this.capability, ctx.sessionManager, entry.id));
 	}
 
 	guardTool(event: ToolCallEvent, ctx: ExtensionContext) {

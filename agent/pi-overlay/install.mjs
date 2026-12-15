@@ -14,7 +14,7 @@ const tuiPrefix = 'node_modules/@earendil-works/pi-tui/';
 const priorTerminal = {
   'dist/core/agent-session.js': '32ae1b90f72daae11ebcfd57320005702ada38f1c42ee4c1de5646ed556291e9',
   'dist/core/extensions/runner.js': 'ded267e3ccc52044010d276895a8bbcd33a652344fc448a5dd560e8619c64cd3',
-  'dist/core/host-work.js': ['4e2056e2e6a456557c2df6f0fb02579bb5642312cac9d04051fde3da86300716', '0c02b7551196e980977b3d5896079a356ee356c92ededaf3e9173978e2a940a2'],
+  'dist/core/host-work.js': ['4e2056e2e6a456557c2df6f0fb02579bb5642312cac9d04051fde3da86300716', '0c02b7551196e980977b3d5896079a356ee356c92ededaf3e9173978e2a940a2', '7c087311f511996a4ff1ae758234d679678b02c260ab81c9fcdfac80c2652ac6'],
 };
 const priorRefresh = {
   'dist/core/agent-session.js': '938cf43ae51951a8c295b048a5416e9f97e1a323cceb46b714a626835f1039e6',

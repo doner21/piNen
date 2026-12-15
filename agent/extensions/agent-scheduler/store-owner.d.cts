@@ -9,8 +9,9 @@ export function reconcileSchedulerClaim(id: string, claimToken: string, restore:
 export function attachSchedulerRuntime(owner: object, runtime: object): void;
 export function createSchedulerHostAdapter(owner: object): ExtensionHostAdapter;
 export function registerSchedulerCleanup(grant: unknown, cleanup: () => Promise<void>, unavailable: () => void, hold?: (signal?: AbortSignal) => Promise<() => void>): void;
-export function bindTerminalObserverOwner(owner: object, session: object): () => void;
+export function bindTerminalObserverOwner(owner: object, session: object, startedJobWatchAfter?: (session: object, userEntryId: string) => boolean): () => void;
 export function hasTerminalObserver(grant: unknown, view: object): boolean;
+export function isJobWatchRunAfter(grant: unknown, view: object, userEntryId: string): boolean;
 export interface SchedulerSettleSignal {
  readonly run: string;
  readonly reason: 'provider-error' | 'settle-error' | 'uncovered-work' | 'refresh-error';

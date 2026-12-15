@@ -17,6 +17,15 @@ export function retireTerminalObservation(session) {
  terminalOwners.delete(session);
  row.onDispose?.();
 }
+// Tool admission may ignore a historical inspection only during the separate
+// run that the SDK actually started with a Job Watch receipt.
+export function startedJobWatchAfter(session, userEntryId) {
+ const active=terminalOwners.get(session)?.active;
+ return active?.jobWatchAfter === userEntryId && typeof userEntryId === 'string' &&
+  active.manager === session.sessionManager && active.runner === session.extensionRunner &&
+  active.generation === active.runner.participationGeneration &&
+  (session._isAgentRunActive || session._isEmittingAgentSettled);
+}
 export function beginTerminalObservation(session, messages) {
  const row=terminalOwners.get(session); if(!row) return;
  const runner=session.extensionRunner, manager=session.sessionManager, generation=runner.participationGeneration;
@@ -32,11 +41,14 @@ export function beginTerminalObservation(session, messages) {
  const content=input?.content, text=Array.isArray(content)&&content.length===1&&content[0]?.type==='text'?content[0].text:undefined;
  const scheduled=typeof text==='string' && text.startsWith('[Agent Scheduler Wake-Up]\\nSchedule: #sched-') && Number.isSafeInteger(input.timestamp);
  const inputTime=input?.timestamp;
- const run=terminalRunId(); row.active=run;
+ const run=terminalRunId();
+ const jobWatchAfter=startedByCustomMessage && messages.customType==='job-watch-completion'
+  ? manager.getBranch().findLast(e=>e.type==='message' && e.message.role==='user')?.id : undefined;
+ const active={jobWatchAfter,manager,runner,generation}; row.active=active;
  // A tool can switch routes within this same run. Fence settlement against
  // the final route, not the route before the tool executed.
  return async (reason, model, thinking)=>{
-  if(row.active!==run || terminalOwners.get(session)!==row) return;
+  if(row.active!==active || terminalOwners.get(session)!==row) return;
   row.active=undefined;
   if (!['provider-error','settle-error','uncovered-work'].includes(reason) || !file || !id || session._agentRunAbortRequested ||
     session.extensionRunner!==runner || session.sessionManager!==manager || runner.participationGeneration!==generation ||
