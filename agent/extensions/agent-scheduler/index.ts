@@ -152,6 +152,8 @@ export interface ScheduleRecord {
 	originSessionFile?: string;
 	/** Explicit destination session; takes precedence over the origin fallback. */
 	targetSessionFile?: string;
+	/** Target session id stamped by a confirmed `/new` for a locally owned wake. */
+	localRetargetSessionId?: string;
 	/** Whether the schedule was created via the tool or a slash command. */
 	createdBy?: ScheduleCreatedBy;
 	/** Epoch ms when the record was last mutated. */
@@ -723,6 +725,7 @@ export function normalizeStore(parsed: unknown): SchedulerStore {
 				originCwd: r.originCwd,
 				originSessionFile: r.originSessionFile,
 				targetSessionFile: r.targetSessionFile,
+				localRetargetSessionId: typeof r.localRetargetSessionId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(r.localRetargetSessionId) ? r.localRetargetSessionId : undefined,
 				createdBy: r.createdBy,
 				updatedAt: r.updatedAt,
 				claimToken: r.claimToken,
@@ -1292,7 +1295,8 @@ class SchedulerRuntime {
 		const text = this.messageText(entry.message), id = /^\[Agent Scheduler Wake-Up\]\nSchedule: #(sched-[a-z0-9]+-[a-f0-9]{6})(?:\s|$)/.exec(text)?.[1];
 		const rec = id && store.schedules[id];
 		if (!rec || rec.id !== id || rec.kind || rec.incident || rec.watchdogOwner || rec.recoveryOwner || rec.coordinatorOwner || rec.status !== 'delivered'
-			|| rec.deliveryEntryId !== entry.id || !rec.claimToken || !rec.triggeredAt || !rec.deliveredAt || (rec.targetSessionFile ?? rec.originSessionFile) !== file || rec.originSessionFile !== file
+			|| rec.deliveryEntryId !== entry.id || !rec.claimToken || !rec.triggeredAt || !rec.deliveredAt || (rec.targetSessionFile ?? rec.originSessionFile) !== file
+			|| (rec.originSessionFile !== file && rec.localRetargetSessionId !== ctx.sessionManager.getSessionId())
 			|| !this.matchesCurrentSession(rec) || text !== buildWakeEnvelope(rec, rec.triggeredAt)) return;
 		return JSON.stringify([work.workId,entry.id,rec.id,rec.claimToken]);
 	}
@@ -2132,7 +2136,13 @@ class SchedulerRuntime {
 					continue;
 				}
 				if (replacement) {
+					// Preserve the historical origin. Only a wake already local to the
+					// predecessor can inherit local provenance, not an explicit foreign target.
+					const origin = rec.originSessionFile;
+					const local = rec.localRetargetSessionId || (typeof origin === 'string' && normalizeSessionFileKey(origin) === normalizeSessionFileKey(fence));
 					rec.targetSessionFile = replacement;
+					rec.localRetargetSessionId = contextReplacement && local && !rec.kind && !rec.incident && !rec.watchdogOwner && !rec.coordinatorOwner
+						? owner.generation.id : undefined;
 					rec.updatedAt = now;
 					retargeted.push(rec.id);
 				} else {
@@ -2405,7 +2415,8 @@ class SchedulerRuntime {
 					dueAt: Date.now() + rec.successorInMinutes * 60_000,
 					message: `FIRST read owner messages, URGENT first; then replenish the check-in. Inspect prior wake ${rec.id} and report any failure; do not silently idle.\n${rec.message}`,
 					label: rec.label, coordinatorOwner: rec.coordinatorOwner, originCwd: rec.originCwd, originCwdKey: rec.originCwdKey,
-					originSessionFile: rec.originSessionFile, targetSessionFile: rec.targetSessionFile, createdBy: rec.createdBy,
+					originSessionFile: rec.originSessionFile, targetSessionFile: rec.targetSessionFile,
+					localRetargetSessionId: rec.localRetargetSessionId, createdBy: rec.createdBy,
 				};
 				rec.successorId = successorId;
 			}
