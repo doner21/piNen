@@ -22,6 +22,18 @@ import {
   verifyRemoteRef,
   writeJsonAtomic,
 } from "./core.ts";
+import { TMP_BLOCK_MESSAGES } from "./temp.ts";
+
+const TMP_CLEANUP_WARNING = "tmp-cleanup-failed";
+const LOGGABLE_ERROR_CODES = new Set([
+  ...Object.keys(TMP_BLOCK_MESSAGES),
+  "backup-ref-divergence",
+  "protected-paths",
+  "changed-file-limit",
+  "object-size-limit",
+  "candidate-import-failed",
+  "remote-verification-mismatch",
+]);
 
 interface RepositoryState {
   repoRoot: string;
@@ -31,6 +43,7 @@ interface RepositoryState {
   lastAttemptAt?: string;
   lastOutcome?: string;
   lastError?: string;
+  lastTmpCleanupFailures?: number;
   lastLocalSnapshotAt?: string;
   lastLocalCommit?: string;
   lastRemotePushAt?: string;
@@ -61,7 +74,7 @@ function paths() {
 
 async function ensureRuntimeFiles(): Promise<void> {
   const p = paths();
-  await Promise.all([mkdir(p.dir, { recursive: true }), mkdir(p.locks, { recursive: true }), mkdir(p.temp, { recursive: true })]);
+  await mkdir(p.locks, { recursive: true });
   if (!existsSync(p.config)) await writeJsonAtomic(p.config, DEFAULT_CONFIG);
   if (!existsSync(p.state)) await writeJsonAtomic(p.state, DEFAULT_STATE);
 }
@@ -100,28 +113,30 @@ async function updateState(mutator: (state: GitBackupState) => void): Promise<Gi
   return output;
 }
 
-async function appendRunLog(result: BackupRunResult, reason: string): Promise<void> {
-  const safe = {
-    at: new Date().toISOString(),
-    reason: reason.replace(/[\r\n]+/g, " ").slice(0, 200),
+async function appendRunLog(result: BackupRunResult): Promise<void> {
+  // Use the same allowlist for every outcome. Repo metadata, reasons, and
+  // free-form diagnostics belong outside the run log.
+  const at = new Date().toISOString();
+  const error = result.error === undefined ? undefined : LOGGABLE_ERROR_CODES.has(result.error) ? result.error : "backup-error";
+  const lines = Array.from({ length: result.tmpCleanupFailures ?? 0 }, () => JSON.stringify({ at, warning: TMP_CLEANUP_WARNING }));
+  lines.push(JSON.stringify({
+    at,
     ok: result.ok,
     outcome: result.outcome,
-    repoRoot: result.repoRoot,
-    branch: result.branch,
-    localRef: result.localRef,
-    remoteRef: result.remoteRef,
-    commit: result.commit,
-    remoteCommit: result.remoteCommit,
+    error,
+    tmpCleanupFailures: result.tmpCleanupFailures,
     changedFiles: result.changedFiles,
     securityScan: result.securityScan,
     remoteConfigured: result.remoteConfigured,
     remotePushed: result.remotePushed,
-    blockedPaths: result.blockedPaths,
-    message: result.message,
-    error: result.error,
     durationMs: result.durationMs,
-  };
-  await appendFile(paths().log, `${JSON.stringify(safe)}\n`, "utf8");
+  }));
+  try {
+    await appendFile(paths().log, `${lines.join("\n")}\n`, "utf8");
+  } catch {
+    // A full disk can also prevent the run log from being written.
+    for (const line of lines) console.warn(line);
+  }
 }
 
 async function acquireRepoLock(repoRoot: string): Promise<{ release: () => Promise<void> } | undefined> {
@@ -202,6 +217,10 @@ async function performBackup(
         pushRemote: shouldPush,
         config: globalConfig,
       });
+      await appendRunLog(result);
+      if (result.tmpCleanupFailures) {
+        notify(options.ctx, `Git backup tmp cleanup failed (${result.tmpCleanupFailures}; ${TMP_CLEANUP_WARNING}).`, "warning");
+      }
       await updateState((next) => {
         const key = repoKey(repoRoot);
         const current = next.repositories[key] ?? { repoRoot, pending: true, pendingReasons: [] };
@@ -210,6 +229,7 @@ async function performBackup(
         current.lastAttemptAt = new Date().toISOString();
         current.lastOutcome = result.outcome;
         current.lastError = result.error;
+        current.lastTmpCleanupFailures = result.tmpCleanupFailures;
         current.localRef = result.localRef ?? current.localRef;
         current.remoteRef = result.remoteRef ?? current.remoteRef;
         current.changedFiles = result.changedFiles;
@@ -236,7 +256,6 @@ async function performBackup(
         }
         next.repositories[key] = current;
       });
-      await appendRunLog(result, combinedReason || reason).catch(() => undefined);
       if (result.outcome === "remote-verified") {
         repoReasons.clear();
         notify(options.ctx, `Git backup verified: ${result.remoteRef} @ ${result.commit?.slice(0, 12)}`, "info");
@@ -345,6 +364,7 @@ async function statusText(cwd: string): Promise<string> {
   lines.push(`securityScan: ${current?.securityScan ?? "never"}`);
   if (liveRemote?.error) lines.push(`liveRemoteError: ${liveRemote.error}`);
   if (current?.lastError) lines.push(`lastError: ${current.lastError}`);
+  if (current?.lastTmpCleanupFailures) lines.push(`lastTmpCleanupFailures: ${current.lastTmpCleanupFailures}`);
   if (current?.blockedPaths?.length) lines.push(`blockedPaths: ${current.blockedPaths.join(", ")}`);
   return lines.join("\n");
 }

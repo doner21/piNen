@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, platform } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
+import { prepareBackupTemp, TMP_BLOCK_MESSAGES } from "./temp.ts";
 
 export type RemotePolicy = "existing-origin-only" | "disabled";
 
@@ -40,6 +41,8 @@ export interface BackupRunOptions {
   runtimeDir: string;
   pushRemote: boolean;
   config: GitBackupConfig;
+  /** Internal override for testing with a lower cap; never raises the production limit. */
+  tmpMaxBytes?: number;
 }
 
 export type BackupOutcome =
@@ -68,6 +71,7 @@ export interface BackupRunResult {
   securityScan?: "passed" | "blocked" | "unavailable" | "skipped";
   message: string;
   error?: string;
+  tmpCleanupFailures?: number;
   durationMs: number;
 }
 
@@ -488,19 +492,26 @@ export async function verifyRemoteRef(
 
 export async function runGitBackup(cwd: string, options: BackupRunOptions): Promise<BackupRunResult> {
   const started = Date.now();
-  let tempRoot: string | undefined;
-  const finish = (result: Omit<BackupRunResult, "durationMs">): BackupRunResult => ({ ...result, durationMs: Date.now() - started });
+  let temp: Awaited<ReturnType<typeof prepareBackupTemp>> | undefined;
+  let tmpCleanupFailures = 0;
+  let result: BackupRunResult | undefined;
+  const finish = (fields: Omit<BackupRunResult, "durationMs">): BackupRunResult => {
+    result = { ...fields, durationMs: Date.now() - started };
+    return result;
+  };
   try {
     const repoRoot = await findRepository(cwd);
     if (!repoRoot) return finish({ ok: true, outcome: "not-a-repository", message: "Current directory is not inside a Git repository." });
     const config = await effectiveConfigForRepository(repoRoot, options.config);
     if (!config.enabled || config.paused) return finish({ ok: true, outcome: "disabled", repoRoot, message: "Git backup automation is disabled or paused for this repository." });
 
-    await mkdir(options.runtimeDir, { recursive: true });
-    tempRoot = await mkdtemp(join(options.runtimeDir, "tmp-"));
-    const indexPath = join(tempRoot, "index");
-    const reportPath = join(tempRoot, "gitleaks-report.json");
-    const candidateRepo = join(tempRoot, "candidate.git");
+    temp = await prepareBackupTemp(options.runtimeDir, options.tmpMaxBytes, () => { tmpCleanupFailures++; });
+    if ("blocked" in temp) {
+      return finish({ ok: false, outcome: "blocked", securityScan: "skipped", message: TMP_BLOCK_MESSAGES[temp.blocked], error: temp.blocked });
+    }
+    const indexPath = join(temp.path, "index");
+    const reportPath = join(temp.path, "gitleaks-report.json");
+    const candidateRepo = join(temp.path, "candidate.git");
 
     const head = await optionalRev(repoRoot, "HEAD");
     const branchRaw = (await git(repoRoot, ["branch", "--show-current"])).stdout.trim();
@@ -816,7 +827,8 @@ export async function runGitBackup(cwd: string, options: BackupRunOptions): Prom
   } catch (error) {
     return finish({ ok: false, outcome: "failed", message: "Git backup failed before completion.", error: (error as Error).message.split(/\r?\n/)[0] });
   } finally {
-    if (tempRoot) await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+    if (temp && "cleanup" in temp) await temp.cleanup();
+    if (result && tmpCleanupFailures > 0) result.tmpCleanupFailures = tmpCleanupFailures;
   }
 }
 
