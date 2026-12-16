@@ -7,6 +7,8 @@ const STALE_MS = 6 * 60 * 60 * 1_000;
 const MAX_BYTES = 1024 ** 3;
 const OWNER_PREFIX = "tmp-owned-";
 const RELEASE_MARKER = ".released";
+const SWEEP_RETRY_MARKER = ".sweep-retry";
+const ROOT_MARKERS = [RELEASE_MARKER, SWEEP_RETRY_MARKER];
 const RETRY_DELAYS_MS = [50, 100, 200];
 const TRANSIENT_REMOVE_ERRORS = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
 
@@ -74,8 +76,22 @@ async function checkRuntime(runtime: TempDirectory): Promise<void> {
   if (!info?.isDirectory() || !sameEntry(info, runtime.info)) throw new Error("tmp-root-changed");
 }
 
+function isMarker(info: BigIntStats | undefined): boolean {
+  return info?.isFile() === true && info.size === 0n && info.nlink === 1n;
+}
+
+async function ensureMarker(path: string): Promise<void> {
+  try {
+    await writeFile(path, "", { flag: "wx" });
+  } catch (error) {
+    if (errorCode(error) !== "EEXIST" || !isMarker(await entryInfo(path))) throw error;
+  }
+}
+
 async function canSweep(path: string, info: BigIntStats, cutoff: bigint): Promise<boolean> {
-  if (info.mtimeMs >= cutoff) return false;
+  // A prior sweep may have refreshed the mtime by deleting some children.
+  // This marker bypasses the age check, not the owner check below.
+  if (info.mtimeMs >= cutoff && (!info.isDirectory() || !isMarker(await entryInfo(join(path, SWEEP_RETRY_MARKER))))) return false;
   const name = basename(path);
   if (!info.isDirectory() || !name.startsWith(OWNER_PREFIX)) return true;
 
@@ -89,8 +105,7 @@ async function canSweep(path: string, info: BigIntStats, cutoff: bigint): Promis
     // unless the owner explicitly gave up the directory in finally.
   }
   try {
-    const released = await entryInfo(join(path, RELEASE_MARKER));
-    return released?.isFile() === true && released.size === 0n && released.nlink === 1n;
+    return isMarker(await entryInfo(join(path, RELEASE_MARKER)));
   } catch {
     return false;
   }
@@ -101,20 +116,34 @@ async function removeEntry(path: string, info: BigIntStats, device: bigint, root
     if (info.dev !== device) throw new Error("tmp-mount-boundary");
     const names = await ifPresent(readdir(path));
     if (!names) return;
-    // Keep a released owner's marker until everything else was removed. A
-    // failed sweep must not turn a released root back into an active one.
+    // Leave the retry and owner-release markers until all payload is gone.
+    const markers = root ? ROOT_MARKERS.filter((name) => names.includes(name)) : [];
     for (const name of names) {
-      if (root && name === RELEASE_MARKER) continue;
+      if (markers.includes(name)) continue;
       const child = join(path, name);
       const childInfo = await entryInfo(child);
       if (childInfo) await removeEntry(child, childInfo, device);
     }
-    if (root && names.includes(RELEASE_MARKER)) {
-      const marker = join(path, RELEASE_MARKER);
-      const markerInfo = await entryInfo(marker);
-      if (markerInfo) await removeEntry(marker, markerInfo, device);
+    const removedMarkers = [];
+    try {
+      for (const name of markers) {
+        const marker = join(path, name);
+        const markerInfo = await entryInfo(marker);
+        if (!markerInfo) continue;
+        await removeEntry(marker, markerInfo, device);
+        if (isMarker(markerInfo)) removedMarkers.push(marker);
+      }
+      await ifPresent(rmdir(path));
+    } catch (error) {
+      try {
+        if (removedMarkers.length && sameEntry(await entryInfo(path), info)) {
+          await Promise.allSettled(removedMarkers.map(ensureMarker));
+        }
+      } catch {
+        // Report the original removal failure, not a secondary marker error.
+      }
+      throw error;
     }
-    await ifPresent(rmdir(path));
   } else {
     if (process.platform === "win32" && info.isFile() && (info.mode & 0o222n) === 0n) {
       // chmod affects every name of a hard-linked file, potentially outside tmp.
@@ -126,13 +155,19 @@ async function removeEntry(path: string, info: BigIntStats, device: bigint, root
   }
 }
 
-async function removeWithRetries(runtime: TempDirectory, entry: TempDirectory): Promise<boolean> {
+async function removeWithRetries(runtime: TempDirectory, entry: TempDirectory, sweep = false): Promise<boolean> {
   for (let attempt = 0; ; attempt++) {
     try {
       await checkRuntime(runtime);
       const current = await entryInfo(entry.path);
       if (!current) return true;
       if (!sameEntry(current, entry.info)) return false;
+      if (sweep && current.isDirectory() && current.dev === runtime.info.dev) {
+        // Record eligibility before any deletion so even an interrupted sweep
+        // can pick up where it left off. Continue cleanup if marking fails
+        // (for example, on a full disk).
+        await ensureMarker(join(entry.path, SWEEP_RETRY_MARKER)).catch(() => undefined);
+      }
       await removeEntry(entry.path, current, runtime.info.dev, true);
       return true;
     } catch (error) {
@@ -185,7 +220,7 @@ export async function prepareBackupTemp(
     for (const name of await readdir(runtime.path)) {
       const path = join(runtime.path, name);
       const info = await entryInfo(path);
-      if (info && await canSweep(path, info, cutoff) && !await removeWithRetries(runtime, { path, info })) {
+      if (info && await canSweep(path, info, cutoff) && !await removeWithRetries(runtime, { path, info }, true)) {
         warnCleanupFailure();
       }
     }

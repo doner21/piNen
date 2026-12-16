@@ -25,6 +25,15 @@ import {
 import { TMP_BLOCK_MESSAGES } from "./temp.ts";
 
 const TMP_CLEANUP_WARNING = "tmp-cleanup-failed";
+const LOGGABLE_ERROR_CODES = new Set([
+  ...Object.keys(TMP_BLOCK_MESSAGES),
+  "backup-ref-divergence",
+  "protected-paths",
+  "changed-file-limit",
+  "object-size-limit",
+  "candidate-import-failed",
+  "remote-verification-mismatch",
+]);
 
 interface RepositoryState {
   repoRoot: string;
@@ -104,43 +113,30 @@ async function updateState(mutator: (state: GitBackupState) => void): Promise<Gi
   return output;
 }
 
-async function appendRunLog(result: BackupRunResult, reason: string): Promise<void> {
+async function appendRunLog(result: BackupRunResult): Promise<void> {
+  // Use the same allowlist for every outcome. Repo metadata, reasons, and
+  // free-form diagnostics belong outside the run log.
   const at = new Date().toISOString();
-  const tmpGate = result.error && Object.hasOwn(TMP_BLOCK_MESSAGES, result.error) ? result.error : undefined;
-  if (tmpGate || result.tmpCleanupFailures) {
-    // Temp diagnostics are deliberately independent of repo metadata, reasons,
-    // filenames, and exception text. Persist exactly one line per failure.
-    const lines = Array.from({ length: result.tmpCleanupFailures ?? 0 }, () => JSON.stringify({ at, warning: TMP_CLEANUP_WARNING }));
-    lines.push(JSON.stringify({ at, ok: result.ok, outcome: result.outcome, error: tmpGate, tmpCleanupFailures: result.tmpCleanupFailures }));
-    try {
-      await appendFile(paths().log, `${lines.join("\n")}\n`, "utf8");
-    } catch {
-      // A full disk can also prevent the run log from being written.
-      for (const line of lines) console.warn(line);
-    }
-    return;
-  }
-  const safe = {
+  const error = result.error === undefined ? undefined : LOGGABLE_ERROR_CODES.has(result.error) ? result.error : "backup-error";
+  const lines = Array.from({ length: result.tmpCleanupFailures ?? 0 }, () => JSON.stringify({ at, warning: TMP_CLEANUP_WARNING }));
+  lines.push(JSON.stringify({
     at,
-    reason: reason.replace(/[\r\n]+/g, " ").slice(0, 200),
     ok: result.ok,
     outcome: result.outcome,
-    repoRoot: result.repoRoot,
-    branch: result.branch,
-    localRef: result.localRef,
-    remoteRef: result.remoteRef,
-    commit: result.commit,
-    remoteCommit: result.remoteCommit,
+    error,
+    tmpCleanupFailures: result.tmpCleanupFailures,
     changedFiles: result.changedFiles,
     securityScan: result.securityScan,
     remoteConfigured: result.remoteConfigured,
     remotePushed: result.remotePushed,
-    blockedPaths: result.blockedPaths,
-    message: result.message,
-    error: result.error,
     durationMs: result.durationMs,
-  };
-  await appendFile(paths().log, `${JSON.stringify(safe)}\n`, "utf8");
+  }));
+  try {
+    await appendFile(paths().log, `${lines.join("\n")}\n`, "utf8");
+  } catch {
+    // A full disk can also prevent the run log from being written.
+    for (const line of lines) console.warn(line);
+  }
 }
 
 async function acquireRepoLock(repoRoot: string): Promise<{ release: () => Promise<void> } | undefined> {
@@ -221,7 +217,7 @@ async function performBackup(
         pushRemote: shouldPush,
         config: globalConfig,
       });
-      await appendRunLog(result, combinedReason || reason).catch(() => undefined);
+      await appendRunLog(result);
       if (result.tmpCleanupFailures) {
         notify(options.ctx, `Git backup tmp cleanup failed (${result.tmpCleanupFailures}; ${TMP_CLEANUP_WARNING}).`, "warning");
       }

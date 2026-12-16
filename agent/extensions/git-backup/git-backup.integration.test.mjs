@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, execSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync,
@@ -118,7 +118,8 @@ await test("isolated backups, deduplication, protected paths, and Gitleaks gates
   assert.equal(git(repo, "ls-remote", "--heads", "origin", first.remoteRef).split(/\s+/)[0], first.commit, "blocked run changed remote");
 
   rmSync(join(repo, ".env"), { force: true });
-  const syntheticSecret = randomBytes(32).toString("base64");
+  // Keep the synthetic scanner fixture reproducible rather than sampling its entropy.
+  const syntheticSecret = createHash("sha256").update("pi-git-backup-gitleaks-fixture").digest("base64");
   writeFileSync(join(repo, "leak-fixture.txt"), `api_key = "${syntheticSecret}"\n`);
   const scanConfig = normalizeConfig({ ...config, security: { ...config.security, requireGitleaks: true } });
   const objectsBeforeSecretScan = git(repo, "count-objects", "-v");
@@ -207,6 +208,14 @@ async function startHolder(command, args, env) {
   }
 }
 
+function holdWindowsFile(path) {
+  return startHolder("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+    $ErrorActionPreference = 'Stop';
+    $stream = [IO.File]::Open($env:PI_TEST_LOCK_FILE, 'Open', 'ReadWrite', 'ReadWrite');
+    try { [Console]::WriteLine('locked'); [void][Console]::ReadLine() } finally { $stream.Dispose() }
+  `], { PI_TEST_LOCK_FILE: path });
+}
+
 await test("concurrent repositories keep an aged live owner's root and reclaim it after exit", async (t) => {
   const root = fixture(t);
   const runtime = join(root, "tmp");
@@ -241,8 +250,10 @@ await test("concurrent repositories keep an aged live owner's root and reclaim i
     }
     assert.equal(readFileSync(join(active, "payload"), "utf8"), "owner data");
     assert.deepEqual(readdirSync(runtime).sort(), [basename(active), basename(fresh), basename(uncertain)].sort());
+    writeFileSync(join(active, ".sweep-retry"), "");
     const capped = await backup(repos[1], runtime, { tmpMaxBytes: 4 });
-    assert.equal(capped.error, "tmp-size-limit", "active roots must count toward the cap");
+    assert.equal(capped.error, "tmp-size-limit", "a retry marker cannot override a live owner");
+    assert.equal(readFileSync(join(active, "payload"), "utf8"), "owner data");
   } finally {
     await holder.release(); // Exit without calling cleanup, like a crashed backup.
   }
@@ -421,10 +432,47 @@ await test("a blocked temp run records its sanitized warning in the log and stat
     assert.equal(tool.notifications[0].level, "warning");
     assert.match(tool.notifications[0].text, /tmp-unsafe-root/);
     const log = JSON.parse(readFileSync(tool.log, "utf8"));
-    assert.deepEqual(log, { at: log.at, ok: false, outcome: "blocked", error: "tmp-unsafe-root" });
+    assert.deepEqual(log, {
+      at: log.at,
+      ok: false,
+      outcome: "blocked",
+      error: "tmp-unsafe-root",
+      securityScan: "skipped",
+      durationMs: details.durationMs,
+    });
     const status = await tool.execute({ action: "status" });
     assert.match(status.content[0].text, /lastError: tmp-unsafe-root/);
     assert.equal(readFileSync(tool.runtime, "utf8"), "not a runtime directory");
+  } finally {
+    tool.dispose();
+  }
+});
+
+await test("a successful temp sweep writes only a sanitized run summary", async (t) => {
+  const root = fixture(t);
+  const repo = makeRepo(root);
+  const tool = await fixtureTool(root, repo);
+  const reason = "private-success-reason-marker";
+  try {
+    const stale = join(tool.runtime, "tmp-legacy");
+    mkdirSync(stale, { recursive: true });
+    writeFileSync(join(stale, "leftover"), "old");
+    age(stale);
+    const { details } = await tool.execute({ action: "run_now", mode: "local", reason });
+    assert.equal(details.outcome, "local-snapshot");
+    assert.equal(details.tmpCleanupFailures, undefined);
+    assert.deepEqual(readdirSync(tool.runtime), []);
+    const log = JSON.parse(readFileSync(tool.log, "utf8"));
+    assert.deepEqual(log, {
+      at: log.at,
+      ok: true,
+      outcome: "local-snapshot",
+      changedFiles: 1,
+      securityScan: "skipped",
+      remoteConfigured: false,
+      remotePushed: false,
+      durationMs: details.durationMs,
+    });
   } finally {
     tool.dispose();
   }
@@ -456,11 +504,7 @@ await test("Windows locked leftover logs one private warning and is swept after 
   writeFileSync(lockedFile, secret);
   age(legacy);
   try {
-    const holder = await startHolder("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
-      $ErrorActionPreference = 'Stop';
-      $stream = [IO.File]::Open($env:PI_TEST_LOCK_FILE, 'Open', 'ReadWrite', 'ReadWrite');
-      try { [Console]::WriteLine('locked'); [void][Console]::ReadLine() } finally { $stream.Dispose() }
-    `], { PI_TEST_LOCK_FILE: lockedFile });
+    const holder = await holdWindowsFile(lockedFile);
     try {
       assert.equal(holder.ready, "locked");
       const { details } = await tool.execute({ action: "run_now", mode: "local", reason: secret });
@@ -479,6 +523,65 @@ await test("Windows locked leftover logs one private warning and is swept after 
   } finally {
     tool.dispose();
   }
+});
+
+await test("a partially swept stale root is retried on the next run after unlock", { skip: !windows }, async (t) => {
+  const root = fixture(t);
+  const repo = makeRepo(root);
+  const runtime = join(root, "tmp");
+  const stale = join(runtime, "tmp-legacy");
+  const candidate = join(stale, "candidate.git");
+  mkdirSync(candidate, { recursive: true });
+  writeFileSync(join(candidate, "leftover"), "old");
+  const index = join(stale, "index");
+  writeFileSync(index, Buffer.alloc(65));
+  age(stale);
+  const holder = await holdWindowsFile(index);
+  try {
+    assert.equal(holder.ready, "locked");
+    const blocked = await backup(repo, runtime, { tmpMaxBytes: 64 });
+    assert.equal(blocked.error, "tmp-size-limit");
+    assert.equal(blocked.tmpCleanupFailures, 1);
+    assert.equal(existsSync(candidate), false, "the sweep must make partial progress");
+    assert.equal(statSync(index).size, 65);
+  } finally {
+    await holder.release();
+  }
+  const recovered = await backup(repo, runtime, { tmpMaxBytes: 64 });
+  assert.equal(recovered.outcome, "local-snapshot", JSON.stringify(recovered));
+  assert.equal(recovered.tmpCleanupFailures, undefined);
+  assert.deepEqual(readdirSync(runtime), []);
+});
+
+await test("a locked root retains stale eligibility and its live owner's release after payload removal", async (t) => {
+  const root = fixture(t);
+  const repo = makeRepo(root);
+  const runtime = join(root, "tmp");
+  const released = join(runtime, `tmp-owned-${process.pid}-released-fixture`);
+  mkdirSync(released, { recursive: true });
+  writeFileSync(join(released, ".released"), "");
+  writeFileSync(join(released, "payload"), "old");
+  age(released);
+
+  const fs = piRequire("node:fs/promises");
+  const originalRmdir = fs.rmdir;
+  const rmdir = t.mock.method(fs, "rmdir", async (path, ...args) => {
+    if (path === released) throw Object.assign(new Error("root is locked"), { code: "EBUSY" });
+    return originalRmdir(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const { runGitBackup } = await makeJiti({ moduleCache: false, tryNative: false }).import("./core.ts");
+    const result = await runGitBackup(repo, { reason: "fixture", config, runtimeDir: runtime, pushRemote: false });
+    assert.equal(result.outcome, "local-snapshot");
+    assert.equal(result.tmpCleanupFailures, 1);
+    assert.equal(existsSync(join(released, "payload")), false);
+  } finally {
+    rmdir.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal((await backup(repo, runtime)).outcome, "no-change");
+  assert.deepEqual(readdirSync(runtime), []);
 });
 
 await test("failed finally cleanup preserves success and releases the root while the PID is still live", async (t) => {
