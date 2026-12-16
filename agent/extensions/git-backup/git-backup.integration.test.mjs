@@ -553,6 +553,42 @@ await test("a partially swept stale root is retried on the next run after unlock
   assert.deepEqual(readdirSync(runtime), []);
 });
 
+await test("a Windows lock encountered first does not keep removable objects over the cap", { skip: !windows }, async (t) => {
+  const root = fixture(t);
+  const repo = makeRepo(root);
+  const runtime = join(root, "tmp");
+  const stale = join(runtime, `tmp-owned-${process.pid}-released-first-lock`);
+  const candidate = join(stale, "candidate.git");
+  const lockedFile = join(candidate, "config");
+  const objects = join(candidate, "objects");
+  const released = join(stale, ".released");
+  const retry = join(stale, ".sweep-retry");
+  mkdirSync(objects, { recursive: true });
+  writeFileSync(join(objects, "blob"), Buffer.alloc(65));
+  writeFileSync(lockedFile, "x");
+  writeFileSync(released, "");
+  age(stale);
+  assert.deepEqual(readdirSync(candidate), ["config", "objects"], "the sweep must encounter the lock before the objects");
+
+  const holder = await holdWindowsFile(lockedFile);
+  try {
+    assert.equal(holder.ready, "locked");
+    const result = await backup(repo, runtime, { tmpMaxBytes: 64 });
+    assert.equal(result.outcome, "local-snapshot", JSON.stringify(result));
+    assert.equal(result.tmpCleanupFailures, 1, "warn once despite the removal retries");
+    assert.equal(existsSync(objects), false, "reclaim the object directory while config is still locked");
+    assert.equal(readFileSync(lockedFile, "utf8"), "x");
+    assert.equal(statSync(released).size, 0);
+    assert.equal(statSync(retry).size, 0);
+  } finally {
+    await holder.release();
+  }
+  const recovered = await backup(repo, runtime, { tmpMaxBytes: 64 });
+  assert.equal(recovered.outcome, "no-change", JSON.stringify(recovered));
+  assert.equal(recovered.tmpCleanupFailures, undefined);
+  assert.deepEqual(readdirSync(runtime), []);
+});
+
 await test("a locked root retains stale eligibility and its live owner's release after payload removal", async (t) => {
   const root = fixture(t);
   const repo = makeRepo(root);

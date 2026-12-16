@@ -118,12 +118,19 @@ async function removeEntry(path: string, info: BigIntStats, device: bigint, root
     if (!names) return;
     // Leave the retry and owner-release markers until all payload is gone.
     const markers = root ? ROOT_MARKERS.filter((name) => names.includes(name)) : [];
+    let failure: { error: unknown } | undefined;
     for (const name of names) {
       if (markers.includes(name)) continue;
       const child = join(path, name);
-      const childInfo = await entryInfo(child);
-      if (childInfo) await removeEntry(child, childInfo, device);
+      try {
+        const childInfo = await entryInfo(child);
+        if (childInfo) await removeEntry(child, childInfo, device);
+      } catch (error) {
+        // Keep reclaiming siblings, and prefer a retryable error if any child needs another pass.
+        if (!failure || TRANSIENT_REMOVE_ERRORS.has(errorCode(error))) failure = { error };
+      }
     }
+    if (failure) throw failure.error;
     const removedMarkers = [];
     try {
       for (const name of markers) {
