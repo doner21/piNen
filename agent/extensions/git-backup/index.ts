@@ -22,6 +22,9 @@ import {
   verifyRemoteRef,
   writeJsonAtomic,
 } from "./core.ts";
+import { TMP_BLOCK_MESSAGES } from "./temp.ts";
+
+const TMP_CLEANUP_WARNING = "tmp-cleanup-failed";
 
 interface RepositoryState {
   repoRoot: string;
@@ -31,6 +34,7 @@ interface RepositoryState {
   lastAttemptAt?: string;
   lastOutcome?: string;
   lastError?: string;
+  lastTmpCleanupFailures?: number;
   lastLocalSnapshotAt?: string;
   lastLocalCommit?: string;
   lastRemotePushAt?: string;
@@ -61,7 +65,7 @@ function paths() {
 
 async function ensureRuntimeFiles(): Promise<void> {
   const p = paths();
-  await Promise.all([mkdir(p.dir, { recursive: true }), mkdir(p.locks, { recursive: true }), mkdir(p.temp, { recursive: true })]);
+  await mkdir(p.locks, { recursive: true });
   if (!existsSync(p.config)) await writeJsonAtomic(p.config, DEFAULT_CONFIG);
   if (!existsSync(p.state)) await writeJsonAtomic(p.state, DEFAULT_STATE);
 }
@@ -101,8 +105,23 @@ async function updateState(mutator: (state: GitBackupState) => void): Promise<Gi
 }
 
 async function appendRunLog(result: BackupRunResult, reason: string): Promise<void> {
+  const at = new Date().toISOString();
+  const tmpGate = result.error && Object.hasOwn(TMP_BLOCK_MESSAGES, result.error) ? result.error : undefined;
+  if (tmpGate || result.tmpCleanupFailures) {
+    // Temp diagnostics are deliberately independent of repo metadata, reasons,
+    // filenames, and exception text. Persist exactly one line per failure.
+    const lines = Array.from({ length: result.tmpCleanupFailures ?? 0 }, () => JSON.stringify({ at, warning: TMP_CLEANUP_WARNING }));
+    lines.push(JSON.stringify({ at, ok: result.ok, outcome: result.outcome, error: tmpGate, tmpCleanupFailures: result.tmpCleanupFailures }));
+    try {
+      await appendFile(paths().log, `${lines.join("\n")}\n`, "utf8");
+    } catch {
+      // A full disk can also prevent the run log from being written.
+      for (const line of lines) console.warn(line);
+    }
+    return;
+  }
   const safe = {
-    at: new Date().toISOString(),
+    at,
     reason: reason.replace(/[\r\n]+/g, " ").slice(0, 200),
     ok: result.ok,
     outcome: result.outcome,
@@ -202,6 +221,10 @@ async function performBackup(
         pushRemote: shouldPush,
         config: globalConfig,
       });
+      await appendRunLog(result, combinedReason || reason).catch(() => undefined);
+      if (result.tmpCleanupFailures) {
+        notify(options.ctx, `Git backup tmp cleanup failed (${result.tmpCleanupFailures}; ${TMP_CLEANUP_WARNING}).`, "warning");
+      }
       await updateState((next) => {
         const key = repoKey(repoRoot);
         const current = next.repositories[key] ?? { repoRoot, pending: true, pendingReasons: [] };
@@ -210,6 +233,7 @@ async function performBackup(
         current.lastAttemptAt = new Date().toISOString();
         current.lastOutcome = result.outcome;
         current.lastError = result.error;
+        current.lastTmpCleanupFailures = result.tmpCleanupFailures;
         current.localRef = result.localRef ?? current.localRef;
         current.remoteRef = result.remoteRef ?? current.remoteRef;
         current.changedFiles = result.changedFiles;
@@ -236,7 +260,6 @@ async function performBackup(
         }
         next.repositories[key] = current;
       });
-      await appendRunLog(result, combinedReason || reason).catch(() => undefined);
       if (result.outcome === "remote-verified") {
         repoReasons.clear();
         notify(options.ctx, `Git backup verified: ${result.remoteRef} @ ${result.commit?.slice(0, 12)}`, "info");
@@ -345,6 +368,7 @@ async function statusText(cwd: string): Promise<string> {
   lines.push(`securityScan: ${current?.securityScan ?? "never"}`);
   if (liveRemote?.error) lines.push(`liveRemoteError: ${liveRemote.error}`);
   if (current?.lastError) lines.push(`lastError: ${current.lastError}`);
+  if (current?.lastTmpCleanupFailures) lines.push(`lastTmpCleanupFailures: ${current.lastTmpCleanupFailures}`);
   if (current?.blockedPaths?.length) lines.push(`blockedPaths: ${current.blockedPaths.join(", ")}`);
   return lines.join("\n");
 }
