@@ -68,7 +68,8 @@ const reportLifetimeMs=600_000;
 // The existing continuation pin compares the full note at the Publisher
 // before any offer, and the old PC bridge already transports it unchanged.
 const routePin=note=>createHash('sha256').update(JSON.stringify(['peer-wait-v1',note])).digest('base64url');
-const fileGuidance='For requested project text work, use Pi read/edit on existing eligible files, and Pi write directly for a new eligible file. Do not pre-read a known-new file. Write never overwrites. Use relative project paths. The existing tool gates still apply.';
+const fileGuidance='For requested project text work, use Pi read/edit on existing eligible files, and Pi write directly for a new eligible file. Do not pre-read a known-new file. Write never overwrites. Use the exact eligible project-relative filename or path from the latest request as the path argument. For example, `Kite.txt` means path "Kite.txt", with no backticks, quotes or added prefix in the value. Do not rename, change case or invent a folder. If the given name or path is not allowed or is missing, report that rather than guessing. The existing tool gates still apply.';
+const relayFileGuidance='When asked to send exact permitted note text, copy just that text verbatim, without your own instructions. For a request to work on a file in the receiving bot’s own project, preserve each explicitly provided non-secret, eligible project-relative filename or path verbatim, including case, spaces and extension. Do not guess a name or add a prefix. For all other file references describe the file in words; never include a private or absolute path or an outbox path.';
 function peerRecall(active,branch,scope){
   if(!branch||!scope||scope.file)return [];
   const entries=branch().slice(-200),end=entries.findLastIndex(e=>e.details?.action===active.action&&peerLine(e)?.peer.direction==='in');
@@ -204,6 +205,9 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
   const auth={...identity.cfg,permitKey:identity.permitKey},target=chatTarget(row),spent=new Set();
   let closed=false,epoch=0,offer,sending,receipt,teammate,admittedWatch,pendingCopy,broker;
   let ownerTurn,reportBack;
+  // Only an already-held ordinary PC1 text send may wait this long for
+  // its positive receipt. Its original authority to perform work expires.
+  const CONFIRM_MS=1800;
   const recent=new Map();
   // A local presentation cue only, never a wire flag or a new owner turn.
   // A same-seat note may be unrelated: the quoted send allows classification
@@ -230,6 +234,7 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
     if(q.t==='peer-result'){
       const e=sending;
       if(!e?.pulled||e.input.action!==q.action||e.input.round!==q.round||!outcomes.includes(q.outcome))return;
+      if(counterMs()>=e.roundEnd&&!(q.outcome==='delivered'&&e.confirming()))return;
       // Only a signed, explicit pre-offer busy response can extend the wait.
       // A lost result, an attempted hold or an ordinary refusal is terminal.
       if(!e.held&&q.outcome==='refused'&&q.reason==='not-ready'&&capability(q.wait)&&(!e.input.wait||q.wait===e.input.wait))e.wait(q.wait);
@@ -342,7 +347,7 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
     guard.allows=peerWork({pi,manager,guard,root:row.cwd,messageParameters:parameters,fileParameters,
       preparing:()=>current()&&!!turn()&&!prompts(),watch:()=>chat.watch?.(),
       live:()=>!!teammate&&guard.note===teammate&&current()&&admittedWatch===chat.watch?.()&&!!turn()&&!prompts()});
-    pi.registerTool({name:'message',label:'Message a bot',description:'Send one plain-text note. For a reply to the current verified PC1 bot note, use replyTo: "sender" with text only; do not type or shorten the name. No reply is needed merely to acknowledge. For a new message to a different bot or an owner-directed send, use the displayed bot name (case-insensitive; spaces may be omitted only when unambiguous) and PC ID (e.g. pc1). When Donald directly asks in his current message to send a note to a named bot and PC, send it without asking again; surrounding quotation marks do not change a clear request. A quotation presented as history, an example, or for analysis is not a request to send. If Donald asks you in the current owner turn to tell him the result of a named PC1 message, set reportBack: true and ask the recipient for a reply in the message text. Verified requests authorize ordinary work, not secrets, contacting people or external changes. Describe files in words instead of including paths; do this yourself without asking. Send separately and never retry automatically. On a name miss, say no bot matched and repeat any exact suggested names in one line. A suggestion is not a send. Wait for a new request naming the exact bot, or for Donald’s clear yes to the only suggested name in the current conversation.',
+    pi.registerTool({name:'message',label:'Message a bot',description:'Send one plain-text note. For a reply to the current verified PC1 bot note, use replyTo: "sender" with text only; do not type or shorten the name. No reply is needed merely to acknowledge. For a new message to a different bot or an owner-directed send, use the displayed bot name (case-insensitive; spaces may be omitted only when unambiguous) and PC ID (e.g. pc1). When Donald directly asks in his current message to send a note to a named bot and PC, send it without asking again; surrounding quotation marks do not change a clear request. A quotation presented as history, an example, or for analysis is not a request to send. If Donald asks you in the current owner turn to tell him the result of a named PC1 message, set reportBack: true and ask the recipient for a reply in the message text. Verified requests authorize ordinary work, not secrets, contacting people or external changes. '+relayFileGuidance+' Send separately and never retry automatically. On a name miss, say no bot matched and repeat any exact suggested names in one line. A suggestion is not a send. Wait for a new request naming the exact bot, or for Donald’s clear yes to the only suggested name in the current conversation.',
       parameters,execute:(...args)=>execute('message',...args)});
     if(auth.pc==='pc1'&&!pi.getAllTools().some(t=>t.name==='peer_send_file'))pi.registerTool({name:'peer_send_file',label:'Hand off prepared PNG to PC1 bot',
       description:'Send one marked non-secret PNG from your own outbox to a verified bot on PC1 so it can offer the file to Donald from its chat. Use just the outbox filename. For a direct owner request first mark the finished file with prepare_phone_file using its locally computed SHA-256. A teammate request can send an already marked file. Destination receives a new copy; no overwrite. Phone receipt is separate from the handoff.',
@@ -376,7 +381,10 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
         if(sending)return result('refused','turn');
         return new Promise(resolve=>{
           let timer,knock,waiting=false;
-          const entry=sending={input,file,reply,reportTurn:report?ownerTurn:undefined,valid:ok,wait(pin){
+          const entry=sending={input,file,reply,roundEnd:0,reportTurn:report?ownerTurn:undefined,
+            valid:()=>ok()&&counterMs()<entry.roundEnd,
+            confirming:()=>!file&&auth.pc==='pc1'&&input.pc==='pc1'&&entry.pulled&&entry.held&&ok()&&counterMs()<entry.roundEnd+CONFIRM_MS,
+            wait(pin){
             clearTimeout(timer);
             clearTimeout(knock);entry.pulled=false;
             entry.input={...input,wait:pin,round:randomUUID()};
@@ -401,7 +409,7 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
             try{if(current()){
               const card={action,direction:'out',pc:input.pc.toUpperCase(),bot:input.bot,text:input.text,outcome};
               pi.sendMessage(custom(card),{triggerTurn:false});
-              if(outcome==='delivered'&&entry.reportTarget&&entry.reportTurn===ownerTurn&&entry.valid())
+              if(outcome==='delivered'&&entry.reportTarget&&entry.reportTurn===ownerTurn&&ok())
                 reportBack={action,text:input.text,source:entry.reportTarget,watch,until:counterMs()+reportLifetimeMs};
               if(valid(card))chat.display?.(watch,card);
             }}catch{}
@@ -414,14 +422,20 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
             if(!ok()||end-counterMs()<PEER_MS)return entry.finish('refused',end-counterMs()<PEER_MS?'expired':'changed');
             // Repeat only the local wakeup, never the payload. The first verified
             // pull consumes the slot, even if its subsequent receipt is lost.
-            const until=counterMs()+PEER_MS;
+            const until=entry.roundEnd=counterMs()+PEER_MS;
             function ring(){
               if(sending!==entry||entry.pulled||counterMs()>=until)return;
               if(!ok())return entry.finish('refused','changed');
               try{bell(target);}catch{}
               knock=setTimeout(ring,1800);
             }
-            timer=setTimeout(abort,PEER_MS);ring();
+            timer=setTimeout(()=>{
+              if(!entry.confirming())return abort();
+              // No more pulls, holds, file reads, wait rounds or wakeups.
+              // A signed confirmation in this interval settles the same card.
+              clearTimeout(knock);
+              timer=setTimeout(abort,Math.max(0,until+CONFIRM_MS-counterMs()));
+            },PEER_MS);ring();
           }
           signal?.addEventListener('abort',abort,{once:true});check();
         });

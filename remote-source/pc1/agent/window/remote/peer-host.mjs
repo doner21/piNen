@@ -5,6 +5,10 @@ import {pinFeature} from './feature-switch.mjs';
 import {exact} from './protocol.mjs';
 import {hear,exchange,verified,fresh} from './peer-ipc.mjs';
 import {draft,profile,proof,outcomes,signature,PEER_MS} from './peer-wire.mjs';
+import {handoffNote} from './peer-file.mjs';
+// This keeps only a previously held PC1 text route's positive receipt alive.
+// It is never a deadline for an offer, hold, delivery or continuation.
+const CONFIRM_MS=1800;
 const same=(a,b)=>a&&a.key===b.key&&a.name===b.name&&a.target===b.target;
 export function peerHost({pc,g,issuer,owner,permitKey,signCng,send,current,inventory}){
   const flag=pinFeature('peers');if(!flag||!current())return;
@@ -17,7 +21,7 @@ export function peerHost({pc,g,issuer,owner,permitKey,signCng,send,current,inven
     const sig=await signCng(await proof(issuer,owner,pc,x));
     if(signature(sig)&&live()&&ok())send({...x,sig});
   }
-  function trim(map){for(const [k,item] of map)if(item.end<=counterMs())map.delete(k);}
+  function trim(map){for(const [k,item] of map)if((item.receiptEnd??item.end)<=counterMs())map.delete(k);}
   async function pull(target){
     trim(inflight);if(!live()||inflight.size>=8)return;
     const reader=await inventory(),source=(await reader.peers()).find(r=>r.target===target);
@@ -37,7 +41,10 @@ export function peerHost({pc,g,issuer,owner,permitKey,signCng,send,current,inven
     if(q.t==='peer-bound'){if(q.host===broker.host)grant=raw;return;}
     if(q.t==='peer-result'){
       const e=inflight.get(q.action);if(!e||e.input.round!==q.round||!outcomes.includes(q.outcome))return;
-      inflight.delete(q.action);await exchange(e.row,raw,e.valid,broker);return;
+      const until=q.outcome==='delivered'?e.receiptEnd??e.end:e.end;
+      const active=()=>e.valid()&&counterMs()<until;
+      if(!active())return;
+      inflight.delete(q.action);await exchange(e.row,raw,active,broker);return;
     }
     if(seen.has(q.nonce)||seen.size>=512)return;
     const end=counterMs()+PEER_MS;seen.set(q.nonce,{end});
@@ -54,14 +61,17 @@ export function peerHost({pc,g,issuer,owner,permitKey,signCng,send,current,inven
     const bot=(source?note.from:note.to).bot;
     const active=()=>ok()&&lease?.end>counterMs()&&lease.rows.some(r=>same(r,bot))&&!!reader.peerSeat(bot);
     if(!active())return answer(null);
-    if(source){
-      const e=inflight.get(note.action);
-      if(!e||!same(e.source,bot)||e.input.pc!==note.to.pc||e.input.bot!==note.to.bot.name||e.input.text!==note.text||counterMs()>=e.end)return answer(null);
-    }
+    const e=source?inflight.get(note.action):undefined;
+    if(source&&(!e||!same(e.source,bot)||e.input.pc!==note.to.pc||e.input.bot!==note.to.bot.name||e.input.text!==note.text))return answer(null);
+    const allowed=()=>active()&&(!source||inflight.get(note.action)===e&&counterMs()<e.end);
     const rows=await reader.peers();
-    if(!active()||rows?.filter(r=>r.name.toLowerCase()===bot.name.toLowerCase()).length!==1||!rows.some(r=>same(r,bot)))return answer(null);
+    if(!allowed()||rows?.filter(r=>r.name.toLowerCase()===bot.name.toLowerCase()).length!==1||!rows.some(r=>same(r,bot)))return answer(null);
     const row=reader.peerSeat(bot);if(!row||chatTarget(row)!==bot.target)return answer(null);
-    const output=await exchange(row,raw,active,broker);return answer(active()?output:null);
+    const output=await exchange(row,raw,allowed,broker);
+    if(!allowed())return answer(null);
+    if(e&&pc==='pc1'&&e.input.pc===pc&&e.input.text!==handoffNote&&exact(output,['active'])&&output.active===true)
+      e.receiptEnd=e.end+CONFIRM_MS;
+    return answer(output);
   }
   const stop=hear(target=>run(()=>pull(target)));
   function run(fn){if(work>=16||closed)return;work++;void fn().catch(()=>{}).finally(()=>work--);}
