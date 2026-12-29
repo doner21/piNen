@@ -204,6 +204,9 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
   const auth={...identity.cfg,permitKey:identity.permitKey},target=chatTarget(row),spent=new Set();
   let closed=false,epoch=0,offer,sending,receipt,teammate,admittedWatch,pendingCopy,broker;
   let ownerTurn,reportBack;
+  // Only an already-held ordinary PC1 text send may wait this long for
+  // its positive receipt. Its original authority to perform work expires.
+  const CONFIRM_MS=1800;
   const recent=new Map();
   // A local presentation cue only, never a wire flag or a new owner turn.
   // A same-seat note may be unrelated: the quoted send allows classification
@@ -230,6 +233,7 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
     if(q.t==='peer-result'){
       const e=sending;
       if(!e?.pulled||e.input.action!==q.action||e.input.round!==q.round||!outcomes.includes(q.outcome))return;
+      if(counterMs()>=e.roundEnd&&!(q.outcome==='delivered'&&e.confirming()))return;
       // Only a signed, explicit pre-offer busy response can extend the wait.
       // A lost result, an attempted hold or an ordinary refusal is terminal.
       if(!e.held&&q.outcome==='refused'&&q.reason==='not-ready'&&capability(q.wait)&&(!e.input.wait||q.wait===e.input.wait))e.wait(q.wait);
@@ -376,7 +380,10 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
         if(sending)return result('refused','turn');
         return new Promise(resolve=>{
           let timer,knock,waiting=false;
-          const entry=sending={input,file,reply,reportTurn:report?ownerTurn:undefined,valid:ok,wait(pin){
+          const entry=sending={input,file,reply,roundEnd:0,reportTurn:report?ownerTurn:undefined,
+            valid:()=>ok()&&counterMs()<entry.roundEnd,
+            confirming:()=>!file&&auth.pc==='pc1'&&input.pc==='pc1'&&entry.pulled&&entry.held&&ok()&&counterMs()<entry.roundEnd+CONFIRM_MS,
+            wait(pin){
             clearTimeout(timer);
             clearTimeout(knock);entry.pulled=false;
             entry.input={...input,wait:pin,round:randomUUID()};
@@ -401,7 +408,7 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
             try{if(current()){
               const card={action,direction:'out',pc:input.pc.toUpperCase(),bot:input.bot,text:input.text,outcome};
               pi.sendMessage(custom(card),{triggerTurn:false});
-              if(outcome==='delivered'&&entry.reportTarget&&entry.reportTurn===ownerTurn&&entry.valid())
+              if(outcome==='delivered'&&entry.reportTarget&&entry.reportTurn===ownerTurn&&ok())
                 reportBack={action,text:input.text,source:entry.reportTarget,watch,until:counterMs()+reportLifetimeMs};
               if(valid(card))chat.display?.(watch,card);
             }}catch{}
@@ -414,14 +421,20 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
             if(!ok()||end-counterMs()<PEER_MS)return entry.finish('refused',end-counterMs()<PEER_MS?'expired':'changed');
             // Repeat only the local wakeup, never the payload. The first verified
             // pull consumes the slot, even if its subsequent receipt is lost.
-            const until=counterMs()+PEER_MS;
+            const until=entry.roundEnd=counterMs()+PEER_MS;
             function ring(){
               if(sending!==entry||entry.pulled||counterMs()>=until)return;
               if(!ok())return entry.finish('refused','changed');
               try{bell(target);}catch{}
               knock=setTimeout(ring,1800);
             }
-            timer=setTimeout(abort,PEER_MS);ring();
+            timer=setTimeout(()=>{
+              if(!entry.confirming())return abort();
+              // No more pulls, holds, file reads, wait rounds or wakeups.
+              // A signed confirmation in this interval settles the same card.
+              clearTimeout(knock);
+              timer=setTimeout(abort,Math.max(0,until+CONFIRM_MS-counterMs()));
+            },PEER_MS);ring();
           }
           signal?.addEventListener('abort',abort,{once:true});check();
         });
