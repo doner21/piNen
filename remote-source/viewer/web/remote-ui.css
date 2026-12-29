@@ -1,0 +1,285 @@
+/* piNen Remote · app.css → phase1.css → remote-ui.css. Opt in on main.main. */
+.pr-remote {
+  --pr-bg: #1c1d1f;
+  --pr-panel: #242528;
+  --pr-raised: #2b2d30;
+  --pr-badge: #36383c;
+  --pr-user: #18263b;
+  --pr-text: #f5ede0;
+  --pr-secondary: #aba59b;
+  --pr-hint: #928c83;
+  --pr-idle: #5e5a54;
+  --pr-waiting: #e6b883;
+  --pr-send: #f7f3ed;
+  --pr-ink: #201e1c;
+  --pr-rule: rgba(245,237,224,.09);
+  --pr-edge: rgba(245,237,224,.16);
+  --pr-sans: 'Be Vietnam Pro', system-ui, 'Segoe UI', Roboto, sans-serif;
+  --pr-serif: 'Playfair Display', Georgia, serif;
+  --pr-target: 44px;
+  --pr-gutter: 20px;
+  --pr-gap: 8px;
+  --pr-radius: 24px;
+  --pr-bottom: max(16px, env(safe-area-inset-bottom, 0px));
+  --pr-top: env(safe-area-inset-top, 0px);
+  --pr-left: env(safe-area-inset-left, 0px);
+  --pr-right: env(safe-area-inset-right, 0px);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--pr-bg);
+  color-scheme: dark;
+  color: var(--pr-text);
+  font: 400 16px/24px var(--pr-sans);
+  -webkit-font-smoothing: antialiased;
+}
+.pr-remote :is(.pr-header, .pr-dock, .pr-feedback, .pr-thread, .pr-scroll),
+.pr-remote :is(.pr-header, .pr-dock, .pr-feedback, .pr-thread, .pr-scroll) * { box-sizing: border-box; }
+.pr-remote [hidden] { display: none !important; }
+.pr-remote .pr-button {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--pr-target);
+  min-height: var(--pr-target);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.pr-remote .pr-round { flex: none; width: var(--pr-target); height: var(--pr-target); border-radius: 50%; }
+.pr-remote .pr-icon { display: block; flex: none; width: 22px; height: 22px; }
+.pr-remote .pr-button:disabled { cursor: default; opacity: .5; }
+.pr-remote .pr-button:active:enabled { opacity: .72; }
+
+/* Header: keep both the live dot and its text; the wordmark yields to actions. */
+.pr-remote .pr-header {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: var(--pr-gap);
+  height: calc(60px + var(--pr-top));
+  padding: var(--pr-top) max(var(--pr-gutter), var(--pr-right)) 0 max(8px, var(--pr-left));
+  border-bottom: 1px solid var(--pr-rule);
+}
+.pr-remote .pr-header .pr-button { color: var(--pr-secondary); }
+.pr-remote .pr-header #bots-toggle { border-radius: 50%; }
+.pr-remote .pr-header .pr-icon { width: 20px; height: 20px; }
+.pr-remote .pr-header .who { min-width: 0; flex: 1; }
+.pr-remote .pr-header h1, .pr-remote [data-pr="notice"] {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pr-remote .pr-header h1 { margin: 0; font: 700 16px/20px var(--pr-sans); letter-spacing: normal; }
+.pr-remote .headline-status {
+  display: flex; align-items: center; gap: 6px; margin-top: 2px;
+  color: var(--pr-secondary); font: 400 13px/18px var(--pr-sans);
+}
+.pr-remote .headline-status .dot {
+  flex: none; width: 6px; height: 6px; border-radius: 50%; border: 0;
+  background: var(--pr-idle); box-shadow: none; animation: none;
+}
+.pr-remote .headline-status .dot:is(.working, .waiting) { background: var(--pr-waiting); }
+.pr-remote .pr-header .phone-mark { display: block; flex: none; font: 400 20px/1 var(--pr-serif); letter-spacing: .005em; }
+.pr-remote .pr-header .phone-mark small {
+  margin-left: 8px; color: var(--pr-hint); font: 400 10px/1 var(--pr-sans); letter-spacing: .01em;
+}
+.pr-remote .pr-header:has(:is([data-pr="reconnect"], .conversation-options):not([hidden])) .phone-mark,
+.pr-remote .pr-header .where, .pr-remote .pr-header .watch-label { display: none; }
+.pr-remote .pr-dock :is(#phone-activity,.turn-activity):not([hidden]) {
+  display:flex;align-items:center;gap:10px;color:var(--pr-waiting);margin:0 8px 10px;padding:0;
+  font:500 14px/22px var(--pr-sans);font-variant-numeric:tabular-nums;opacity:1;
+}
+.turn-activity::before{content:'';width:8px;height:8px;background:currentColor;border-radius:50%}
+@media(prefers-reduced-motion:no-preference){.turn-activity::before{animation:breathe 1.6s ease-in-out infinite}}
+.pr-remote .pr-thread .step-open{color:var(--pr-secondary);padding:0;font:500 14px/21px var(--pr-sans)}
+.pr-remote .pr-thread .step-open.running{color:var(--pr-waiting)}
+.pr-remote .pr-header [data-pr="reconnect"] { font-size: 14px; }
+.pr-remote .conversation-options { position: relative; flex: none; }
+
+/* Existing conversation renderer: #scroll > .col > #thread > .user-turn > .you */
+.pr-remote .pr-scroll { flex: 1; min-height: 0; overflow: auto; }
+.pr-remote .pr-scroll > .col {
+  width: 100%; max-width: 720px; margin: 0 auto;
+  padding: 0 max(var(--pr-gutter), var(--pr-right)) 0 max(var(--pr-gutter), var(--pr-left));
+}
+.pr-remote .pr-thread {
+  display: flex; flex-direction: column; gap: 24px; padding: 24px 0;
+  font: 400 16px/24px var(--pr-sans); overflow-wrap: anywhere; text-wrap: pretty;
+}
+.pr-remote .pr-thread p { margin: 0; }
+.pr-remote .pr-thread .assistant-markdown p + p { margin-top: 12px; }
+.pr-remote .pr-thread .user-turn { display: grid; justify-items: end; gap: 4px; align-self: flex-end; max-width: 88%; }
+.pr-remote .pr-thread .you {
+  max-width: 88%; align-self: flex-end; padding: 12px 16px; white-space: pre-wrap;
+  background: var(--pr-user); border-radius: 18px 18px 6px 18px;
+}
+.pr-remote .pr-thread .user-turn .you { max-width: 100%; }
+.pr-remote .pr-thread .user-receipt { color: var(--pr-secondary); font: 400 13px/18px var(--pr-sans); }
+.pr-remote .pr-sent-file {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
+  color: var(--pr-secondary); font-size: 14px; line-height: 20px;
+}
+.pr-remote .pr-sent-file .pr-icon { width: 18px; height: 18px; }
+
+/* Reserve the actual dock height, safe inset included, outside the scrollport.
+   Anchor its single column at the bottom during questions, not the turns themselves. */
+.pr-remote:has(.pr-question:not([hidden])) .pr-scroll {
+  display: flex; flex-direction: column-reverse; overscroll-behavior-y: contain;
+}
+.pr-remote:has(.pr-question:not([hidden])) .pr-scroll > .col {
+  flex: none; margin-bottom: auto;
+}
+.pr-remote .pr-dock {
+  position: static; flex: none; width: 100%; max-width: 720px; margin: 0 auto;
+  padding: 0 max(12px, var(--pr-right)) var(--pr-bottom) max(12px, var(--pr-left));
+  background: transparent;
+}
+.pr-remote .pr-compose {
+  position: relative; width: 100%; margin: 0; padding: 0;
+  color: var(--pr-text); font: 400 16px/24px var(--pr-sans);
+}
+.pr-remote .pr-box, .pr-remote .pr-question:not([hidden]) {
+  background: var(--pr-panel); color: var(--pr-text); border: 1px solid var(--pr-edge);
+}
+.pr-remote .pr-box { border-radius: var(--pr-radius); padding: 8px; }
+.pr-remote .pr-compose .phone-compose-row {
+  display: grid; grid-template-columns: minmax(0,1fr) var(--pr-target);
+  row-gap: 6px; min-height: var(--pr-target);
+  border: 0; padding: 0; background: transparent; box-shadow: none;
+}
+.pr-remote .phone-compose-row .pr-plus {
+  grid-column: 1; justify-self: start; border-radius: 50%;
+  color: var(--pr-text); background: var(--pr-badge); box-shadow: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.pr-remote .phone-compose-row .pr-plus:focus:not(:focus-visible) { outline: none; }
+.pr-remote .phone-compose-row .pr-plus:enabled:active { opacity: .85; }
+.pr-remote .pr-plus .pr-icon { width: 24px; height: 24px; }
+.pr-remote .phone-compose-row .pr-send { grid-column: 2; }
+.pr-remote .pr-dock .pr-field {
+  display: block; width: 100%; min-width: 0; min-height: var(--pr-target); max-height: 164px;
+  margin: 0; padding: 10px 0; border: 0; border-radius: 8px; appearance: none;
+  background: transparent; color: var(--pr-text); caret-color: currentColor;
+  font: 400 16px/24px var(--pr-sans); resize: none; field-sizing: content;
+  overflow: auto; overflow-wrap: anywhere; overscroll-behavior: contain;
+}
+.pr-remote .pr-dock .pr-field:focus { outline: none; box-shadow: none; }
+.pr-remote .pr-compose .phone-compose-row .pr-field {
+  grid-area: 1 / 1 / 2 / -1; padding: 8px 6px; min-height: 40px; max-height: min(160px, 38dvh);
+  border-radius: 0; -webkit-tap-highlight-color: transparent;
+}
+.pr-remote .pr-dock .pr-field::placeholder { opacity: 1; color: var(--pr-hint); white-space: nowrap; text-overflow: ellipsis; }
+.pr-remote .pr-field:disabled { opacity: .55; }
+.pr-remote :is(#phone-send, .pr-send) { background: var(--pr-send); color: var(--pr-ink); }
+.pr-remote :is(#phone-send, .pr-send):disabled {
+  background: var(--pr-badge); color: var(--pr-hint); opacity: 1; cursor: default;
+}
+.pr-remote .pr-send .stop-glyph, .pr-remote .pr-send[data-action="stop"] .send-glyph { display: none; }
+.pr-remote .pr-send[data-action="stop"] .stop-glyph { display: block; fill: currentColor; }
+.pr-remote :is(#phone-send, .pr-send)[data-action="stop"]:enabled { background: var(--pr-badge); color: var(--pr-text); }
+
+.pr-remote .pr-menu {
+  position: absolute; z-index: 2; bottom: calc(100% + var(--pr-gap)); left: 0;
+  width: min(208px, 100%); max-height: max(66px, calc(100dvh - 100% - var(--pr-bottom) - var(--pr-top) - 16px));
+  overflow-y: auto; overscroll-behavior: contain; padding: 8px; border-radius: 20px;
+  background: var(--pr-raised); border: 1px solid var(--pr-edge);
+  box-shadow: 0 12px 30px #0006, 0 2px 5px #0002;
+}
+.pr-remote .pr-menu .pr-button {
+  width: 100%; min-height: 48px; justify-content: flex-start; padding: 0 12px; gap: 14px; border-radius: 12px;
+}
+.pr-remote .pr-menu .pr-icon, .pr-remote .pr-chip > .pr-icon { width: 20px; height: 20px; }
+.pr-remote .pr-chip {
+  display: flex; align-items: center; gap: 10px; height: 48px; width: fit-content; max-width: calc(100% - 8px);
+  margin: 4px 4px 2px; padding-left: 14px; background: var(--pr-raised); border-radius: 14px;
+  font-size: 14px; line-height: 20px;
+}
+.pr-remote .pr-chip [data-pr="filename"] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-remote .pr-chip small { color: var(--pr-secondary); font-size: 13px; white-space: nowrap; }
+.pr-remote .pr-chip .pr-button { margin-left: -6px; color: var(--pr-secondary); }
+.pr-remote .pr-chip .pr-button .pr-icon { width: 18px; height: 18px; }
+.pr-remote .pr-chip img { flex: none; width: 36px; height: 36px; margin-left: -8px; border-radius: 9px; object-fit: cover; }
+
+/* Question: native buttons stay direct children of the existing options group. */
+.pr-remote .pr-question:not([hidden]) {
+  display: block; width: 100%; padding: 8px 20px 14px; margin: 0; border-radius: 28px;
+  max-height: 70vh;
+  max-height: min(70dvh, max(96px, calc(100dvh - var(--pr-top) - var(--pr-bottom) - 104px)));
+  overflow-y: auto; overscroll-behavior: contain; overflow-wrap: anywhere; scroll-padding-block: 8px;
+}
+.pr-remote .pr-pager {
+  display: flex; align-items: center; margin: 0 -12px; color: var(--pr-secondary);
+  font-size: 15px; line-height: 20px; font-variant-numeric: tabular-nums;
+}
+.pr-remote .pr-pager .pr-button:disabled { opacity: .36; }
+.pr-remote [data-pr="question-close"] { margin-left: auto; }
+.pr-remote [data-pr="question-close"] .pr-icon { width: 24px; height: 24px; }
+.pr-remote .pr-question h2 {
+  margin: 6px 0 10px; font: 700 18px/25px var(--pr-sans); letter-spacing: -.01em; text-wrap: pretty;
+}
+.pr-remote :is(#question-options, .pr-options) { display: block; margin: 0; }
+.pr-remote :is(#question-options, .pr-options) .pr-option {
+  display: flex; width: 100%; align-items: center; justify-content: flex-start; gap: 12px;
+  padding: 13px 0; border: 0; border-bottom: 1px solid var(--pr-rule); border-radius: 0;
+  background: none; color: var(--pr-text); font: 400 16px/22px var(--pr-sans);
+}
+.pr-remote .pr-badge {
+  display: grid; place-items: center; flex: none; min-width: 28px; height: 28px; padding: 0 3px;
+  border-radius: 8px; background: var(--pr-badge); color: var(--pr-secondary); font-size: 15px;
+}
+.pr-remote .pr-option .pr-copy { min-width: 0; overflow-wrap: anywhere; }
+.pr-remote .pr-option small { display: block; margin-top: 3px; color: var(--pr-secondary); font: 400 14px/20px var(--pr-sans); }
+.pr-remote .pr-option small:empty { display: none; }
+.pr-remote .pr-option[aria-pressed="true"] .pr-badge,
+.pr-remote .pr-other[aria-expanded="true"] .pr-badge { background: var(--pr-send); color: var(--pr-ink); }
+.pr-remote .pr-option[aria-pressed="true"]::after {
+  content: ''; flex: none; width: 6px; height: 12px; margin: 0 6px 4px auto;
+  border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+.pr-remote [data-mode="multi"] .pr-badge { box-shadow: inset 0 0 0 1px var(--pr-edge); }
+.pr-remote :is(#question-options, .pr-options) .pr-option:disabled { opacity: .5; }
+.pr-remote :is(#question-options, .pr-options) .pr-option[aria-pressed="true"]:disabled { opacity: 1; }
+.pr-remote .pr-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-top: 12px; }
+.pr-remote .pr-other { color: var(--pr-secondary); flex: 1 1 150px; font-size: 15px; justify-content: flex-start; gap: 12px; }
+.pr-remote .pr-other .pr-icon { width: 17px; height: 17px; }
+.pr-remote .pr-pill { padding: 0 19px; background: var(--pr-badge); border-radius: var(--pr-radius); font-size: 15px; font-weight: 700; }
+.pr-remote .pr-actions .pr-pill { margin-left: auto; }
+.pr-remote .pr-reply {
+  display: grid; grid-template-columns: minmax(0,1fr) 44px; gap: 8px; align-items: end;
+  margin-top: 12px; padding: 4px 4px 4px 14px; border: 1px solid var(--pr-edge);
+  background: var(--pr-raised); border-radius: var(--pr-radius);
+}
+
+/* Keep the live region mounted; the builder clears its text after the fade. */
+.pr-remote :is(#phone-status, #question-status, #delete-result, #newbot-status, .pr-feedback) {
+  margin: 0; padding: 0; color: var(--pr-secondary); font: 400 13px/18px var(--pr-sans);
+  overflow-wrap: anywhere; transition: opacity .18s ease;
+}
+.pr-remote .pr-feedback:empty { display: none; }
+.pr-remote .pr-dock .pr-feedback:not(:empty) { margin: 8px 12px 0; }
+.pr-remote .pr-question .pr-feedback:not(:empty) { margin: 8px 0 0; }
+.pr-remote .pr-feedback[data-state="issue"] { color: var(--pr-waiting); }
+.pr-remote .pr-feedback[data-state="leaving"]:not(:focus-within) { opacity: 0; }
+.pr-remote .pr-feedback .pr-button { display: inline-flex; padding: 0 6px; color: var(--pr-text); }
+.pr-remote .pr-feedback .pr-button::before { content: '·'; margin-right: 6px; }
+.pr-remote button:is(.pr-button, #question-options button, #phone-send, .phone-picker button):focus-visible {
+  outline: 2px solid var(--pr-text); outline-offset: 2px;
+}
+.pr-remote .phone-picker button:focus-visible { outline-offset: -2px; }
+@media (hover: hover) {
+  .pr-remote :is(.pr-menu .pr-button, .pr-pager .pr-button):enabled:hover { background: var(--pr-badge); }
+  .pr-remote .pr-option:enabled:hover .pr-badge { box-shadow: inset 0 0 0 1px var(--pr-secondary); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pr-remote :is(.pr-header, .pr-dock, .pr-feedback, .pr-scroll),
+  .pr-remote :is(.pr-header, .pr-dock, .pr-feedback, .pr-scroll) * {
+    transition: none !important; animation: none !important; scroll-behavior: auto !important;
+  }
+}

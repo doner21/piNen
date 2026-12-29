@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>piNen Remote · component templates</title></head>
+<body>
+<!-- Mount one instance per ID in main.main.pr-remote. Keep existing dialogs.
+     Templates are alternatives; update the mounted controls in place. Insert data as text. -->
+
+<!-- click bots / reconnect / options / delete: retain main.mjs handlers. Reflect activity
+     in notice and dot (idle / working / waiting / offline); keep PC details in Bots. -->
+<template id="pr-header">
+  <header class="top pr-header">
+    <button type="button" class="pr-button pr-round" id="bots-toggle" data-pr="bots" aria-label="Bots menu" aria-haspopup="dialog" aria-controls="bots-menu"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#bots"/></svg></button>
+    <div class="grow who">
+      <h1 id="header-bot" data-pr="bot-name">Contact bot</h1>
+      <div class="headline-status">
+        <span id="dot" class="dot idle" aria-hidden="true"></span>
+        <span id="notice" data-pr="notice" role="status" aria-atomic="true">Idle</span>
+        <span class="where" id="header-pc" hidden></span>
+      </div>
+    </div>
+    <button type="button" class="pr-button" id="reconnect" data-pr="reconnect" hidden>Reconnect</button>
+    <span class="mark phone-mark">piNen<small>remote</small></span>
+    <span class="watch-label" id="watch-label" hidden></span>
+    <div class="conversation-options" id="conversation-options" hidden>
+      <button type="button" class="pr-button pr-round" id="options-toggle" data-pr="options" aria-label="Conversation options" aria-controls="options-panel" aria-expanded="false">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.55"/><circle cx="12" cy="12" r="1.55"/><circle cx="12" cy="19" r="1.55"/></svg>
+      </button>
+      <div id="options-panel" hidden>
+        <button class="pr-button" id="delete-conversation" type="button" data-pr="delete" aria-haspopup="dialog">
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 7h15M9 7V4h6v3m2.5 0-1 13h-9l-1-13M10 10v6m4-6v6"/></svg>Delete conversation…
+        </button>
+      </div>
+    </div>
+  </header>
+</template>
+
+<template id="pr-conversation">
+  <div id="scroll" class="scroll top-align pr-scroll">
+    <div class="col">
+      <div id="thread" class="thread pr-thread" data-pr="thread" aria-live="polite" aria-label="Conversation"></div>
+    </div>
+  </div>
+</template>
+
+<!-- Prepend inside .user-turn > .you only for a delivered file. Use .user-receipt only while pending or uncertain. -->
+<template id="pr-sent-file">
+  <span class="pr-sent-file"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#document-chip"/></svg><bdi data-pr="filename">class-notes.txt</bdi></span>
+</template>
+
+<template id="pr-dock">
+  <footer class="watch-footer pr-dock" data-pr="dock">
+    <div id="delete-result" class="pr-feedback" role="status"></div>
+    <!-- Show one: composer, question, resume. Hide rather than discard the draft. -->
+  </footer>
+</template>
+
+<!-- One .pr-box: optional chip above the full-width draft, then Attach and Send.
+     phone-compose.mjs: prevent submit. input draft: grow 1–6 rows (retain rows fallback),
+     update Send; / opens commands instead of attachments. pointerdown send captures Stop;
+     click send sends / queues / stops per data-action. Working + empty + Stop allowed:
+     set data-action="stop", aria-label="Stop", enable, placeholder="Queue a message".
+     With text or a ready chip restore the arrow. click attach: toggle aria-expanded and
+     menu.hidden. Focus first enabled row. Outside pointerdown, Escape, Back or + closes;
+     return focus on keyboard dismiss. click attach-* opens matching pick-* synchronously.
+     cancel preserves draft. change: check content locally, replace one chip only on success,
+     reset input. For images show thumbnail instead of document. click remove clears chip
+     and focuses attach. Upload only on Send; set file-meta to Uploading…, disable attach,
+     remove and send. Clear only on confirmed delivery. -->
+<template id="pr-composer-rest">
+  <form id="phone-compose" class="col phone-compose pr-compose" data-pr="composer" autocomplete="off">
+    <div id="phone-activity" hidden></div>
+    <div id="phone-picker" class="phone-picker" role="group" aria-label="Phone commands" hidden></div>
+    <div class="pr-menu" id="pr-attach-menu" data-pr="menu" role="group" aria-label="Attach a file" hidden>
+      <button class="pr-button" type="button" data-pr="attach-camera"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#camera"/></svg>Camera</button>
+      <button class="pr-button" type="button" data-pr="attach-photos"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#photo"/></svg>Photos</button>
+      <button class="pr-button" type="button" data-pr="attach-files"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#file"/></svg>Files</button>
+    </div>
+    <input type="file" data-pr="pick-camera" accept="image/*" capture="environment" hidden>
+    <input type="file" data-pr="pick-photos" accept="image/*" hidden>
+    <input type="file" data-pr="pick-files" hidden>
+    <div class="pr-box">
+      <div class="pr-chip" data-pr="chip" hidden>
+        <svg class="pr-icon" aria-hidden="true"><use href="icons.svg#document-chip"/></svg>
+        <img data-pr="thumbnail" alt="" hidden>
+        <bdi data-pr="filename"></bdi>
+        <small data-pr="file-meta" role="status"></small>
+        <button class="pr-button pr-round" type="button" data-pr="remove" aria-label="Remove attachment"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#close"/></svg></button>
+      </div>
+      <div class="phone-compose-row">
+        <textarea class="pr-field" id="phone-text" data-pr="draft" rows="1" maxlength="1536" aria-label="Message Contact bot" placeholder="Message Contact bot…"></textarea>
+        <button class="pr-button pr-round pr-plus" type="button" data-pr="attach" aria-label="Attach" aria-controls="pr-attach-menu" aria-expanded="false"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#plus"/></svg></button>
+        <button class="pr-button pr-round pr-send" id="phone-send" type="button" data-pr="send" aria-label="Send message" data-action="send" disabled>
+          <svg class="pr-icon send-glyph" aria-hidden="true"><use href="icons.svg#send"/></svg>
+          <svg class="pr-icon stop-glyph" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        </button>
+      </div>
+    </div>
+    <div id="phone-status" class="pr-feedback" data-pr="status" role="status" aria-atomic="true"></div>
+  </form>
+</template>
+
+<template id="pr-composer-open">
+  <form id="phone-compose" class="col phone-compose pr-compose" data-pr="composer" autocomplete="off">
+    <div id="phone-activity" hidden></div>
+    <div id="phone-picker" class="phone-picker" role="group" aria-label="Phone commands" hidden></div>
+    <div class="pr-menu" id="pr-attach-menu" data-pr="menu" role="group" aria-label="Attach a file">
+      <button class="pr-button" type="button" data-pr="attach-camera"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#camera"/></svg>Camera</button>
+      <button class="pr-button" type="button" data-pr="attach-photos"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#photo"/></svg>Photos</button>
+      <button class="pr-button" type="button" data-pr="attach-files"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#file"/></svg>Files</button>
+    </div>
+    <input type="file" data-pr="pick-camera" accept="image/*" capture="environment" hidden>
+    <input type="file" data-pr="pick-photos" accept="image/*" hidden>
+    <input type="file" data-pr="pick-files" hidden>
+    <div class="pr-box">
+      <div class="pr-chip" data-pr="chip" hidden>
+        <svg class="pr-icon" aria-hidden="true"><use href="icons.svg#document-chip"/></svg>
+        <img data-pr="thumbnail" alt="" hidden>
+        <bdi data-pr="filename"></bdi>
+        <small data-pr="file-meta" role="status"></small>
+        <button class="pr-button pr-round" type="button" data-pr="remove" aria-label="Remove attachment"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#close"/></svg></button>
+      </div>
+      <div class="phone-compose-row">
+        <textarea class="pr-field" id="phone-text" data-pr="draft" rows="1" maxlength="1536" aria-label="Message Contact bot" placeholder="Message Contact bot…"></textarea>
+        <button class="pr-button pr-round pr-plus" type="button" data-pr="attach" aria-label="Attach" aria-controls="pr-attach-menu" aria-expanded="true"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#plus"/></svg></button>
+        <button class="pr-button pr-round pr-send" id="phone-send" type="button" data-pr="send" aria-label="Send message" data-action="send" disabled>
+          <svg class="pr-icon send-glyph" aria-hidden="true"><use href="icons.svg#send"/></svg>
+          <svg class="pr-icon stop-glyph" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        </button>
+      </div>
+    </div>
+    <div id="phone-status" class="pr-feedback" data-pr="status" role="status" aria-atomic="true"></div>
+  </form>
+</template>
+
+<template id="pr-composer-attached">
+  <form id="phone-compose" class="col phone-compose pr-compose" data-pr="composer" autocomplete="off">
+    <div id="phone-activity" hidden></div>
+    <div id="phone-picker" class="phone-picker" role="group" aria-label="Phone commands" hidden></div>
+    <div class="pr-menu" id="pr-attach-menu" data-pr="menu" role="group" aria-label="Attach a file" hidden>
+      <button class="pr-button" type="button" data-pr="attach-camera"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#camera"/></svg>Camera</button>
+      <button class="pr-button" type="button" data-pr="attach-photos"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#photo"/></svg>Photos</button>
+      <button class="pr-button" type="button" data-pr="attach-files"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#file"/></svg>Files</button>
+    </div>
+    <input type="file" data-pr="pick-camera" accept="image/*" capture="environment" hidden>
+    <input type="file" data-pr="pick-photos" accept="image/*" hidden>
+    <input type="file" data-pr="pick-files" hidden>
+    <div class="pr-box">
+      <div class="pr-chip" data-pr="chip">
+        <svg class="pr-icon" aria-hidden="true"><use href="icons.svg#document-chip"/></svg>
+        <img data-pr="thumbnail" alt="" hidden>
+        <bdi data-pr="filename">class-notes.txt</bdi>
+        <small data-pr="file-meta" role="status">1.2 KB</small>
+        <button class="pr-button pr-round" type="button" data-pr="remove" aria-label="Remove class-notes.txt"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#close"/></svg></button>
+      </div>
+      <div class="phone-compose-row">
+        <textarea class="pr-field" id="phone-text" data-pr="draft" rows="1" maxlength="1536" aria-label="Message Contact bot" placeholder="Message Contact bot…">Use these for Saturday.</textarea>
+        <button class="pr-button pr-round pr-plus" type="button" data-pr="attach" aria-label="Attach" aria-controls="pr-attach-menu" aria-expanded="false"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#plus"/></svg></button>
+        <button class="pr-button pr-round pr-send" id="phone-send" type="button" data-pr="send" aria-label="Send message" data-action="send">
+          <svg class="pr-icon send-glyph" aria-hidden="true"><use href="icons.svg#send"/></svg>
+          <svg class="pr-icon stop-glyph" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        </button>
+      </div>
+    </div>
+    <div id="phone-status" class="pr-feedback" data-pr="status" role="status" aria-atomic="true"></div>
+  </form>
+</template>
+
+<!-- phone-question.mjs: clone pr-option N times into #question-options. data-index is zero-based;
+     number is one-based. Omit small for no description. click option: in single mode mark pressed,
+     lock controls, announce pending, advance on confirmation only. In multi mode toggle aria-pressed;
+     click confirm commits the set once. Disable confirm until selection is valid.
+     click previous / next: browse only, preserve choices, disable end arrows and update page.
+     For one question omit arrows and count. click question-close collapses without skipping.
+     click other toggles expanded and reply.hidden; focus answer. input answer enables answer-send;
+     click answer-send submits the custom answer. click skip passes only this question.
+     Completion / expiry restores the draft. Only render supported actions. -->
+<template id="pr-option">
+  <button type="button" class="pr-button pr-option" data-pr="option" data-index="0" aria-pressed="false">
+    <span class="pr-badge" data-pr="number" aria-hidden="true">1</span>
+    <span class="pr-copy"><span data-pr="label">Shared weight</span><small data-pr="description">Lean gently into each other’s palms.</small></span>
+  </button>
+</template>
+
+<template id="pr-question-single">
+  <section id="question-card" class="col question-card pr-question" data-pr="question" data-mode="single" aria-labelledby="question-title">
+    <div class="pr-pager">
+      <button type="button" class="pr-button pr-round" data-pr="previous" aria-label="Previous question" disabled><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#chevron-left"/></svg></button>
+      <span data-pr="page" aria-live="polite">1 of 3</span>
+      <button type="button" class="pr-button pr-round" data-pr="next" aria-label="Next question"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#chevron-right"/></svg></button>
+      <button type="button" class="pr-button pr-round" data-pr="question-close" aria-label="Collapse questions"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#close"/></svg></button>
+    </div>
+    <h2 id="question-title" data-pr="prompt" tabindex="-1">What would you like the pairs to explore this time?</h2>
+    <div id="question-options" class="pr-options" role="group" aria-labelledby="question-title">
+      <button type="button" class="pr-button pr-option" data-pr="option" data-index="0" aria-pressed="false">
+        <span class="pr-badge" data-pr="number" aria-hidden="true">1</span>
+        <span class="pr-copy"><span data-pr="label">Shared weight</span><small data-pr="description">Lean gently into each other’s palms.</small></span>
+      </button>
+      <button type="button" class="pr-button pr-option" data-pr="option" data-index="1" aria-pressed="false">
+        <span class="pr-badge" data-pr="number" aria-hidden="true">2</span>
+        <span class="pr-copy"><span data-pr="label">Changing roles</span><small data-pr="description">Trade the lead without a signal.</small></span>
+      </button>
+      <button type="button" class="pr-button pr-option" data-pr="option" data-index="2" aria-pressed="false">
+        <span class="pr-badge" data-pr="number" aria-hidden="true">3</span>
+        <span class="pr-copy"><span data-pr="label">Moving apart</span><small data-pr="description">Keep the duet going without touch.</small></span>
+      </button>
+    </div>
+    <div class="pr-actions">
+      <button class="pr-button pr-other" type="button" data-pr="other" aria-expanded="false" aria-controls="pr-reply"><span class="pr-badge"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#pencil"/></svg></span>Something else</button>
+      <button class="pr-button pr-pill" type="button" data-pr="skip">Skip</button>
+    </div>
+    <div class="pr-reply" id="pr-reply" data-pr="reply" hidden>
+      <textarea class="pr-field" rows="1" data-pr="answer" aria-label="Your answer" placeholder="Your answer…"></textarea>
+      <button class="pr-button pr-round pr-send" type="button" data-pr="answer-send" aria-label="Send answer" disabled><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#send"/></svg></button>
+    </div>
+    <p id="question-status" class="pr-feedback" data-pr="status" role="status" aria-atomic="true" tabindex="-1"></p>
+  </section>
+</template>
+
+<template id="pr-question-multi">
+  <section id="question-card" class="col question-card pr-question" data-pr="question" data-mode="multi" aria-labelledby="question-title">
+    <div class="pr-pager">
+      <button type="button" class="pr-button pr-round" data-pr="question-close" aria-label="Collapse questions"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#close"/></svg></button>
+    </div>
+    <h2 id="question-title" data-pr="prompt" tabindex="-1">What should the pairs explore? Choose all that apply.</h2>
+    <div id="question-options" class="pr-options" role="group" aria-labelledby="question-title">
+      <button type="button" class="pr-button pr-option" data-pr="option" data-index="0" aria-pressed="true">
+        <span class="pr-badge" data-pr="number" aria-hidden="true">1</span>
+        <span class="pr-copy"><span data-pr="label">Shared weight</span><small data-pr="description">Lean gently into each other’s palms.</small></span>
+      </button>
+      <button type="button" class="pr-button pr-option" data-pr="option" data-index="1" aria-pressed="false">
+        <span class="pr-badge" data-pr="number" aria-hidden="true">2</span>
+        <span class="pr-copy"><span data-pr="label">Changing roles</span><small data-pr="description">Trade the lead without a signal.</small></span>
+      </button>
+      <button type="button" class="pr-button pr-option" data-pr="option" data-index="2" aria-pressed="true">
+        <span class="pr-badge" data-pr="number" aria-hidden="true">3</span>
+        <span class="pr-copy"><span data-pr="label">Moving apart</span><small data-pr="description">Keep the duet going without touch.</small></span>
+      </button>
+    </div>
+    <div class="pr-actions">
+      <button class="pr-button pr-other" type="button" data-pr="other" aria-expanded="false" aria-controls="pr-reply"><span class="pr-badge"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#pencil"/></svg></span>Something else</button>
+      <button class="pr-button pr-pill" type="button" data-pr="skip">Skip</button>
+      <button type="button" class="pr-button pr-round pr-send" data-pr="confirm" aria-label="Send selected answers"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#send"/></svg></button>
+    </div>
+    <div class="pr-reply" id="pr-reply" data-pr="reply" hidden>
+      <textarea class="pr-field" rows="1" data-pr="answer" aria-label="Your answer" placeholder="Your answer…"></textarea>
+      <button class="pr-button pr-round pr-send" type="button" data-pr="answer-send" aria-label="Send answer" disabled><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#send"/></svg></button>
+    </div>
+    <p id="question-status" class="pr-feedback" data-pr="status" role="status" aria-atomic="true" tabindex="-1"></p>
+  </section>
+</template>
+
+<template id="pr-question-other">
+  <section id="question-card" class="col question-card pr-question" data-pr="question" data-mode="single" aria-labelledby="question-title">
+    <div class="pr-pager">
+      <button type="button" class="pr-button pr-round" data-pr="previous" aria-label="Previous question" disabled><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#chevron-left"/></svg></button>
+      <span data-pr="page" aria-live="polite">1 of 3</span>
+      <button type="button" class="pr-button pr-round" data-pr="next" aria-label="Next question"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#chevron-right"/></svg></button>
+      <button type="button" class="pr-button pr-round" data-pr="question-close" aria-label="Collapse questions"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#close"/></svg></button>
+    </div>
+    <h2 id="question-title" data-pr="prompt" tabindex="-1">What would you like the pairs to explore this time?</h2>
+    <div id="question-options" class="pr-options" role="group" aria-labelledby="question-title">
+      <button type="button" class="pr-button pr-option" data-pr="option" data-index="0" aria-pressed="false">
+        <span class="pr-badge" data-pr="number" aria-hidden="true">1</span>
+        <span class="pr-copy"><span data-pr="label">Shared weight</span><small data-pr="description">Lean gently into each other’s palms.</small></span>
+      </button>
+      <button type="button" class="pr-button pr-option" data-pr="option" data-index="1" aria-pressed="false">
+        <span class="pr-badge" data-pr="number" aria-hidden="true">2</span>
+        <span class="pr-copy"><span data-pr="label">Changing roles</span><small data-pr="description">Trade the lead without a signal.</small></span>
+      </button>
+      <button type="button" class="pr-button pr-option" data-pr="option" data-index="2" aria-pressed="false">
+        <span class="pr-badge" data-pr="number" aria-hidden="true">3</span>
+        <span class="pr-copy"><span data-pr="label">Moving apart</span><small data-pr="description">Keep the duet going without touch.</small></span>
+      </button>
+    </div>
+    <div class="pr-actions">
+      <button class="pr-button pr-other" type="button" data-pr="other" aria-expanded="true" aria-controls="pr-reply"><span class="pr-badge"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#pencil"/></svg></span>Something else</button>
+      <button class="pr-button pr-pill" type="button" data-pr="skip">Skip</button>
+    </div>
+    <div class="pr-reply" id="pr-reply" data-pr="reply">
+      <textarea class="pr-field" rows="1" data-pr="answer" aria-label="Your answer" placeholder="Your answer…">Follow each other’s breath.</textarea>
+      <button class="pr-button pr-round pr-send" type="button" data-pr="answer-send" aria-label="Send answer"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#send"/></svg></button>
+    </div>
+    <p id="question-status" class="pr-feedback" data-pr="status" role="status" aria-atomic="true" tabindex="-1"></p>
+  </section>
+</template>
+
+<!-- click resume: restore the same question and focus its heading. -->
+<template id="pr-resume">
+  <button type="button" class="pr-button pr-pill" data-pr="resume">Resume question</button>
+</template>
+
+<!-- In Bots replace starting with ready only if not already open. click open: switch bot.
+     After 4s set data-state="leaving", clear after fade (immediate for reduced motion);
+     defer while focused. Issues persist. click retry only after a definite failure.
+     For uncertainty remove Retry and say “Delivery unconfirmed. Check the PC.” No auto-resend. -->
+<template id="pr-status-starting">
+  <div class="pr-feedback" data-pr="status" data-state="starting" role="status" aria-atomic="true">Starting Contact bot…</div>
+</template>
+<template id="pr-status-ready">
+  <div class="pr-feedback" data-pr="status" data-state="ready" role="status" aria-atomic="true">Contact bot ready<button type="button" class="pr-button" data-pr="open">Open</button></div>
+</template>
+<template id="pr-status-issue">
+  <div class="pr-feedback" data-pr="status" data-state="issue" role="status" aria-atomic="true">Not delivered.<button type="button" class="pr-button" data-pr="retry">Retry</button></div>
+</template>
+</body>
+</html>
