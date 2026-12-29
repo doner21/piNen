@@ -99,7 +99,42 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(!lines.length)return;
     historyText.delete(s.target);
     if(historyText.size>=64)historyText.delete(historyText.keys().next().value);
-    historyText.set(s.target,{lines,earlier:s.earlier||lines.length<s.lines.length});
+    historyText.set(s.target,{lines,earlier:s.earlier||lines.length<s.lines.length,first:s.lines.length-lines.length,stamp:{}});
+  }
+  // Park ordinals/offsets only, never more text. Outside the cache, the
+  // old snapshot is a local equality marker, not a cursor or grant.
+  function parkReading(s){
+    if(s.ready)return readingPosition(s,historyText.get(s.target),0,s.known);
+  }
+  function readingPosition(s,saved,first=0,snapshot){
+    if(scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop<56)return;
+    const top=scroll.getBoundingClientRect().top;
+    const rows=s.rows.filter(r=>r.item);
+    const row=rows.findIndex(r=>r.node.getBoundingClientRect().bottom>top);
+    if(row<0||row>=s.lines.length)return;
+    const index=first+row,y=rows[row].node.getBoundingClientRect().top-top;
+    if(saved&&index>=saved.first&&index<saved.first+saved.lines.length)return {index,stamp:saved.stamp,y};
+    if(opaque(snapshot)&&snapshot!==newest)return {index,snapshot,y};
+  }
+  function readingValid(s,saved){
+    return !!saved&&s.restore?.reading?.stamp===saved.stamp&&s.restore.until>performance.now();
+  }
+  function restoreReading(s,p,saved,lines,preview=false,snapshot){
+    if(!p)return false;
+    if(p.snapshot?preview||snapshot!==p.snapshot||!lines?.[p.index]:!saved||saved.stamp!==p.stamp)return false;
+    const index=preview?p.index-saved.first:p.index;
+    if(!preview&&!p.snapshot){
+      // Restore an unchanged position when the snapshot is unchanged or
+      // gains a suffix. Never guess from an equal line elsewhere.
+      for(let i=saved.first;i<=index;i++){
+        const prior=saved.lines[i-saved.first],fresh=lines?.[i];
+        if(!fresh||prior?.role!==fresh.role||prior?.text!==fresh.text)return false;
+      }
+    }
+    const row=s.rows.filter(r=>r.item)[index]?.node;
+    if(!row)return false;
+    scroll.scrollTop+=row.getBoundingClientRect().top-scroll.getBoundingClientRect().top-p.y;
+    return true;
   }
   function socket(query=''){
     const url=new URL('/newbot/window-live'+query,location.href);url.protocol=location.protocol==='https:'?'wss:':'ws:';
@@ -161,6 +196,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(saved&&listLive()&&lookup(s.target)){
         s.textOnly=s.previewing=true;log.inert=true;
         render(s,saved.lines,saved.earlier);
+        if(restoreReading(s,s.restore?.reading,saved,saved.lines,true))s.resumedTop=scroll.scrollTop;
       }
       return;
     }
@@ -422,7 +458,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     // An in-flight write is only ever restored as a status check.
     parked=s.restore??{target:s.target,text:picker||s.posting&&!s.sending?'':draft.value,queue:s.queue,
       echo:[...s.echo,...(s.sending?[{...s.sending,check:true}]:[])].slice(-16),
-      notice:s.posting?unknown:s.notice,until:performance.now()+120000};
+      notice:s.posting?unknown:s.notice,reading:parkReading(s),until:performance.now()+120000};
     if(receiving())parked.download={g:s.lane.g,mode:s.mode,tab:s.tab};
     current=undefined;disconnect(s);question?.reset();
     clearTimeout(s.poll);clearTimeout(s.expiry);s.request?.abort();
@@ -854,9 +890,17 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
             clearTimeout(warning);s.waiting=false;s.loadingHistory=true;s.failures=0;
             earlier.textContent='Loading earlier messages…';log.inert=true;
             state.textContent=states[x.state];dot.className=`dot ${x.state}`;
-            // Never expose attachment controls or grant state from this view.
-            render(s,suffix.map(({role,text})=>({role,text})),true);
-            anchor?.(false);
+            // A newest-first suffix may omit the row being read. Leave the
+            // already authorized inert text preview in place until the join.
+            if(!(s.textOnly&&s.resumedTop!==undefined&&readingValid(s,historyText.get(s.target)))){
+              s.resumedTop=undefined;
+              // Never expose attachment controls or grant state from this view.
+              const moved=s.suffixTop!==undefined&&Math.abs(scroll.scrollTop-s.suffixTop)>1;
+              render(s,suffix.map(({role,text})=>({role,text})),true);
+              anchor?.(false);
+              if(s.restore?.reading?.snapshot&&!moved&&s.suffixTop!==null)s.suffixTop=scroll.scrollTop;
+              else s.suffixTop=null;
+            }
           }else if(!s.ready)waiting(s);
           else if(x.state==='working'){
             // Signed activity is useful before the final page. Never
@@ -876,9 +920,24 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
           return;
         }
         s.failures=0;if(s.link)s.link.conflicts=0;
-        const anchor=readingAnchor(s);
+        const resumed=s.textOnly&&s.resumedTop!==undefined;
+        const outside=s.restore?.reading?.snapshot?s.restore.reading:undefined;
+        const moved=outside&&(s.suffixTop===null||s.suffixTop!==undefined&&Math.abs(scroll.scrollTop-s.suffixTop)>1);
+        const anchor=resumed||outside&&!moved?undefined:readingAnchor(s);
+        // Do not send the parked identity back as `known`. Only a newly
+        // authorized complete read can confirm the out-of-cache ordinal.
+        const full=outside&&!moved&&!s.ready&&lines&&!Object.hasOwn(x,'drop')&&
+          performance.now()<Math.min(s.restore.until,deadline)?x.snapshot:undefined;
+        s.suffixTop=undefined;
         s.failedHistory=s.loadingHistory=false;earlier.textContent='';
         const preserve=s.previewing&&s.key&&scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop>=56?scroll.scrollTop:null;
+        const saved=historyText.get(s.target);
+        // Read the current viewport before rendering the joined history.
+        // A deliberate move (including to the bottom) beats the parked row.
+        let reading;
+        if(readingValid(s,saved))reading=resumed&&Math.abs(scroll.scrollTop-s.resumedTop)>1?
+          readingPosition(s,saved,saved.first):s.restore.reading;
+        s.resumedTop=undefined;
         s.moving=null;s.textOnly=s.previewing=false;log.inert=false;forget(s.target);historyText.delete(s.target);
         clearTimeout(warning);s.waiting=false;
         s.readAt=performance.now();s.readMs=s.readAt-start;
@@ -906,7 +965,11 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         if(lines&&JSON.stringify(lines)!==JSON.stringify(s.lines))s.echo=s.echo.filter(item=>item.status||item.check);
         render(s,lines,x.earlier);
         retainText(s);
-        if(!anchor&&preserve!==null)scroll.scrollTop=preserve;
+        if(outside&&!moved){
+          if(!restoreReading(s,outside,null,s.lines,false,full))scroll.scrollTop=scroll.scrollHeight;
+        }else if(resumed||reading&&!anchor){
+          if(!restoreReading(s,reading,saved,s.lines))scroll.scrollTop=scroll.scrollHeight;
+        }else if(!anchor&&preserve!==null)scroll.scrollTop=preserve;
         showQuestion(s,prompt);s.ready=true;restorePick();anchor?.(joined);
   }
   send.addEventListener('click',()=>{
