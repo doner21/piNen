@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content,viewport-fit=cover">
+  <meta name="pinen-view-version" content="">
+  <meta name="pinen-bot-index" content="">
+  <meta name="pinen-load-windows" content="">
+  <meta name="pinen-notifications" content="">
+  <meta name="pinen-text-attachments" content="">
+  <meta name="pinen-photo-uploads" content="">
+  <title>piNen remote · Conversation</title>
+  <script type="module" async fetchpriority="high" src="/remote-templates.mjs"></script>
+  <link rel="stylesheet" href="/assets/app.css"><link rel="stylesheet" href="/phase1.css"><link rel="stylesheet" href="/remote-ui.css"><link rel="stylesheet" href="/remote-ui-2.css">
+  <link rel="stylesheet" href="/bots-home.css">
+  <link rel="modulepreload" href="/main.mjs">
+  <link rel="modulepreload" href="/display.mjs">
+  <link rel="modulepreload" href="/bots-home.mjs">
+  <link rel="modulepreload" href="/bots-wire.mjs">
+  <link rel="modulepreload" href="/window-chat.mjs">
+  <link rel="modulepreload" href="/newbot.mjs">
+  <link rel="modulepreload" href="/newbot-wire.mjs">
+  <link rel="modulepreload" href="/icon-tints.mjs">
+  <link rel="modulepreload" href="/media-ui.mjs">
+  <link rel="modulepreload" href="/media-cards.mjs">
+  <link rel="modulepreload" href="/media-transfer.mjs">
+  <link rel="modulepreload" href="/media-limits.mjs">
+  <link rel="modulepreload" href="/media-wire.mjs">
+  <link rel="modulepreload" href="/attachment-compose.mjs">
+  <link rel="modulepreload" href="/attachment-controls.mjs">
+  <link rel="modulepreload" href="/attachment-card.mjs">
+  <link rel="modulepreload" href="/attachment-screen.mjs">
+  <link rel="modulepreload" href="/attachment-draft.mjs">
+  <link rel="modulepreload" href="/attachment-wire.mjs">
+  <link rel="modulepreload" href="/one-send-wire.mjs">
+  <link rel="modulepreload" href="/photo-normalize.mjs">
+  <link rel="modulepreload" href="/photo-wire.mjs">
+  <link rel="modulepreload" href="/sent-cards.mjs">
+  <link rel="modulepreload" href="/sent-labels.mjs">
+  <link rel="modulepreload" href="/sent-watch.mjs">
+  <link rel="modulepreload" href="/phone-question-wire.mjs">
+  <link rel="modulepreload" href="/phone-question.mjs">
+  <link rel="modulepreload" href="/phone-command-wire.mjs">
+  <link rel="modulepreload" href="/phone-compose.mjs">
+  <link rel="modulepreload" href="/model.mjs">
+  <link rel="modulepreload" href="/view-refresh.mjs">
+  <link rel="modulepreload" href="/notification-settings.mjs">
+  <link rel="modulepreload" href="/retired.mjs">
+  <script type="module" src="/main.mjs"></script>
+</head>
+<body class="d"><div class="app">
+  <aside class="side" aria-label="Selected window">
+    <div class="side-head"><span class="mark">piNen<small>remote</small></span></div>
+    <div class="bots"><div class="pc" id="side-pc">Local PC</div><div class="proj">Dedicated session</div>
+      <div class="bot on"><span class="dot offline" id="side-dot"></span><span class="grow ell" id="side-bot">Selected Pi window</span></div>
+    </div>
+  </aside>
+  <main class="main pr-remote">
+    <dialog id="bots-menu" class="pr-bots phone" aria-labelledby="bots-title">
+      <div class="bar"><h3 id="bots-title" tabindex="-1" autofocus>Bots</h3><span class="count" data-pr="count"></span>
+        <select aria-label="Computer" class="switch" data-pr="pc-filter"><option value="">All PCs</option></select>
+        <button id="manage-pcs" type="button" class="gold" aria-haspopup="dialog" hidden>Manage PCs</button>
+        <button id="notifications-toggle" type="button" class="tap" aria-label="Notifications" aria-haspopup="dialog" hidden><svg aria-hidden="true"><use href="bots-controls.svg#bell"/></svg></button>
+        <button id="bots-close" type="button" class="tap" aria-label="Back to chat" hidden><svg aria-hidden="true"><use href="bots-controls.svg#close"/></svg></button></div>
+      <label class="search"><svg aria-hidden="true"><use href="bots-controls.svg#search"/></svg><input data-pr="bot-search" class="grow" type="search" aria-label="Find a bot, folder or PC" placeholder="Find a bot, folder or PC" maxlength="80"></label>
+      <div class="segment types" role="group" aria-label="Bot type" data-pr="bot-types" hidden>
+        <button type="button" class="on" data-type="" aria-pressed="true">All</button><button type="button" data-type="duty" aria-pressed="false">Duty</button><button type="button" data-type="busy" aria-pressed="false">BusyBots</button><button type="button" data-type="window" aria-pressed="false">Projects</button>
+      </div>
+      <div class="bots-menu-scroll window">
+        <div data-pr="start-row"></div><p id="bots-message" role="status"></p>
+        <div class="heading"><select class="end switch" aria-label="Filter by state" data-pr="state-filter"><option value="">All states</option><option value="waiting">Waiting for you</option><option value="working">Working</option><option value="online">Online</option><option value="idle">Idle</option><option value="offline">Offline</option><option value="unknown" hidden>Status unavailable</option></select></div>
+        <div id="bots-list"></div>
+      </div>
+      <div id="pc-result" class="inline" role="status" hidden></div>
+      <div class="tray"><button class="action dim" type="button" data-pr="retired" hidden><svg aria-hidden="true"><use href="bots-controls.svg#box"/></svg>Retired</button>
+        <button id="newbot-toggle" class="action primary" type="button" aria-haspopup="dialog" aria-controls="newbot-dialog" hidden><svg aria-hidden="true"><use href="bots-controls.svg#plus"/></svg>New bot</button></div>
+    </dialog>
+    <dialog id="computer-list" class="pr-bots phone archive" aria-labelledby="computer-title">
+      <button class="inline gold" type="button" autofocus><svg aria-hidden="true"><use href="bots-controls.svg#chevron-left"/></svg><span>Bots</span></button>
+      <h3 id="computer-title">Manage PCs</h3><p role="status"></p><section></section>
+    </dialog>
+    <dialog id="computer-confirm" class="pr-bots" aria-labelledby="computer-question"></dialog>
+    <dialog id="window-chat" aria-labelledby="window-name"></dialog>
+    <dialog id="retired-view" class="pr-bots phone archive" aria-labelledby="saved-title">
+      <div class="bar"><button type="button" class="inline dim" data-saved="back" autofocus><svg aria-hidden="true"><use href="bots-controls.svg#chevron-left"/></svg><span>Bots</span></button><span class="end soft" data-saved="device"></span></div>
+      <div class="archhead"><h3 id="saved-title">Retired</h3><span class="count" data-saved="total"></span></div>
+      <label class="search"><svg aria-hidden="true"><use href="bots-controls.svg#search"/></svg><input type="search" maxlength="80" class="grow" placeholder="Find a retired bot" aria-label="Find a retired bot"></label>
+      <p class="archiveNote" role="status" data-saved="status"></p>
+      <div class="window grow" data-saved="list"></div>
+      <section class="window grow" data-saved="chat" aria-label="Saved conversation" hidden></section>
+      <div class="archiveDock" hidden><div class="stamp">Read only</div><div class="tray"><button class="action dim" type="button" data-saved="delete"><svg aria-hidden="true"><use href="bots-controls.svg#trash"/></svg>Hide</button><button class="action primary" type="button" data-saved="revive"><svg aria-hidden="true"><use href="bots-controls.svg#revive"/></svg>Revive</button></div></div>
+    </dialog>
+    <dialog id="archive-confirm" class="pr-bots" aria-labelledby="archive-title" aria-describedby="archive-note">
+      <div class="sheet"><h3 id="archive-title"></h3><p id="archive-note">This hides the bot from Retired. Its chat, project folder and files stay intact.</p>
+      <div class="inline"><button type="button" class="action secondary" autofocus>Cancel</button><button type="button" class="action destructive">Hide bot</button></div></div>
+    </dialog>
+    <dialog id="life-confirm" class="pr-bots" aria-labelledby="life-title" aria-describedby="life-note life-status">
+      <div class="sheet">
+        <div class="sheetTop"><span data-life="glyph"></span><div class="grow"><b data-life="name"></b><div class="directory" data-life="device"></div></div></div>
+        <h3 id="life-title"></h3><p id="life-note"></p><p id="life-status" role="status"></p>
+        <button type="button" class="action primary" data-life="yes" disabled></button>
+        <button type="button" class="action dim" data-life="back" autofocus>Cancel</button>
+      </div>
+    </dialog>
+    <dialog id="bot-actions" class="pr-bots" aria-labelledby="bot-actions-title">
+      <div class="sheet">
+        <div class="sheetTop"><b class="grow" id="bot-actions-title" data-pr="bot-actions-title"></b><button type="button" class="tap" data-pr="bot-action-close" aria-label="Close bot actions"><svg aria-hidden="true"><use href="bots-controls.svg#close"/></svg></button></div>
+        <button type="button" class="action secondary" data-pr="offline-hide" hidden>Hide from Offline…</button>
+        <div data-pr="offline-confirm" hidden><p></p><button type="button" class="action secondary" data-pr="offline-yes">Hide on this device</button><button type="button" class="action dim" data-pr="offline-cancel">Cancel</button></div>
+        <button type="button" class="action secondary" data-pr="bot-retire" aria-haspopup="dialog" hidden><svg aria-hidden="true"><use href="bots-controls.svg#box"/></svg>Retire…</button>
+        <div class="field">Choose an icon</div>
+        <div class="icon-grid" role="group" aria-label="Bot icon" data-pr="bot-icon-choice"></div>
+        <p data-pr="bot-action-note" role="status"></p><button type="button" class="action primary" data-pr="bot-icon-save">Save icon</button>
+      </div>
+    </dialog>
+    <dialog id="notifications-dialog" aria-labelledby="notifications-title">
+      <div class="bots-menu-head"><h2 id="notifications-title">Notifications</h2><button id="notifications-close" type="button" class="textbtn" autofocus>Close</button></div>
+      <p>Get an alert when a supported Pi finishes a turn or asks for a choice. No bot names or chat on the lock screen.</p>
+      <p>One phone for seven days. Enabling this browser replaces the previous phone.</p>
+      <p id="notifications-status" role="status"></p>
+      <div class="notifications-actions"><button id="notifications-enable" type="button" class="textbtn" disabled>Enable or renew</button>
+        <button id="notifications-disable" type="button" class="textbtn" disabled>Turn off</button></div>
+    </dialog>
+    <dialog id="newbot-dialog" class="pr-bots phone" aria-labelledby="newbot-title">
+      <div class="bar formbar"><h3 id="newbot-title">New bot</h3><button id="newbot-close" type="button" class="dim">Cancel</button></div>
+      <form id="newbot-form" autocomplete="off">
+        <div class="newbot-fields formbody">
+          <section id="newbot-picker" hidden>
+            <h4>Where should the bot run?</h4><p>Choose a PC to see its project folders.</p>
+            <div id="newbot-available"></div><p id="newbot-unavailable-title">Unavailable for new bots</p><div id="newbot-unavailable"></div>
+          </section>
+          <section hidden><span class="field">Computer</span><div id="newbot-place"></div></section>
+          <section hidden><h4>Choose a project folder</h4><p id="newbot-folder-tip"></p><div id="newbot-folders"></div>
+            <button id="newbot-back" type="button">‹  Choose another PC</button></section>
+          <section hidden><span class="field">Project folder</span><div id="newbot-picked"></div></section>
+          <div><label class="field" for="newbot-name">Bot name</label><div class="entry name"><svg class="glyph" aria-hidden="true"><use data-pr="name-glyph"/></svg><input id="newbot-name" aria-describedby="newbot-name-reason" maxlength="32" required placeholder="Garden Notes"></div><span class="newbot-reason" id="newbot-name-reason" hidden></span></div>
+          <div><label class="field" for="newbot-pc">Computer</label><select class="entry" id="newbot-pc" aria-describedby="newbot-pc-reason" required></select><span class="newbot-reason" id="newbot-pc-reason" hidden></span></div>
+          <div><label for="newbot-mode">Project folder</label><select id="newbot-mode" aria-describedby="newbot-mode-reason"><option value="existing">Open existing</option><option value="new">Create new</option></select><span class="newbot-reason" id="newbot-mode-reason" hidden></span></div>
+          <div id="newbot-existing"><label for="newbot-folder">Folder</label><select id="newbot-folder" aria-describedby="newbot-folder-reason" required></select><span class="newbot-reason" id="newbot-folder-reason" hidden></span></div>
+          <div id="newbot-create" hidden>
+            <div><label for="newbot-root">Project root</label><select id="newbot-root" aria-describedby="newbot-root-reason" required></select><span class="newbot-reason" id="newbot-root-reason" hidden></span></div>
+            <div><label for="newbot-project">New project name</label><input id="newbot-project" aria-describedby="newbot-project-reason" maxlength="48" required placeholder="garden-notes"><span class="newbot-reason" id="newbot-project-reason" hidden></span></div>
+          </div>
+          <div><label class="field" for="newbot-instruction">First instruction <small>Optional</small></label><textarea class="entry note" id="newbot-instruction" aria-describedby="newbot-instruction-reason" rows="3" maxlength="1536" placeholder="What would you like to work on?"></textarea><span class="newbot-reason" id="newbot-instruction-reason" hidden></span></div>
+        </div>
+        <div class="tail"><p id="newbot-status" role="status"></p><button id="newbot-start" type="submit" class="action primary" disabled>Start bot</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="step-dialog" aria-labelledby="step-title">
+      <div class="step-head"><h2 id="step-title">Step details</h2><button id="step-close" class="textbtn" type="button" autofocus>Close</button></div>
+      <div id="step-sections"></div><p id="copy-result" role="status"></p>
+    </dialog>
+    <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
+      <h2 id="delete-title">Delete conversation?</h2>
+      <p id="delete-description"></p>
+      <div class="delete-actions">
+        <button id="delete-cancel" type="button" class="textbtn" autofocus>Cancel</button>
+        <button id="delete-confirm" type="button" class="textbtn">Delete conversation</button>
+      </div>
+    </dialog>
+  </main>
+</div></body></html>

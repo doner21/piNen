@@ -1,0 +1,166 @@
+/* piNen Remote · after remote-ui.css · shared tokens, targets and safe insets. */
+.pr-remote .pr-header [data-pr="reconnect"] { padding-inline: 8px; margin-right: -8px; border-radius: 12px; }
+.pr-remote .pr-header [data-pr="bots"] { border-radius: 50%; }
+
+/* One turn, one bubble. Restore pre-wrap on the actual caption, not the template whitespace. */
+.pr-remote .pr-thread .you.pr-with-media {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; min-width: 0; white-space: normal;
+}
+.pr-remote .pr-with-media [data-pr="caption"] { white-space: pre-wrap; overflow-wrap: anywhere; }
+.pr-remote .pr-with-media [data-pr="caption"]:empty { display: none; }
+.pr-remote .pr-media { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; gap: 8px; white-space: normal; }
+.pr-remote .pr-thread .assistant-markdown a { color: inherit; text-decoration: underline; text-underline-offset: .18em; }
+.pr-remote .pr-media .pr-picture { padding: 0; margin: 0; line-height: 0; height: auto; min-height: 0; white-space: normal; }
+.pr-remote .pr-media:empty { display: none; }
+.pr-remote .pr-media.pr-file-card {
+  display: grid; grid-template-columns: minmax(0,1fr); box-sizing: border-box;
+  width: min(100%, 420px); padding: 10px 12px 12px; gap: 10px;
+  border-radius: 16px; background: var(--pr-raised); color: var(--pr-text);
+}
+.pr-remote .pr-media.pr-file-card a.pr-media-file {
+  box-sizing: border-box; width: 100%; grid-template-columns: minmax(0,1fr) auto 20px;
+  gap: 2px 6px; padding: 0; background: transparent;
+}
+.pr-remote .pr-file-card a.pr-media-file .pr-icon:first-child { display: none; }
+.pr-remote .pr-media.pr-file-card a.pr-media-file .pr-icon { grid-area: 1 / 3 / 3 / 4; }
+.pr-remote .pr-media.pr-file-card a.pr-media-file small { grid-area: 2 / 1; }
+.pr-remote .pr-file-card [data-pr=filename] { grid-area: 1 / 1; font-weight: 600; }
+.pr-save-label { grid-area: 1 / 2 / 3 / 3; color: var(--pr-secondary); }
+.pr-remote .pr-file-card button.pr-open-document { justify-self: start; min-height: 44px; border-radius: 24px; background: #b1d2ff; color: #15283f; padding-inline: 20px; font-weight: 600; }
+.pr-audio { display: block; width: 100%; min-width: 0; height: 54px; color-scheme: dark; }
+.pr-file-card .pr-player { min-width: 0; }
+.pr-play-error { color: var(--pr-secondary); white-space: normal; }
+.pr-remote .pr-thumbs { display: flex; flex-wrap: wrap; max-width: 100%; gap: 6px; }
+.pr-remote .pr-picture {
+  display: block; max-width: 100%; border-radius: 14px; cursor: zoom-in; overflow: hidden;
+}
+.pr-remote .pr-picture img {
+  display: block; width: auto; max-width: 100%; max-height: min(440px, 58dvh); height: auto; margin: auto;
+  object-fit: contain; border-radius: inherit;
+}
+.pr-remote .pr-thumbs .pr-picture { width: 88px; height: 88px; border-radius: 10px; }
+.pr-remote .pr-thumbs .pr-picture:only-child { width: 200px; height: auto; }
+.pr-remote .pr-thumbs .pr-picture img { width: 100%; height: 100%; max-height: 160px; object-fit: cover; }
+.pr-remote .pr-player {
+  display: block; width: 100%; max-height: min(480px, 65dvh); aspect-ratio: auto 16 / 9;
+  border-radius: 14px; object-fit: contain; background: #000;
+}
+.pr-remote .pr-media-file {
+  display: flex; align-items: center; gap: 10px; width: fit-content; max-width: 100%; min-height: 48px;
+  padding: 4px 14px; border-radius: 14px; background: var(--pr-raised); color: var(--pr-text);
+  font: 400 14px/20px var(--pr-sans); text-decoration: none; touch-action: manipulation;
+}
+.pr-remote .pr-with-media .pr-media-file { background: var(--pr-rule); border-radius: 10px; padding-inline: 10px; }
+.pr-remote .pr-media-file .pr-icon { width: 20px; height: 20px; }
+.pr-remote :is(.pr-media-file,.pr-chip) [data-pr="filename"] { display: flex; min-width: 0; white-space: nowrap; overflow: hidden; }
+.pr-remote [data-pr="filename"] > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pr-remote [data-pr="filename"] > span:last-child { flex: none; }
+.pr-remote .pr-thread .user-turn:has(.pr-with-media) { min-width: 0; grid-template-columns: minmax(0,1fr); }
+.pr-remote .pr-media a.pr-media-file { display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 2px 10px; text-align: left; }
+.pr-remote .pr-media a.pr-media-file .pr-icon { grid-row: 1 / 3; }
+.pr-remote .pr-media a.pr-media-file .pr-icon:last-child { grid-column: 3; margin: 0; }
+.pr-remote .pr-media a.pr-media-file small { grid-area: 2 / 2; white-space: normal; }
+.pr-remote .pr-media-file small { flex: none; font: 400 13px/18px var(--pr-sans); color: var(--pr-secondary); white-space: nowrap; }
+.pr-remote .pr-media-file .pr-icon:last-child { margin-left: 6px; }
+.pr-remote .pr-media-file:active { opacity: .72; }
+.pr-remote .pr-media-file:focus-visible, .pr-remote .pr-player:focus-visible { outline: 2px solid var(--pr-text); outline-offset: 2px; }
+
+/* The updated remote-ui.css owns the two-row composer and question scrollport.
+   Transfers replace the ready chip above the full-width draft, never the button row. */
+.pr-remote .pr-box > .pr-chip.pr-transfer { width: auto; height: auto; min-height: 56px; gap: 8px; }
+.pr-remote .pr-transfer :is([data-pr="remove"], [data-pr="upload-retry"]) { flex: none; }
+.pr-remote .pr-transfer .pr-transfer-body { display: grid; grid-template-columns: minmax(0,1fr); flex: 1; min-width: 0; gap: 5px; padding-block: 6px; }
+.pr-remote .pr-transfer .pr-transfer-line { display: flex; gap: 8px; align-items: baseline; }
+.pr-remote .pr-transfer [data-pr="file-meta"] { margin-left: auto; font-variant-numeric: tabular-nums; }
+.pr-remote .pr-transfer [data-pr="progress"] {
+  display: block; appearance: none; border: 0; width: 100%; height: 3px; border-radius: 2px;
+  background: var(--pr-idle); color: var(--pr-text); overflow: hidden;
+}
+.pr-remote .pr-transfer progress::-webkit-progress-bar { background: var(--pr-idle); }
+.pr-remote .pr-transfer progress::-webkit-progress-value { background: var(--pr-text); border-radius: 2px; }
+.pr-remote .pr-transfer progress::-moz-progress-bar { background: var(--pr-text); border-radius: 2px; }
+.pr-remote .pr-transfer [data-pr="upload-error"] { font: 400 13px/18px var(--pr-sans); color: var(--pr-waiting); overflow-wrap: anywhere; }
+.pr-remote .pr-transfer [data-pr="upload-error"]:empty { display: none; }
+.pr-remote .pr-transfer [data-pr="upload-retry"] { margin-left: 0; color: var(--pr-text); padding-inline: 6px; border-radius: 12px; }
+
+/* Native dialogs stay under .pr-remote even in the top layer. The dialog is the scrim. */
+.pr-remote .pr-layer, .pr-remote .pr-layer * { box-sizing: border-box; }
+.pr-remote .pr-layer {
+  position: fixed; inset: 0; width: 100%; max-width: none; height: 100%; height: 100dvh; max-height: none;
+  margin: 0; border: 0; padding: calc(var(--pr-top) + 12px) var(--pr-right) 0 var(--pr-left);
+  background: rgb(0 0 0 / 48%); color: var(--pr-text); font: inherit; overflow: hidden;
+  overscroll-behavior: contain; align-items: end; justify-items: center; grid-template-rows: minmax(0,1fr);
+}
+.pr-remote .pr-layer:not([open]) { display: none; }
+.pr-remote .pr-layer[open] { display: grid; grid-template-columns: minmax(0,1fr); }
+.pr-remote .pr-layer::backdrop { background: transparent; }
+.pr-open-document, .pr-document button { border:0; border-radius:14px; min-width:44px; min-height:44px; padding:0 14px; background:#f7f3ed; color:#222; font:inherit; font-weight:600; cursor:pointer; }
+.pr-document[open] { display:grid; grid-template-rows:auto minmax(0,1fr) auto; width:min(100%,1100px); height:100dvh; max-height:100dvh; max-width:100%; margin:auto; padding:0; border:0; background:#191918; color:#f7f3ed; }
+.pr-document::backdrop { background:#080807e6; }
+.pr-document header,.pr-document footer { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 14px; }
+.pr-document header { padding-top:max(10px,env(safe-area-inset-top)); }
+.pr-document strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.pr-document footer { justify-content:center; padding-bottom:max(10px,env(safe-area-inset-bottom)); }
+.pr-document output { min-width:60px; text-align:center; font-variant-numeric:tabular-nums; }
+.pr-document button:disabled { opacity:.4; }
+.pr-document div { min-height:0; min-width:0; overflow:auto; overscroll-behavior:contain; }
+.pr-document canvas { display:block; margin:auto; width:100%; height:100%; object-fit:contain; }
+.pr-document .zoom canvas { width:200%; height:200%; }
+.pr-remote .pr-viewer { background: #000; align-items: center; padding-bottom: var(--pr-bottom); }
+.pr-remote .pr-viewer img { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; touch-action: pinch-zoom; }
+.pr-remote .pr-viewer [data-pr="viewer-close"] {
+  position: absolute; top: calc(var(--pr-top) + 8px); right: calc(var(--pr-right) + 8px); background: #10161ee6; color: white; min-height: 44px; padding-inline: 16px; border-radius: 22px;
+}
+.pr-remote .pr-sheet {
+  display: flex; flex-direction: column; min-height: 0; max-height: 100%; width: min(100%, 540px);
+  padding: 8px 12px var(--pr-bottom); border-radius: 28px 28px 0 0; overflow-y: auto;
+  background: var(--pr-panel); box-shadow: inset 0 1px var(--pr-rule); overscroll-behavior: contain;
+}
+.pr-remote .pr-sheet-head { display: flex; align-items: center; flex: none; gap: 4px; margin-bottom: 8px; }
+.pr-remote .pr-sheet h2 { font: 700 18px/25px var(--pr-sans); letter-spacing: -.01em; flex: 1; margin: 0; overflow-wrap: anywhere; }
+.pr-remote .pr-sheet-head h2:first-child, .pr-remote .pr-sheet-head [hidden] + h2 { margin-left: 12px; }
+.pr-remote .pr-sheet-head .pr-round, .pr-remote .pr-row .pr-round { color: var(--pr-secondary); }
+.pr-remote .pr-sheet-head [data-pr="new-bot"] { color: var(--pr-text); }
+.pr-remote .pr-roster { flex: 1 1 auto; overflow-y: auto; min-height: min(68px, 100%); overscroll-behavior: contain; scroll-padding-block: 6px; }
+.pr-remote .pr-row { display: flex; align-items: center; gap: 4px; padding-right: 4px; border-radius: 16px; min-height: 64px; }
+.pr-remote .pr-row:has([aria-current="true"]) { background: var(--pr-raised); }
+.pr-remote .pr-row .pr-round[aria-expanded="true"] { background: var(--pr-badge); color: var(--pr-text); }
+.pr-remote .pr-row .pr-bot-info {
+  display: flex; align-items: flex-start; justify-content: center; flex-direction: column; flex: 1 1 0%; min-width: 0;
+  gap: 2px; padding: 10px 0 10px 12px; border-radius: 14px; line-height: 22px; overflow-wrap: anywhere;
+}
+.pr-remote .pr-bot-info bdi { max-width: 100%; }
+.pr-remote .pr-bot-info .headline-status { margin-top: 0; font-size: 13px; }
+.pr-remote .pr-row .pr-round .pr-icon { width: 20px; height: 20px; }
+.pr-remote .pr-roster .pr-button:focus-visible { outline-offset: -2px; }
+.pr-remote .pr-sheet .pr-retire {
+  justify-content: flex-start; gap: 12px; width: 100%; padding: 10px 12px; border-radius: 14px;
+  color: var(--pr-text); line-height: 22px;
+}
+.pr-remote .pr-retire small { display: block; color: var(--pr-secondary); font: 400 13px/18px var(--pr-sans); }
+.pr-remote .pr-row .pr-revive { padding: 0 12px; border-radius: 22px; font-size: 14px; }
+.pr-remote .pr-sheet .pr-archive-link {
+  width: 100%; gap: 12px; margin-top: 8px; padding: 10px 12px 2px; min-height: 53px; flex: none;
+  justify-content: flex-start; border-top: 1px solid var(--pr-rule); color: var(--pr-secondary);
+}
+.pr-remote .pr-archive-link .pr-icon { width: 20px; height: 20px; }
+.pr-remote .pr-archive-link .pr-icon:last-child { margin-left: auto; }
+.pr-remote .pr-starting { padding: 12px; gap: 10px; color: var(--pr-secondary); min-height: 52px; overflow-wrap: anywhere; }
+.pr-remote .pr-starting::before {
+  content: ''; width: 14px; height: 14px; border: 2px solid var(--pr-edge); border-top-color: var(--pr-waiting);
+  border-radius: 50%; box-sizing: border-box; flex: none; animation: pr-turn 1.2s linear infinite;
+}
+@keyframes pr-turn { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .pr-remote .pr-starting::before { animation: none; } }
+.pr-remote .pr-sheet .pr-feedback:not(:empty) { margin: 8px 12px; }
+.pr-remote .pr-confirm { padding: 24px var(--pr-gutter) max(20px, var(--pr-bottom)); }
+.pr-remote .pr-confirm h2 { flex: none; }
+.pr-remote .pr-confirm p { margin: 10px 0 20px; color: var(--pr-secondary); font-size: 15px; line-height: 22px; text-wrap: pretty; }
+.pr-remote .pr-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.pr-remote .pr-confirm-actions [data-pr="delete-cancel"] { background: none; font-weight: 400; }
+.pr-remote .pr-confirm-actions [data-pr="delete-confirm"] { color: var(--pr-ink); background: #f2a89b; }
+@media (hover: hover) {
+  .pr-remote :is(.pr-sheet-head, .pr-roster) .pr-button:enabled:hover,
+  .pr-remote a.pr-media-file:hover { background: var(--pr-badge); }
+  .pr-remote .pr-archive-link:enabled:hover { color: var(--pr-text); }
+}

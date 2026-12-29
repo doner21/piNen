@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>piNen Remote · media and Bots templates</title></head>
+<body>
+<!-- Inert fragments, mounted under main.main.pr-remote. Keep the original conversation,
+     dock, composer and question. Bind names, captions and labels as text, media URLs separately. -->
+<template id="pr-header-2">
+  <header class="top pr-header" data-connection="quiet">
+    <button type="button" class="pr-button pr-round" id="bots-toggle" data-pr="bots" aria-label="Bots menu" aria-haspopup="dialog" aria-controls="bots-menu"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#bots"/></svg></button>
+    <div class="grow who">
+      <h1 id="header-bot" data-pr="bot-name">Karaoke</h1>
+      <div class="headline-status">
+        <span id="dot" class="dot idle" aria-hidden="true"></span>
+        <span id="notice" data-pr="notice" role="status" aria-atomic="true">Idle</span>
+        <span class="where" id="header-pc" hidden></span>
+      </div>
+    </div>
+    <button type="button" class="pr-button" id="reconnect" data-pr="reconnect" aria-label="Retry connection" hidden>Retry</button>
+    <span class="mark phone-mark">piNen<small>remote</small></span>
+    <span class="watch-label" id="watch-label" hidden></span>
+  </header>
+</template>
+
+<!-- .user-turn > .you replacement for a media turn. Append thumbs then chips in sent-media. -->
+<template id="pr-sent-turn">
+  <div class="user-turn"><div class="you pr-with-media">
+    <div class="pr-media" data-pr="sent-media"></div>
+    <div data-pr="caption"></div>
+  </div></div>
+</template>
+<template id="pr-thumbnails">
+  <div class="pr-thumbs" data-pr="thumbnails"></div>
+</template>
+<!-- Clone for each thumbnail and each received image. Set src, dimensions, alt and button name. -->
+<template id="pr-image">
+  <button type="button" class="pr-button pr-picture" data-pr="image-open" aria-label="View image full screen" aria-haspopup="dialog">
+    <img data-pr="image" decoding="async" alt="">
+  </button>
+</template>
+<template id="pr-sent-chip">
+  <div class="pr-media-file" data-pr="sent-chip">
+    <svg class="pr-icon" aria-hidden="true"><use data-pr="file-icon" href="icons.svg#document-chip"/></svg>
+    <bdi data-pr="filename">cue-sheet.txt</bdi><small data-pr="file-meta">1.2 KB</small>
+  </div>
+</template>
+<template id="pr-sent-video">
+  <div class="pr-media-file" data-pr="sent-chip">
+    <svg class="pr-icon" aria-hidden="true"><use data-pr="file-icon" href="icons-2.svg#pr-video"/></svg>
+    <bdi data-pr="filename">Low tide.mp4</bdi><small data-pr="file-meta">82 MB</small>
+  </div>
+</template>
+
+<!-- Inside a bot turn. Append the relevant media fragments and omit the wrapper when empty. -->
+<template id="pr-received-media">
+  <div class="pr-media" data-pr="received-media"></div>
+</template>
+<template id="pr-player">
+  <video class="pr-player" data-pr="video" controls playsinline preload="metadata" aria-label="Video preview">
+    <source data-pr="video-source" type="video/mp4">
+  </video>
+</template>
+<template id="pr-download">
+  <a class="pr-media-file" data-pr="download" download aria-label="Download cue-sheet.txt, 1.2 KB">
+    <svg class="pr-icon" aria-hidden="true"><use href="icons.svg#document-chip"/></svg>
+    <bdi data-pr="filename">cue-sheet.txt</bdi><small data-pr="file-meta">1.2 KB</small>
+    <svg class="pr-icon" aria-hidden="true"><use href="icons-2.svg#pr-download"/></svg>
+  </a>
+</template>
+<template id="pr-image-viewer">
+  <dialog class="pr-layer pr-viewer" data-pr="viewer" aria-label="Full-screen image">
+    <img data-pr="full-image" alt="">
+    <button type="button" class="pr-button" data-pr="viewer-close" aria-label="Close image" autofocus>Back to chat</button>
+  </dialog>
+</template>
+
+<!-- Replace the ready chip directly inside .pr-box, before .phone-compose-row.
+     Leave the full-width draft, Attach and Send mounted. For an error, hide progress,
+     set upload-error, show upload-retry on definite failure and relabel × to Remove. -->
+<template id="pr-transfer">
+  <div class="pr-chip pr-transfer" data-pr="chip" data-state="uploading">
+    <svg class="pr-icon" aria-hidden="true"><use data-pr="file-icon" href="icons-2.svg#pr-video"/></svg>
+    <img data-pr="thumbnail" alt="" hidden>
+    <div class="pr-transfer-body">
+      <div class="pr-transfer-line"><bdi data-pr="filename">Low tide.mp4</bdi><small data-pr="file-meta">64%</small></div>
+      <progress data-pr="progress" max="100" value="64" aria-label="Uploading Low tide.mp4"></progress>
+      <span data-pr="upload-error" role="status" aria-atomic="true"></span>
+    </div>
+    <button type="button" class="pr-button" data-pr="upload-retry" hidden>Retry</button>
+    <button type="button" class="pr-button pr-round" data-pr="remove" aria-label="Cancel upload of Low tide.mp4"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#close"/></svg></button>
+  </div>
+</template>
+
+<!-- Mount each dialog once. showModal() for the picker; Back swaps the two lists in place.
+     Retired: show bots-back + retired-list, hide new-bot, bot-list and retired, change heading. -->
+<template id="pr-bots-menu">
+  <dialog id="bots-menu" class="pr-layer" data-pr="bots-menu" aria-labelledby="pr-bots-title">
+    <div class="pr-sheet">
+      <div class="pr-sheet-head">
+        <button type="button" class="pr-button pr-round" data-pr="bots-back" aria-label="Back to Bots" hidden><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#chevron-left"/></svg></button>
+        <h2 id="pr-bots-title" data-pr="bots-title" tabindex="-1" autofocus>Bots</h2>
+        <button type="button" class="pr-button pr-round" data-pr="new-bot" aria-label="Start a bot"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#plus"/></svg></button>
+        <button type="button" class="pr-button pr-round" data-pr="bots-close" aria-label="Close Bots"><svg class="pr-icon" aria-hidden="true"><use href="icons.svg#close"/></svg></button>
+      </div>
+      <div class="pr-roster" data-pr="bot-list" role="list" aria-label="Bots"></div>
+      <div class="pr-roster" data-pr="retired-list" role="list" aria-label="Retired bots" hidden></div>
+      <div class="pr-feedback" data-pr="bots-status" role="status" aria-atomic="true"></div>
+      <button type="button" class="pr-button pr-archive-link" data-pr="retired"><svg class="pr-icon" aria-hidden="true"><use href="icons-2.svg#pr-archive"/></svg>Retired<svg class="pr-icon" aria-hidden="true"><use href="icons.svg#chevron-right"/></svg></button>
+    </div>
+  </dialog>
+</template>
+<!-- Key rows by stable window/session ID, not display name. Add aria-current=true to the open bot.
+     Give each retire button a unique ID and reference it with aria-controls on bot-more. -->
+<template id="pr-bot-row">
+  <div role="listitem" data-pr="bot-row">
+    <div class="pr-row">
+      <button type="button" class="pr-button pr-bot-info" data-pr="bot-open">
+        <bdi data-pr="bot-name">Karaoke</bdi>
+        <span class="headline-status"><span class="dot idle" aria-hidden="true"></span><span data-pr="activity">Idle</span> · <bdi data-pr="pc">PC1</bdi></span>
+      </button>
+      <button type="button" class="pr-button pr-round" data-pr="bot-more" aria-label="Actions for Karaoke" aria-expanded="false"><svg class="pr-icon" aria-hidden="true"><use href="icons-2.svg#pr-more"/></svg></button>
+    </div>
+    <button type="button" class="pr-button pr-retire" data-pr="retire" hidden>
+      <svg class="pr-icon" aria-hidden="true"><use href="icons-2.svg#pr-archive"/></svg>
+      <span>Retire<small>Close the window and keep the chat.</small></span>
+    </button>
+  </div>
+</template>
+<template id="pr-starting-row">
+  <div role="listitem" class="pr-row pr-starting" data-pr="starting"><span role="status" aria-atomic="true">Starting <bdi data-pr="bot-name">Set lists</bdi>…</span></div>
+</template>
+<template id="pr-retired-row">
+  <div role="listitem" class="pr-row" data-pr="retired-row">
+    <div class="pr-bot-info"><bdi data-pr="bot-name">Song notes</bdi><span class="headline-status"><bdi data-pr="pc">PC1</bdi></span></div>
+    <button type="button" class="pr-button pr-revive" data-pr="revive" aria-label="Revive Song notes">Revive</button>
+    <button type="button" class="pr-button pr-round" data-pr="delete-retired" aria-label="Delete Song notes" aria-haspopup="dialog"><svg class="pr-icon" aria-hidden="true"><use href="icons-2.svg#pr-trash"/></svg></button>
+  </div>
+</template>
+<template id="pr-delete-sheet">
+  <dialog class="pr-layer" data-pr="delete-sheet" aria-labelledby="pr-delete-title" aria-describedby="pr-delete-body">
+    <div class="pr-sheet pr-confirm">
+      <h2 id="pr-delete-title">Delete <bdi data-pr="bot-name">Song notes</bdi>?</h2>
+      <p id="pr-delete-body">This can’t be undone. The saved chat will be deleted. Your project folder and files will stay.</p>
+      <div class="pr-confirm-actions">
+        <button type="button" class="pr-button pr-pill" data-pr="delete-cancel" autofocus>Cancel</button>
+        <button type="button" class="pr-button pr-pill" data-pr="delete-confirm">Delete</button>
+      </div>
+      <div class="pr-feedback" data-pr="delete-status" role="status"></div>
+    </div>
+  </dialog>
+</template>
+</body>
+</html>
