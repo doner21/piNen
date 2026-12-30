@@ -50,7 +50,7 @@ export function registryClient({pc,owner,issuer,g,permitKey,signCng,current,send
   const spent=new Map(),lane=signCng.chatLane?.();
   const signChat=lane?.sign??signCng;
   const inventoryLane=signCng.inventoryLane?.();
-  const processes=inventoryLane?inventoryProbe():undefined;
+  const processes=inventoryLane?inventoryProbe({list:true}):undefined;
   let peerProcesses;
   // A capped inventory read may still own its sampler at delivery. Sample
   // fresh in a separate, lazy helper; keep the same limits and no PID cache.

@@ -1,5 +1,6 @@
 // PC1, read-only. No process command lines, enumeration, signals or router IPC.
 import {execFile,spawn} from 'node:child_process';
+import {inventoryIdentity} from './inventory-identity.mjs';
 const query=project=>String.raw`
 $ErrorActionPreference='Stop'
 foreach($item in [Console]::ReadLine().Split(',')) {
@@ -53,11 +54,22 @@ while ($null -ne ($line=[Console]::ReadLine())) {
   ${script.replace('[Console]::ReadLine().Split', '$items.Split')}
   [Console]::WriteLine('done:'+$seq)
 }`;
-export function inventoryProbe(){
+const fastInventoryLoop=String.raw`$ErrorActionPreference='Stop'
+${inventoryIdentity}
+while ($null -ne ($line=[Console]::ReadLine())) {
+  $seq,$items=$line.Split(':')
+  if ($seq -cnotmatch '\A[0-9]{1,15}\z' -or $items -cnotmatch '\A[0-9,]+\z') { throw 'invalid request' }
+  foreach($item in $items.Split(',')) {
+    $value=[PinenInventoryIdentity]::Observe([int]$item)
+    [Console]::WriteLine($item+':'+$value)
+  }
+  [Console]::WriteLine('done:'+$seq)
+}`;
+export function inventoryProbe({list=false}={}){
   let active,closed=false,serial=0;
   function open(){
     const cwd='C:\\Windows\\System32';
-    const child=spawn(cwd+'\\WindowsPowerShell\\v1.0\\powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-Command',loop],
+    const child=spawn(cwd+'\\WindowsPowerShell\\v1.0\\powershell.exe',['-NoLogo','-NoProfile','-NonInteractive','-Command',list===true?fastInventoryLoop:loop],
       {cwd,windowsHide:true,shell:false,env:{SystemRoot:'C:\\Windows',WINDIR:'C:\\Windows'},stdio:['pipe','pipe','pipe']});
     const state={child};let buffer='';
     const stop=()=>{
