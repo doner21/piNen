@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import {createServer} from 'node:net';
 import {spawn} from 'node:child_process';
 import {chatTarget} from './window-chat-local.mjs';
+import {inventoryIdentity} from './inventory-identity.mjs';
 const stamp=b=>createHash('sha256').update(JSON.stringify([b.pid,b.started,b.window,b.generation,b.id])).digest('base64url');
 export function advertise(b){
   if(process.platform!=='win32'||b.pid!==process.pid||process.release.name!=='node')return;
@@ -22,6 +23,7 @@ export function advertise(b){
 // interval AND the Windows-reported owner of the exact Pi listener.
 export function consistent(b,born){return Number.isSafeInteger(born)&&born>0&&born<=b.started&&b.started-born<=5000;}
 const script=String.raw`$ErrorActionPreference='Stop'
+${inventoryIdentity}
 Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -35,14 +37,14 @@ while ($null -ne ($line=[Console]::ReadLine())) {
  foreach ($item in $items.TrimEnd(';').Split(';')) {
   $expected,$birth,$tag,$old=$item.Split(',');$hit='0';$p=$null
   try {
-   $p=[Diagnostics.Process]::GetProcessById([int]$expected)
-   if ($p.ProcessName -eq 'node' -and ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds() -eq [long]$birth) {
+   $p=[PinenInventoryIdentity]::Match([int]$expected,[long]$birth)
+   if ($null -ne $p) {
     $names=@('piNen-tui-'+$tag);if ($old -ne '-') {$names+=('piNen-chat-'+$old)}
     foreach ($name in $names) {
      $s=[IO.Pipes.NamedPipeClientStream]::new('.', $name,[IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Identification)
      try {
       $s.Connect(0);[uint32]$owner=0
-      if ([InventorySeat]::GetNamedPipeServerProcessId($s.SafePipeHandle,[ref]$owner) -and $owner -eq [uint32]$expected -and !$p.HasExited) {$hit='1'}
+      if ([InventorySeat]::GetNamedPipeServerProcessId($s.SafePipeHandle,[ref]$owner) -and $owner -eq [uint32]$expected -and [PinenInventoryIdentity]::Live($p)) {$hit='1'}
       break
      } catch [TimeoutException] {} finally {$s.Dispose()}
     }
