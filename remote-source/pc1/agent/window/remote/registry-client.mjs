@@ -51,6 +51,10 @@ export function registryClient({pc,owner,issuer,g,permitKey,signCng,current,send
   const signChat=lane?.sign??signCng;
   const inventoryLane=signCng.inventoryLane?.();
   const processes=inventoryLane?inventoryProbe():undefined;
+  let peerProcesses;
+  // A capped inventory read may still own its sampler at delivery. Sample
+  // fresh in a separate, lazy helper; keep the same limits and no PID cache.
+  const peerProbe=processes?pids=>live()?(peerProcesses??=inventoryProbe()).probe(pids):Promise.resolve(new Map()):undefined;
   const signInventory=inventoryLane?.sign??signCng;
   const channels=new Map();
   function open(row,slot){
@@ -267,7 +271,7 @@ export function registryClient({pc,owner,issuer,g,permitKey,signCng,current,send
       if(!namespaceKey)return;
       try{
         if(!valid())return;
-        const inventory=registryInventory({pc,roster:config.roster,current:live,namespaceKey,chat:enabled,probe:processes?.probe??project?.probe});
+        const inventory=registryInventory({pc,roster:config.roster,current:live,namespaceKey,chat:enabled,probe:processes?.probe??project?.probe,peerProbe});
         let candidate;
         if(inventory&&projectLive())try{
           const {projectHost}=await import('./project-host.mjs');
@@ -374,6 +378,6 @@ export function registryClient({pc,owner,issuer,g,permitKey,signCng,current,send
         if(!ok&&!closed)send({t:'inventory-unavailable',g,nonce:q.nonce});
       }).catch(()=>{});
     },
-    close(){closed=true;peers?.close();peerLane?.close();offer=null;projects?.stop();lane?.close();for(const c of channels.values())c.pipe.close();reader?.close();processes?.close();inventoryLane?.close();}
+    close(){closed=true;peers?.close();peerLane?.close();offer=null;projects?.stop();lane?.close();for(const c of channels.values())c.pipe.close();reader?.close();peerProcesses?.close();processes?.close();inventoryLane?.close();}
   };
 }

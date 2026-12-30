@@ -50,7 +50,7 @@ function observation(b,starts){
   if(!positive(born)||born>b.started||!recent(b)||b.state==='switching')return 'unknown';
   return b.state;
 }
-export function registryInventory({pc,namespaceKey,roster,current,chat,probe=processStarts,seats=seatProbe()}){
+export function registryInventory({pc,namespaceKey,roster,current,chat,probe=processStarts,peerProbe=probe,seats=seatProbe()}){
   const enabled=pinFeature('discovery');
   if(!enabled||pc!=='pc1'||!Buffer.isBuffer(namespaceKey)||namespaceKey.length!==32||typeof current!=='function'||!Array.isArray(roster))return null;
   const classes=new Map();
@@ -81,7 +81,7 @@ export function registryInventory({pc,namespaceKey,roster,current,chat,probe=pro
     return Object.freeze({target,session,type,state,name,...(open?{chat:true,...(!b.tick?{legacy:true}:b.push?{push:true,...(b.tail?{tail:true}:{})}:{})}:{}),folder:projectLabel(folder)&&redact(folder)===folder?folder:null});
   }
   return Object.freeze({
-    ...directory({load,guard,project,pc,probe,mac,identity,observation,recent}),
+    ...directory({load,guard,project,pc,probe:peerProbe,mac,identity,observation,recent}),
     remember(entry){guard();return original.record(entry);},
     async read(){
       if(busy||closed)return null;
