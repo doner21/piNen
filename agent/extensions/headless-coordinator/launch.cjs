@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const USER_HOME = os.homedir().replace(/\\/g, '/');
 const { createHash, randomUUID } = require('node:crypto');
 const timing = require('../../../pi-orchestrator-extension/src/startup-timing.cjs');
 const { spawn } = require('node:child_process');
@@ -43,7 +44,7 @@ function validateLaunchInput(input, { setupOnly = false, collectSetup = false, p
   at('path.evidenceRoots');
   const evidenceRoots = (input.evidenceRoots || []).map(p => directory(p));
   at('scratch.admission');
-  const parent = physical(process.platform === 'win32' ? 'C:/Users/you/AppData/Local/Temp' : os.tmpdir());
+  const parent = physical(process.platform === 'win32' ? USER_HOME + '/AppData/Local/Temp' : os.tmpdir());
   const launchId = input.launchId || randomUUID();
   if (!/^[a-f0-9-]{36}$/.test(launchId)) throw Error('VALID_LAUNCH_ID_REQUIRED');
   const root = path.join(parent, 'pi-headless-' + launchId);
@@ -68,8 +69,8 @@ function outerEnvironment(root) {
   root = physical(root);
   const home = physical(path.join(root, 'home'));
   return { SystemRoot: 'C:/Windows', WINDIR: 'C:/Windows', ComSpec: 'C:/Windows/System32/cmd.exe', PATHEXT: '.COM;.EXE;.BAT;.CMD',
-    ProgramFiles: 'C:/Program Files', PATH: 'C:/Program Files/Git/bin;C:/Program Files/Git/cmd;C:/Program Files/nodejs;C:/Windows/System32;C:/Users/you/AppData/Local/Programs/Python/Python312',
-    PI_NODE_PATH: 'C:/Program Files/nodejs/node.exe', LOCALAPPDATA: 'C:/Users/you/AppData/Local',
+    ProgramFiles: 'C:/Program Files', PATH: 'C:/Program Files/Git/bin;C:/Program Files/Git/cmd;C:/Program Files/nodejs;C:/Windows/System32;' + USER_HOME + '/AppData/Local/Programs/Python/Python312',
+    PI_NODE_PATH: 'C:/Program Files/nodejs/node.exe', LOCALAPPDATA: USER_HOME + '/AppData/Local',
     HOME: home, USERPROFILE: home, APPDATA: path.join(home, 'roaming'), XDG_CONFIG_HOME: path.join(home, 'config'), XDG_DATA_HOME: path.join(home, 'data'),
     TEMP: root, TMP: root, TMPDIR: root, PI_OFFLINE: '1', PI_SKIP_VERSION_CHECK: '1', PI_TELEMETRY: '0', JITI_FS_CACHE: '0',
     PI_CODING_AGENT_DIR: path.join(root, 'run/runtime/agent'),
