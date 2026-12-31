@@ -135,6 +135,10 @@ dialog.pr-bots:is(#bots-menu,#newbot-dialog,#window-chat,#retired-view){inset:0;
 #window-chat{inset:0;width:100%;height:100dvh;max-width:none;max-height:100dvh;box-sizing:border-box;margin:0;padding:0;border:0;background:var(--pr-bg);font:inherit;color:inherit}
 #window-chat[open]{display:flex;flex-direction:column}
 #window-chat .pr-scroll{overflow-anchor:none;overscroll-behavior:contain}
+/* Keep the discovered transcript's scroll origin stable when the question dock opens.
+   An auto margin still bottom-aligns short histories without reversing long ones. */
+#window-chat:has(.window-questions .pr-question:not([hidden])) .pr-scroll{flex-direction:column}
+#window-chat:has(.window-questions .pr-question:not([hidden])) .pr-scroll>.col{margin-top:auto;margin-bottom:0}
 #window-chat .window-questions:empty{display:none}
 #window-chat .window-questions .pr-question{max-height:64dvh}
 #window-chat .window-files{display:grid;gap:12px;min-width:0;flex:none;padding:0 16px 10px}

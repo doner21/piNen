@@ -50,6 +50,12 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   const note=footer.querySelector('.pr-feedback');note.dataset.pr='window-note';
   const log=hook(scroll,'thread'),draft=hook(form,'draft'),send=hook(form,'send');
   send.dataset.pr='window-send';log.classList.add('window');
+  const stopButton=document.createElement('button');
+  stopButton.type='button';stopButton.className='pr-button';stopButton.textContent='Stop';stopButton.hidden=true;
+  const resumeQueue=document.createElement('button');
+  resumeQueue.type='button';resumeQueue.className='pr-button';resumeQueue.textContent='Resume queue';resumeQueue.hidden=true;
+  header.append(stopButton,resumeQueue);
+  let stopTimer,stopUnsupported=!document.querySelector('meta[name="pinen-discovered-stop"][content="on"]');
   // Nil is a signed cache miss on older windows. Only a signed v8 cursor
   // in direct response to that opt-in identifies a whole-message suffix.
   const newest='00000000-0000-0000-0000-000000000000';
@@ -69,6 +75,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     draft.placeholder=label?`Message ${label}…`:'';draft.setAttribute('aria-label',`Message ${label}`);
   }
   function resetView(){
+    clearTimeout(stopTimer);stopButton.hidden=true;stopButton.disabled=true;resumeQueue.hidden=true;
     progress(false);components.clearLocal();dot.className='dot offline';
     identify('');state.textContent=note.textContent=earlier.textContent='';log.replaceChildren();
   }
@@ -167,7 +174,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   function waiting(s){
     if(!s||s.waiting||s.replaced)return;
-    s.waiting=true;state.textContent='';dot.className='dot offline';clearTimeout(warning);
+    // An unavailable or recovering read cannot confirm ongoing activity.
+    // Hide the running timer without granting a send or discarding the queue.
+    s.waiting=true;progress(false);state.textContent='';dot.className='dot offline';clearTimeout(warning);
     const stillWaiting=()=>selected(s)&&s.waiting&&!s.replaced;
     const late=()=>{if(stillWaiting())state.textContent='Catching up…';};
     // Keep fast opens free of status flashes, including an inert warm preview.
@@ -236,7 +245,13 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       }
     }});
   const dock=document.createElement('div');dock.className='window-questions';footer.append(dock);
-  const question=components.hasMedia?questionCard({dock,clone:components.clone,scope:()=>scope()?.question,status:()=>'',changed(message){
+  const question=components.hasMedia?questionCard({dock,clone:components.clone,scope:()=>scope()?.question,status:()=>'',beforeLayout(){
+    const s=current;if(!selected(s)||!s.key)return;
+    // The dock can shrink or grow on arrival, collapse or answer. Preserve
+    // the viewport for a reader, and follow latest only if already there.
+    const top=scroll.scrollTop,bottom=scroll.scrollHeight-scroll.clientHeight-top<56;
+    return ()=>{if(selected(s))scroll.scrollTop=bottom?scroll.scrollHeight:top;};
+  },changed(message){
     if(current&&message)current.notice=message;
     // Avoid ID collisions with an assigned question behind the dialog.
     for(const node of dock.querySelectorAll('[id],[aria-labelledby],[aria-controls]')){
@@ -358,7 +373,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
             // An activity-only update does not replace Steps, media or
             // question state and cannot grant input or renew the read.
             if(!exact(x.output,['state','revision','unchanged','started'])||x.output.state!=='working'||x.output.unchanged!==s.known||x.output.revision!==null)throw Error();
-            s.busy=true;s.revision=null;s.timing?.working(link.ws,true);s.timing=null;
+            clearStop(s);s.busy=true;s.revision=null;s.timing?.working(link.ws,true);s.timing=null;
             dot.className='dot working';state.textContent=states.working;
             progress(true,true);draft.placeholder='Queue a message';check();return;
           }
@@ -458,7 +473,8 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     // An in-flight write is only ever restored as a status check.
     parked=s.restore??{target:s.target,text:picker||s.posting&&!s.sending?'':draft.value,queue:s.queue,
       echo:[...s.echo,...(s.sending?[{...s.sending,check:true}]:[])].slice(-16),
-      notice:s.posting?unknown:s.notice,reading:parkReading(s),until:performance.now()+120000};
+      notice:s.posting?unknown:s.notice,queuePaused:s.queuePaused,
+      stopNotice:s.stopAsked?'Stop not confirmed. Check Pi.':s.stopNotice,reading:parkReading(s),until:performance.now()+120000};
     if(receiving())parked.download={g:s.lane.g,mode:s.mode,tab:s.tab};
     current=undefined;disconnect(s);question?.reset();
     clearTimeout(s.poll);clearTimeout(s.expiry);s.request?.abort();
@@ -573,14 +589,57 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   function active(s){return selected(s)&&!s.replaced&&lookup(s.target);}
   const live=s=>!s.catching&&s.deadline>performance.now();
+  function clearStop(s){
+    s.stopGrant=null;s.stopAsked=false;s.stopTicket=null;s.stopNotice='';s.stopProbeAt=0;
+  }
+  function stopReady(s){return !!(s?.busy&&s.ready&&!s.partial&&!s.failedHistory&&device(s.target)==='pc1'&&active(s)&&live(s));}
+  function stopFree(s){return !s.request&&!s.exchange&&!s.posting&&!s.sending&&!question?.busy();}
+  function drawStop(s){
+    clearTimeout(stopTimer);
+    const now=performance.now(),ready=stopReady(s)&&!stopUnsupported;
+    if(!ready&&s)s.stopGrant=null;
+    const grant=s?.stopGrant,usable=ready&&grant?.until>now&&!s.stopAsked;
+    stopButton.hidden=!usable;stopButton.disabled=!usable||!stopFree(s);
+    if(!ready||s.stopAsked)return;
+    if(stopFree(s)&&s.deadline-now>2500){
+      const next=s.stopProbeAt??0;
+      stopTimer=setTimeout(()=>{
+        if(stopReady(s)&&stopFree(s)&&!s.stopAsked&&!stopUnsupported&&s.deadline-performance.now()>2500){
+          s.stopProbeAt=performance.now()+5000;
+          void request(s,{target:s.target,stopProbe:true});
+        }
+      },Math.max(0,next-now));
+    }else if(usable)stopTimer=setTimeout(()=>check(),Math.ceil(grant.until-now));
+  }
+  stopButton.onclick=()=>{
+    const s=current,grant=s?.stopGrant;
+    if(!stopReady(s)||!stopFree(s)||s.stopAsked||!grant||grant.until<=performance.now())return;
+    s.stopAsked=true;s.stopTicket={};s.stopGrant=null;s.stopNotice='Asking Pi to stop…';
+    s.queuePaused=true;render(s);
+    void request(s,{target:s.target,stop:grant.id});
+  };
+  resumeQueue.onclick=()=>{
+    const s=current;
+    if(!s?.queuePaused||!s.queue.length||s.busy||!active(s)||!live(s)||!s.revision||!stopFree(s))return;
+    s.queuePaused=false;s.stopNotice='';render(s);check();drain(s);
+  };
+  function reportStop(s,ticket,outcome){
+    if(!ticket||s.stopTicket!==ticket)return;
+    ticket.outcome=outcome;
+    s.stopNotice=ticket.idle?(outcome==='unknown'?'Pi is idle; Stop was not confirmed.':'Pi is idle.'):
+      outcome==='requested'?'Stop requested. Waiting for Pi.':outcome==='refused'?'That turn can no longer be stopped.':'Stop not confirmed. Check Pi.';
+  }
   function check(){
     const s=current;
     const asking=!!question?.busy();
     if(form.hidden!==asking)form.hidden=asking;
     dock.inert=!!s?.catching||!!s?.request||!!s?.exchange;
     files.inert=!!s?.catching||!!s?.request&&!s.exchange;
-    if(!s)return;
+    drawStop(s);
     const row=active(s);
+    resumeQueue.hidden=!(s?.queuePaused&&s.queue.length&&row);
+    resumeQueue.disabled=!row||s.busy||!live(s)||!s.revision||!stopFree(s);
+    if(!s)return;
     if(!row||!live(s))s.revision=null;
     const chip=controls.hasChip();
     const error=draft.value&&!literal(draft.value);
@@ -591,7 +650,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(send.disabled!==disabled)send.disabled=disabled;
     if(!s.reading||chip||!s.ready||s.controlsUpdated)controls.draw();
     s.controlsUpdated=false;
-    const message=error?'Use plain text up to 32,768 bytes. Commands aren’t supported.':s.notice||
+    const message=error?'Use plain text up to 32,768 bytes. Commands aren’t supported.':s.stopNotice||s.notice||
       (s.queue.length>=16?'Queue full. Wait for Pi.':chip&&!s.revision&&!s.request&&!controls.streaming()?'Attachments need an idle window.':'');
     if(note.textContent!==message)note.textContent=message;
   }
@@ -625,7 +684,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(i>=0){claimed.add(i);continue;}
       pending.push(p.missing?{...p,status:'May not have been sent. Try again'}:p);
     }
-    const visible=[...lines,...pending,...s.queue.map(item=>({...item,status:'Queued on phone · waiting for Pi'}))];
+    const visible=[...lines,...pending,...s.queue.map(item=>({...item,status:s.queuePaused?'Paused on phone':'Queued on phone · waiting for Pi'}))];
     const key=JSON.stringify([earlier,visible,s.steps]);if(s.key===key)return;
     // Reuse only presentation, within this selection and grant. Consume
     // each occurrence once. Steps retain their own current detail binding;
@@ -705,7 +764,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   // Dequeue BEFORE fetch. Only never-submitted text waits for a fresh idle grant.
   function drain(s,tap){
-    if(!active(s)||s.request||s.exchange||!s.queue.length||s.sending||s.partial||s.question||controls.streaming())return false;
+    if(!active(s)||s.request||s.exchange||s.queuePaused||!s.queue.length||s.sending||s.partial||s.question||controls.streaming())return false;
     while(s.queue.length&&s.queue[0].expires<=performance.now()){
       const expired=s.queue.shift();if(!draft.value)draft.value=expired.text;
       s.notice='Queue expired. Check the draft.';render(s);
@@ -734,10 +793,11 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   async function request(s,input){
     if(!active(s)||s.request||s.failedHistory)return;
-    const packet=input.media,posting=!!input.id,controller=s.request=new AbortController();
-    const start=performance.now(),timer=setTimeout(()=>controller.abort(),ttl);
-    clearTimeout(s.poll);if(!packet||input.revision)s.revision=null;
-    s.reading=!posting&&!packet&&!input.answer;
+    const packet=input.media,posting=!!input.id,stopping=!!(input.stopProbe||input.stop),controller=s.request=new AbortController();
+    const ticket=input.stop?s.stopTicket:null;
+    const start=performance.now(),timer=setTimeout(()=>controller.abort(),stopping&&input.stopProbe?2200:ttl);
+    clearTimeout(s.poll);if(!stopping&&(!packet||input.revision))s.revision=null;
+    s.reading=!stopping&&!posting&&!packet&&!input.answer;
     let outcome='unknown';
     if(posting){s.posting=true;s.notice='';}
     check();
@@ -766,14 +826,23 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       const res=await sessionFetch('/newbot/window-chat'+route(s),{method:'POST',mode:'same-origin',credentials:'same-origin',
         cache:'no-store',redirect:'error',referrerPolicy:'origin',signal:controller.signal,
         headers:{'Content-Type':'application/json','X-Pinen-Window-Steps':'1','X-Pinen-Wide':'1',...(media?{'X-Pinen-Window-Features':'1','X-Pinen-Sent':'1'}:{}),
-          ...(packet?{[MEDIA_HEADER]:input.direction==='up'?'1':'2'}:{}),...(input.attachment?{[ONE_SEND_HEADER]:'1'}:{}),
+          ...(stopping?{'X-Pinen-Discovered-Stop':'1'}:{}),...(packet?{[MEDIA_HEADER]:input.direction==='up'?'1':'2'}:{}),...(input.attachment?{[ONE_SEND_HEADER]:'1'}:{}),
           ...(needsOneFile(input.attachment)?{[ONE_FILE_HEADER]:'1'}:{})},body:JSON.stringify(packetFor(s,input))});
       if(!selected(s))return;
+      if(stopping&&res.status===426){
+        stopUnsupported=true;
+        if(input.stop)reportStop(s,ticket,'unknown');
+        return;
+      }
       if(res.status===403||res.status===401){
         const pc=device(s.target);
         return close(false,res.status===403&&(route(s)||res.headers.get('X-Pinen-Device-Denied')===pc)?pc:undefined);
       }
       if(!active(s))throw Error();
+      if(stopping&&res.status!==200){
+        if(input.stop)reportStop(s,ticket,'unknown');
+        return;
+      }
       if(res.status===424){
         if(input.answer)question.reset(true);
         if(!posting&&!packet&&!input.answer)reconnect(s);
@@ -790,6 +859,18 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(controller.signal.aborted||!exact(data,['until','output'])||!Number.isSafeInteger(data.until)||
         !left||performance.now()>=start+left)throw Error();
       x=data.output;
+      }
+      if(input.stopProbe){
+        if(!exact(x,['stopGrant']))throw Error();
+        const g=x.stopGrant;
+        if(g!==null&&(!exact(g,['id','ms'])||!opaque(g.id)||!Number.isInteger(g.ms)||g.ms<=0||g.ms>ttl))throw Error();
+        if(stopReady(s)&&!s.stopAsked)s.stopGrant=g?{id:g.id,until:Math.min(start+g.ms,start+left)}:null;
+        return;
+      }
+      if(input.stop){
+        if(!exact(x,['stop','outcome'])||x.stop!==input.stop||!['requested','refused','unknown'].includes(x.outcome))throw Error();
+        reportStop(s,ticket,x.outcome);
+        return;
       }
       if(input.answer){
         if(!exact(x,['answer'])||!questionFrame(x.answer,'phone-question-result')||!sameQuestion(input.answer,x.answer))throw Error();
@@ -808,7 +889,8 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       }else if(!s.failedHistory)applyRead(s,input,x,start+left,start);
     }catch{
       if(current!==s)return;
-      if(input.answer){question.reset(true);s.notice='Answer not confirmed. Check Pi.';}
+      if(stopping){if(input.stop)reportStop(s,ticket,'unknown');}
+      else if(input.answer){question.reset(true);s.notice='Answer not confirmed. Check Pi.';}
       else if(posting){s.notice='';if(s.link)reconnect(s);}
       else if(!packet)reconnect(s);
     }finally{
@@ -826,7 +908,10 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         check();s.reading=false;
         // A paged snapshot ends the subscription, not the socket. Resume
         // the exact cursor before draining queued input or checking IDs.
-        if(input.page&&s.link&&!s.partial&&!s.failures&&active(s)&&!s.exchange){
+        if(input.stop&&active(s)){
+          // Confirmation is a new read, not a replay, local state flip or send.
+          void request(s,nextRead(s));
+        }else if(input.page&&s.link&&!s.partial&&!s.failures&&active(s)&&!s.exchange){
           void request(s,nextRead(s));
         }else if(!reconcile(s)&&!drain(s))schedule(s,!!input.answer||posting&&(!s.link?.ready||outcome!=='received')||!s.ready||!!input.page);
       }
@@ -885,6 +970,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         if(s.partial){
           if(s.link)s.link.ready=false;
           s.revision=null;
+          // A validated non-working page supersedes the last activity timer,
+          // but only the complete joined read may make the composer ready.
+          if(x.state!=='working')progress(false);
           if(suffix){
             const anchor=readingAnchor(s);
             clearTimeout(warning);s.waiting=false;s.loadingHistory=true;s.failures=0;
@@ -944,6 +1032,13 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         const caughtUp=s.catching;s.catching=false;
         capabilities(s,mask,stream);
         if(caughtUp)media?.changed();
+        if(x.state!=='working'){
+          if(s.stopAsked&&x.state==='idle'&&s.stopTicket){
+            s.stopAsked=false;s.stopGrant=null;s.stopTicket.idle=true;
+            reportStop(s,s.stopTicket,s.stopTicket.outcome??'unknown');
+            if(!s.queue.length)s.queuePaused=false;
+          }else if(s.busy||s.stopAsked)clearStop(s);
+        }else if(!s.busy)clearStop(s);
         s.busy=x.state==='working';s.steps=steps;
         if(s.busy&&s.timing){s.timing.working(s.link?.ws,false);s.timing=null;}
         progress(s.busy,!steps.length);dot.className=`dot ${x.state}`;
@@ -959,7 +1054,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         }
         if(s.restore){
           const p=s.restore;s.restore=null;
-          if(p.until>performance.now()){draft.value=p.text;s.queue=p.queue;s.echo=p.echo??[];s.notice=p.notice;}
+          if(p.until>performance.now()){draft.value=p.text;s.queue=p.queue;s.echo=p.echo??[];s.notice=p.notice;s.queuePaused=p.queuePaused&&!!s.queue.length;s.stopNotice=p.stopNotice??s.stopNotice;}
           else draft.value='';
         }
         if(lines&&JSON.stringify(lines)!==JSON.stringify(s.lines))s.echo=s.echo.filter(item=>item.status||item.check);

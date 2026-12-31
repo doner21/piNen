@@ -124,6 +124,7 @@ export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,
         x.prefix=x.parts[0].slice(0,64);x.parts=x.hashes=undefined;
       }
       x.sha=sha;x.committed=expect(x,'media-received',{sha});
+      if(x.committed)change();
     }catch{if(active(x)&&(x.pending===hold||(!x.pending&&transport(x)))){emit(x,'media-cancel');failedDownload(x,'storage');}}
   }
   async function retain(x,pending,msg){

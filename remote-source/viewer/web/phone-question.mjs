@@ -1,16 +1,18 @@
 import {answerText,answersFor,questionFrame,questionWire,questions,sameQuestion,withinQuestionFrame,ANSWER_TEXT,QUESTION_ANSWER_FRAME} from './phone-question-wire.mjs';
 import {hook} from './remote-templates.mjs';
 
-export function questionCard({dock,clone,scope,changed,status}) {
+export function questionCard({dock,clone,scope,changed,status,beforeLayout}) {
   let row,timer,box,resume;
   const supported=()=>!!row && !document.hidden && performance.now()<row.until && sameScope(row,scope());
   const sameScope=(a,b)=>a.ws===b?.ws && a.g===b.g && a.base===b.base;
   function clear(message='',restore=false){
     const focus=restore && (box?.contains(document.activeElement)||resume===document.activeElement);
+    const restoreScroll=box||resume?beforeLayout?.():undefined;
     clearTimeout(timer);
     row=undefined;
     box?.remove();resume?.remove();box=resume=undefined;
     changed(message,focus);
+    restoreScroll?.();
   }
   function sync(){if(row && !sameScope(row,scope()))clear(row.sent?'Answer not confirmed. Check Pi.':'',true);}
   function submit(item){
@@ -24,14 +26,14 @@ export function questionCard({dock,clone,scope,changed,status}) {
     try{r.ws.send(raw);}catch{clear('Answer not confirmed. Check Pi.',true);}
   }
   function paint(focus=false){
-    const r=row;
+    const r=row,restore=beforeLayout?.();
     box?.remove();resume?.remove();box=resume=undefined;
     if(!r || r.collapsed){
       if(r){
         resume=clone('resume');dock.append(resume);
         resume.addEventListener('click',()=>{if(row===r && supported()){r.collapsed=false;paint(true);}});
       }
-      changed('');
+      changed('');restore?.();
       return;
     }
     box=clone('question-single');
@@ -98,6 +100,7 @@ export function questionCard({dock,clone,scope,changed,status}) {
     part('status').textContent=r.sent?'Waiting for Pi to confirm…':status();
     format();dock.append(box);changed('');
     if(focus)title.focus({preventScroll:true});
+    restore?.();
   }
   return {sync,reset:(note=false)=>clear(note && row?.sent?'Answer not confirmed. Check Pi.':''),
     busy:()=>!!row,expanded:()=>!!row&&!row.collapsed,
