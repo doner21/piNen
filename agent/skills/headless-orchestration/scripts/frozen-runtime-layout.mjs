@@ -7,7 +7,8 @@ import os from 'node:os';
 // Keep the complete source hash and launch UUID; never try another spelling.
 export const PLAIN_OBSERVER_MAX = 224; // 36 characters below legacy MAX_PATH 260.
 const observerRelative = 'pi-orchestrator-extension/native/.build/windows-job-observer-' + '0'.repeat(64) + '.exe';
-const temp = () => process.platform === 'win32' ? 'C:\\Users\\you\\AppData\\Local\\Temp' : os.tmpdir();
+// Real LOCALAPPDATA first: sandboxed children override USERPROFILE/HOME but keep it.
+const temp = () => process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Temp') : os.tmpdir();
 const fail = () => { throw Error('FROZEN_RUNTIME_LAYOUT_REFUSED'); };
 function physical(value, filesystem, paths) {
   if (typeof value !== 'string' || !paths.isAbsolute(value) || paths.resolve(value) !== value || value.includes('\0') || value.startsWith('\\\\?\\')) fail();

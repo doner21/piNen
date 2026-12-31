@@ -66,7 +66,7 @@ function freshEnvironment(root) {
   return {
     SystemRoot: 'C:\\Windows', WINDIR: 'C:\\Windows', COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
     ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)',
-    LOCALAPPDATA: 'C:\\Users\\you\\AppData\\Local',
+    LOCALAPPDATA: path.join(process.env.LOCALAPPDATA || path.join(require('node:os').homedir(), 'AppData', 'Local')),
     HOME: path.join(root, 'home'), USERPROFILE: path.join(root, 'profile'),
     APPDATA: path.join(root, 'appdata'), TEMP: path.join(root, 'temp'),
     TMP: path.join(root, 'temp'), TMPDIR: path.join(root, 'temp'),

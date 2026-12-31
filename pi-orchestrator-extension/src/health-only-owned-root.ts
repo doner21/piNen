@@ -2,6 +2,7 @@
  * Not executed by provider-free checks. Never inspects/copies/probes native assets. */
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { prepareOwnedWorker, activateOwnedWorker } from './worker-ownership';
@@ -33,7 +34,7 @@ export async function checkHealthOnlyOwnedRoot(parent: string, bound: {started:n
   fs.mkdirSync(root); physical(root);
   for (const n of ['home','appdata','temp','cache']) { fs.mkdirSync(path.join(root, n)); physical(path.join(root, n)); }
   const env = { SystemRoot: 'C:\\Windows', WINDIR: 'C:\\Windows', COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
-    ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', LOCALAPPDATA: 'C:\\Users\\you\\AppData\\Local',
+    ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', LOCALAPPDATA: path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')),
     HOME: path.join(root,'home'), USERPROFILE: path.join(root,'home'), APPDATA: path.join(root,'appdata'),
     TEMP: path.join(root,'temp'), TMP: path.join(root,'temp'), TMPDIR: path.join(root,'temp'), XDG_CACHE_HOME: path.join(root,'cache'),
     PSModuleAnalysisCachePath: path.join(root,'cache','ps-analysis'),

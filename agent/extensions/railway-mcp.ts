@@ -31,8 +31,9 @@ let mcpTransport: StdioClientTransport | null = null;
 let mcpConnectPromise: Promise<void> | null = null;
 let toolsRegistered = false;
 
-const RAILWAY_CLI_PATH =
-  "C:\\Users\\you\\AppData\\Roaming\\npm\\node_modules\\@railway\\cli\\bin\\railway.js";
+const RAILWAY_CLI_PATH = join(
+  process.env.APPDATA || join(homedir(), "AppData", "Roaming"),
+  "npm", "node_modules", "@railway", "cli", "bin", "railway.js");
 
 // Token "area": a gitignored JSON file where the user pastes a non-expiring
 // Railway API/project token. Loaded at MCP-spawn time and injected into the

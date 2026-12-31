@@ -1205,7 +1205,7 @@ export function parseVerifierJson(
 export function buildContinuationTemplate(targetName: string): string {
   return [
     "RESUME AFTER PI RELOAD:",
-    "1. Read reload diagnostics at C:/Users/you/.pi/agent/agent-reload-diagnostics.json.",
+    `1. Read reload diagnostics at ${reloadDiagnosticsPath()}.`,
     "2. Continue only if diagnostics confirm reload success and do not show a rejected command or silent failure.",
     `3. Verify runtime discovery lists "${targetName}" before using it.`,
     `4. If discovery succeeds, run the downstream task with --paradigm ${targetName}; otherwise ask for a manual reload and stop.`,
