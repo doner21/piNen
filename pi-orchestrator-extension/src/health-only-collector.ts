@@ -5,6 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { prepareOwnedWorker, activateOwnedWorker } from './worker-ownership';
@@ -60,7 +61,7 @@ export async function collectHealthOnlyRehearsal(requestFile: string, signal?: A
   const scratch=path.join(root,'collector-runtime');fs.mkdirSync(scratch);
   for(const n of ['home','appdata','temp','cache'])fs.mkdirSync(path.join(scratch,n));
   const env={SystemRoot:'C:\\Windows',WINDIR:'C:\\Windows',COMSPEC:'C:\\Windows\\System32\\cmd.exe',
-   ProgramFiles:'C:\\Program Files','ProgramFiles(x86)':'C:\\Program Files (x86)',LOCALAPPDATA:'C:\\Users\\you\\AppData\\Local',
+   ProgramFiles:'C:\\Program Files','ProgramFiles(x86)':'C:\\Program Files (x86)',LOCALAPPDATA:path.join(process.env.LOCALAPPDATA||path.join(os.homedir(),'AppData','Local')),
    HOME:physical(path.join(root,'home')),USERPROFILE:physical(path.join(root,'home')),APPDATA:path.join(scratch,'appdata'),
    TEMP:path.join(scratch,'temp'),TMP:path.join(scratch,'temp'),TMPDIR:path.join(scratch,'temp'),XDG_CACHE_HOME:path.join(scratch,'cache'),
    PSModuleAnalysisCachePath:path.join(physical(path.join(root,'cache')),'ModuleAnalysisCache'),JITI_FS_CACHE:'0',PI_OFFLINE:'1',PI_SKIP_VERSION_CHECK:'1',PI_TELEMETRY:'0',

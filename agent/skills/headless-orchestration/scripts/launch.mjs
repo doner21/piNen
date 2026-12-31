@@ -67,7 +67,8 @@ function canonicalExisting(value, filesystem = fs) {
 export function startupOutput(inputFile) {
   if (typeof inputFile !== 'string' || !path.isAbsolute(inputFile)) throw Error('ABSOLUTE_PATH_REQUIRED');
   const root = canonicalExisting(path.dirname(inputFile));
-  const temp = canonicalExisting(process.platform === 'win32' ? 'C:/Users/you/AppData/Local/Temp' : os.tmpdir());
+  // Real LOCALAPPDATA first: sandboxed children override USERPROFILE/HOME but keep it.
+  const temp = canonicalExisting(process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Temp') : os.tmpdir());
   if (root === temp || !inside(temp, root)) throw Error('OWNED_EXTERNAL_STARTUP_OUTPUT_REQUIRED');
   return root;
 }

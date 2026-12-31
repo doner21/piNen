@@ -35,7 +35,7 @@ function freshEnvironment(root) {
   }
   return Object.freeze({ SystemRoot: 'C:\\Windows', WINDIR: 'C:\\Windows', COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
     ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)',
-    LOCALAPPDATA: 'C:\\Users\\you\\AppData\\Local', HOME: path.join(root,'home'), USERPROFILE: path.join(root,'profile'),
+    LOCALAPPDATA: path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')), HOME: path.join(root,'home'), USERPROFILE: path.join(root,'profile'),
     APPDATA: path.join(root,'appdata'), TEMP: path.join(root,'temp'), TMP: path.join(root,'temp'), TMPDIR: path.join(root,'temp'),
     XDG_CACHE_HOME: path.join(root,'cache'), npm_config_cache: path.join(root,'cache'),
     PSModuleAnalysisCachePath: path.join(root,'cache','ps-analysis'),

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
+import os from 'node:os';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {launchHiddenConsole} from './hidden-console-launch.mjs';
 const [mode,configFile]=process.argv.slice(2);
 const config=JSON.parse(fs.readFileSync(configFile,'utf8'));
@@ -22,7 +23,7 @@ if(mode==='launch'){
  }
  await new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',(code,signal)=>{fs.writeFileSync(absoluteConfig+'.launch-closed.json',JSON.stringify({code,signal}));code===0&&!signal?resolve():reject(Error('HELPER_LAUNCH_FAILED'));});});
 }else if(mode==='run'){
- const {createAgentSession,createExtensionRuntime,ModelRuntime,SessionManager,SettingsManager}=await import('file:///C:/Users/you/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/dist/index.js');
+ const {createAgentSession,createExtensionRuntime,ModelRuntime,SessionManager,SettingsManager}=await import(pathToFileURL(path.join(process.env.APPDATA||path.join(os.homedir(),'AppData','Roaming'),'npm/node_modules/@earendil-works/pi-coding-agent/dist/index.js')).href);
  const modelRuntime=await ModelRuntime.create();
  const model=modelRuntime.getModel(config.provider,config.model);
  if(!model)throw Error('NAMED_MODEL_UNAVAILABLE');

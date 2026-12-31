@@ -2,15 +2,19 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import {
+import os from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
+const USER_HOME = os.homedir().replace(/\\/g, "/");
+const {
   AuthStorage,
   createAgentSession,
   DefaultResourceLoader,
   ModelRegistry,
   SessionManager,
   SettingsManager,
-} from "file:///C:/Users/you/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/dist/index.js";
+} = await import(pathToFileURL(path.join(
+  process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"),
+  "npm/node_modules/@earendil-works/pi-coding-agent/dist/index.js")).href);
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const QUEUE = path.join(ROOT, "markdown-stream.queue");
@@ -198,7 +202,7 @@ if (!model) throw new Error(`model not found: ${provider}/${modelId}`);
 
 const resourceLoader = new DefaultResourceLoader({
   cwd: ROOT,
-  agentDir: "C:/Users/you/.pi/agent",
+  agentDir: USER_HOME + "/.pi/agent",
   noExtensions: true,
   noSkills: true,
   noPromptTemplates: true,
@@ -223,7 +227,7 @@ const settingsManager = SettingsManager.inMemory({
 });
 const { session } = await createAgentSession({
   cwd: ROOT,
-  agentDir: "C:/Users/you/.pi/agent",
+  agentDir: USER_HOME + "/.pi/agent",
   model,
   thinkingLevel: "off",
   noTools: "all",
