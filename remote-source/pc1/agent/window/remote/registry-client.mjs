@@ -9,7 +9,7 @@ import {processStarts,projectStarts,inventoryProbe} from './registry-process.mjs
 import {selection,unchanged} from './saved-session.mjs';
 import {createRequire} from 'node:module';
 import {pinFeature} from './feature-switch.mjs';
-import {needsIdle,chatOutput,chatProof,changeProof,signature} from './window-chat-wire.mjs';
+import {needsIdle,stopAction,chatOutput,chatProof,changeProof,signature} from './window-chat-wire.mjs';
 import {counterMs,deadline,exchange,permitted,livePipe,checkRetire,lifePermitted} from './window-chat-local.mjs';
 import {inventoryText,REGISTRY_MS,requestOK,rowsOK} from './registry-wire.mjs';
 const file=fileURLToPath(new URL('../registry-source.json',import.meta.url));
@@ -124,7 +124,7 @@ export function registryClient({pc,owner,issuer,g,permitKey,signCng,current,send
     }
     const dispatchAt=now();
     let phases;
-    const output=c?await c.pipe.request(q,active,x=>{phases=x;}):await exchange(row,q,active,!row.tick);
+    const output=c&&!stopAction(q.input)?await c.pipe.request(q,active,x=>{phases=x;}):await exchange(row,q,active,!row.tick);
     const acceptedAt=now();
     if(!active()||!output||!chatOutput(output,q.input)||!reader.select(target,false))return;
     const proof=await chatProof(issuer,pc,q,output);if(!active())return;

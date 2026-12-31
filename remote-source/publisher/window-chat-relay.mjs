@@ -2,7 +2,7 @@ import {b64,encode,exact,jwtKeyFormat,seq,startOwner,unb64} from './protocol.mjs
 import {discoveryEnabled} from './registry-relay.mjs';
 import {answersFor,sameQuestion} from './web/phone-question-wire.mjs';
 import {mediaBit,enabledMedia} from './media-admission.mjs';
-import {needsIdle,clipOne,sentAllowed,attachmentEnabled,chatInput,chatOutput,chatPermit,chatProof,changeProof,signature,CHAT_MS,phasesOK} from './window-chat-wire.mjs';
+import {needsIdle,clipOne,sentAllowed,attachmentEnabled,chatInput,chatOutput,stopAction,chatPermit,chatProof,changeProof,signature,CHAT_MS,phasesOK} from './window-chat-wire.mjs';
 
 // Only a fresh signed inventory from this proved socket can nominate a
 // target. A send additionally needs the exact idle revision returned by an
@@ -34,7 +34,8 @@ export function windowChatRelay({env,publisher,read,current,send}){
     if(input.tail&&!snapshot?.tail?.has(input.target)){
       const {tail,...plain}=input;input=plain;
     }
-    const permitted=()=>input.answer?env.NEWBOT_QUESTIONS==='1':input.media?.t==='media-sent'?sentAllowed(env,enabledMedia(env),input.media.kind):input.media?!!(enabledMedia(env)&mediaBit(input.direction)):
+    const stopping=stopAction(input);
+    const permitted=()=>stopping?pc==='pc1'&&!viewer&&!snapshot?.legacy?.has(input.target)&&env.PINEN_DISCOVERED_STOP==='1':input.answer?env.NEWBOT_QUESTIONS==='1':input.media?.t==='media-sent'?sentAllowed(env,enabledMedia(env),input.media.kind):input.media?!!(enabledMedia(env)&mediaBit(input.direction)):
       !input.attachment||attachmentEnabled(env,input.attachment.kind);
     if(!permitted())return {code:403};
     const stream=streams.get(viewer);
@@ -56,7 +57,7 @@ export function windowChatRelay({env,publisher,read,current,send}){
     if(input.attachment&&!(grant.one&(input.attachment.kind==='file'?1:2)))return {code:409};
     if((input.follow||input.check)&&!snapshot.push?.has(input.target))return {code:426};
     if(idle||input.answer)consume(input.target);
-    else if(!input.check&&!input.media)grants.delete(viewer??input.target);
+    else if(!stopping&&!input.check&&!input.media)grants.delete(viewer??input.target);
     const observed=snapshot;
     const issued=Date.now(),until=Math.min(issued+CHAT_MS,d.exp*1000,snapshot.until,idle||input.answer?grant.until:Infinity);
     if(until<=issued||issued<snapshot.received)return {code:503};
@@ -115,7 +116,7 @@ export function windowChatRelay({env,publisher,read,current,send}){
         if(!a.pipes)for(const v of streams.keys()){drop(v);try{v.close(4001);}catch{}}
         if(!output.next)streams.set(p.viewer,{viewer:p.viewer,history:p.history,observed:p.observed,q,peer,a,pub,valid,n:0,known:output.snapshot??output.unchanged});
       }
-      if(!q.input.check&&!q.input.id&&!q.input.media&&!q.input.answer)remember(q,output,p.observed,p.viewer);
+      if(!stopAction(q.input)&&!q.input.check&&!q.input.id&&!q.input.media&&!q.input.answer)remember(q,output,p.observed,p.viewer);
       finish(200,{until:q.until,output});
     }catch{finish();}
   }

@@ -1,5 +1,5 @@
 import {projectInput as lifecycleInput,projectRefusal,projectOffer} from './project-wire.mjs';
-import {CHAT_PATH,CHAT_REQUEST_MAX,CHAT_MAX,CHAT_MEDIA_MAX,CHAT_MS,clipOne,sentAllowed,attachmentEnabled,chatInput,chatOutput} from './window-chat-wire.mjs';
+import {CHAT_PATH,CHAT_REQUEST_MAX,CHAT_MAX,CHAT_MEDIA_MAX,CHAT_MS,clipOne,sentAllowed,attachmentEnabled,chatInput,chatOutput,stopAction} from './window-chat-wire.mjs';
 import { access } from './access.mjs';
 import {pageAssigned} from './assignments.mjs';
 import { frame, id, exact, startOwner } from './protocol.mjs';
@@ -349,20 +349,39 @@ export async function viewer(r, env, verify = access) {
       const input=frame(await smallBody(r,max),max);
       if(!chatInput(input)||input.follow||!allowed()||input.media?.t==='media-sent'&&!sentAllowed(env,enabledMedia(env),input.media.kind)||input.answer&&(env.NEWBOT_QUESTIONS!=='1'||r.headers.get('X-Pinen-Window-Features')!=='1')||bit!==mediaBit(input.direction)||(one?!enabled(input.attachment?.kind):input.attachment!==undefined)||
         needsOneFile(input.attachment)!==(file==='1'))return denied();
-      const pc=chatPc,device=await enabledPc(env,pc,'chat');
-      if(!allowed())return denied();
+      const pc=chatPc;
+      const stop=stopAction(input);
+      // Compatibility never takes precedence over authorization or the device fence.
+      const authorized=()=>allowed()&&(!stop||(pc==='pc1'&&r.headers.get('X-Pinen-Discovered-Stop')==='1'&&startOwner(env,user.sub)));
+      const stopOff=()=>stop&&env.PINEN_DISCOVERED_STOP!=='1';
+      if(!authorized())return denied();
+      const device=await enabledPc(env,pc,'chat');
+      if(!authorized())return denied();
       if(!device)return deviceDenied(pc);
+      if(stopOff())return response(426);
+      const recheck=current=>{
+        if(!authorized())return denied();
+        if(current?.spki!==device.spki||!sameEpoch(current,device))return deviceDenied(pc);
+      };
       const result=await pcRelay(env,pc).fetch(new Request('https://relay.invalid'+CHAT_PATH,{method:'POST',
         headers:{[NEWBOT_PC]:pc},body:JSON.stringify({sub:user.sub,exp:user.exp,input})}));
-      const current=await enabledPc(env,pc,'chat');
-      if(!allowed())return denied();
-      if(current?.spki!==device.spki||!sameEpoch(current,device))return deviceDenied(pc);
-      if(result.status!==200)return response([403,409,424,429].includes(result.status)?result.status:503);
+      const refusal=recheck(await enabledPc(env,pc,'chat'));
+      if(refusal)return refusal;
+      const unavailable=stopOff();
+      if(result.status!==200){
+        if(unavailable||stop&&[403,426].includes(result.status))return response(426);
+        return response([403,409,424,429].includes(result.status)?result.status:503);
+      }
       const limit=bit?CHAT_MEDIA_MAX:CHAT_MAX;
       const x=frame(await smallBody(result,limit),limit);
       if(!exact(x,['until','output'])||!Number.isSafeInteger(x.until)||x.until>Math.min(user.exp*1000,Date.now()+CHAT_MS)||
-        !chatOutput(x.output,input)||x.until<=0||!allowed())return denied();
+        !chatOutput(x.output,input)||x.until<=0||!authorized())return denied();
+      if(stop){
+        const refusal=recheck(await enabledPc(env,pc,'chat'));
+        if(refusal)return refusal;
+      }
       if(x.until<=Date.now())return response(503);
+      if(unavailable||stopOff())return response(426);
       const modern=r.headers.get('X-Pinen-Window-Features')==='1';
       const output=clipOne(env,x.output,modern?enabledMedia(env):0,modern,modern&&r.headers.get('X-Pinen-Window-Steps')==='1',r.headers.get('X-Pinen-Sent')==='1');
       if(output.stream?.offer?.wide&&r.headers.get('X-Pinen-Wide')!=='1')delete output.stream.offer.wide;
@@ -791,6 +810,8 @@ export async function viewer(r, env, verify = access) {
       if(showIndex)stamp.on('meta[name="pinen-bot-index"]',{element:tag=>tag.setAttribute('content','on')});
       // Scheduling hint only. Inventory still checks this owner and every switch itself.
       if(showIndex&&inventoryOwner())stamp.on('meta[name="pinen-load-windows"]',{element:tag=>tag.setAttribute('content','on')});
+      if(showIndex&&inventoryOwner()&&startOwner(env,user.sub)&&env.PINEN_WINDOW_CHAT==='1'&&env.PINEN_DISCOVERED_STOP==='1')
+        stamp.on('meta[name="pinen-discovered-stop"]',{element:tag=>tag.setAttribute('content','on')});
       if (knownVersion) stamp.on('meta[name="pinen-view-version"]',{element:tag=>tag.setAttribute('content',version)});
       if (showPush) stamp.on('meta[name="pinen-notifications"]',{element:tag=>tag.setAttribute('content','on')});
       if (showAttachments) stamp.on('meta[name="pinen-text-attachments"]',{element:tag=>tag.setAttribute('content','on')});

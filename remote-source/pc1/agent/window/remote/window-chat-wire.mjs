@@ -9,6 +9,8 @@ import {ONE_FILE_FRAME,oneAttachment} from './web/one-send-wire.mjs';
 import {DOWN_FRAME,mediaFrame,mediaId,sameMedia,sentInfo} from './media-wire.mjs';
 export const CHAT_FILE_MAX=ONE_FILE_FRAME+1024;
 export const CHAT_MEDIA_MAX=DOWN_FRAME+2048;
+export const stopAction=x=>x?.stopProbe===true||opaque(x?.stop);
+const stopValue=(x)=>exact(x,['id','ms'])&&opaque(x.id)&&Number.isInteger(x.ms)&&x.ms>0&&x.ms<=CHAT_MS;
 export const needsIdle=x=>!!x?.id||['media-open','media-finish'].includes(x?.media?.t);
 const up=['media-open','media-chunk','media-finish','media-status','media-cancel'];
 const down=['media-read','media-received','media-status','media-cancel','media-sent'];
@@ -66,6 +68,7 @@ export const CHAT_PATH='/newbot/window-chat', CHAT_MS=7500, CHAT_MAX=128000;
 export const signature=s=>typeof s==='string'&&/^[\w-]{342}$/.test(s);
 const follow=x=>x.follow===true&&exact(x,['target','follow',...(opaque(x.known)?['known']:[]),...(x.tail===true?['tail']:[])]);
 export const chatInput=x=>capability(x?.target)&&(exact(x,['target'])||follow(x)||transfer(x)||answerInput(x)||
+  (x.stopProbe===true&&exact(x,['target','stopProbe']))||(opaque(x.stop)&&exact(x,['target','stop']))||
   (exact(x,['target','check'])&&opaque(x.check))||
   (exact(x,['target','page'])&&opaque(x.page))||(exact(x,['target','known'])&&opaque(x.known))||
   (opaque(x.revision)&&opaque(x.id)&&(
@@ -105,6 +108,8 @@ export function clipOne(env,output,rights=0,modern=true,steps=true,history=false
 export const phaseFields=['guardMs','inputMs','startMs','acceptMs'];
 export const phasesOK=(x,max=CHAT_MS)=>exact(x,phaseFields)&&phaseFields.every(k=>Number.isSafeInteger(x[k])&&x[k]>=0)&&phaseFields.reduce((s,k)=>s+x[k],0)<=max;
 export function chatOutput(x,input){
+  if(input.stopProbe)return exact(x,['stopGrant'])&&(x.stopGrant===null||stopValue(x.stopGrant));
+  if(input.stop)return exact(x,['stop','outcome'])&&x.stop===input.stop&&['requested','refused','unknown'].includes(x.outcome);
   if(x?.started===true)return input.tail===true&&opaque(input.known)&&exact(x,['state','revision','unchanged','started'])&&x.state==='working'&&x.revision===null&&x.unchanged===input.known;
   if(input.check)return exact(x,['id','outcome'])&&x.id===input.check&&['accepted','refused','unknown'].includes(x.outcome);
   if(input.media)return transferReply(x,input);
@@ -145,6 +150,8 @@ const digest=async fields=>b64(await crypto.subtle.digest('SHA-256',encode(JSON.
 export async function chatPermit(issuer,pc,q,legacy=false){
   const {target,revision,id,text}=q.input;
   const content=[text??null,q.input.page??null,q.input.known??null];
+  if(q.input.stopProbe)content.push('stop-probe-v1');
+  if(q.input.stop)content.push('stop-turn-v1',q.input.stop);
   if(q.input.follow)content.push('follow');
   if(q.input.tail)content.push('tail');
   if(q.input.check)content.push('check',q.input.check);

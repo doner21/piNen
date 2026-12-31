@@ -22,6 +22,7 @@ import {windowMedia} from './window-media.mjs';
 import {sentSources} from './sent-source.mjs';
 import {mediaRow} from './media-wire.mjs';
 import {listenChat,counterMs} from './window-chat-local.mjs';
+import {discoveredStop} from './discovered-stop.mjs';
 import {prepareOne,projectPhotos} from './photo-project.mjs';
 import {sameImage,literalUser,phoneOrigin} from './phone-turn.mjs';
 
@@ -66,12 +67,38 @@ export function history(manager,admitted,sources){
 // Reuse only a byte-identical prefix of the visible branch, including the
 // fingerprints of messages that have rolled out of the display. Never trust
 // object identity, leaf continuity or a matching label for screening.
-export function projection(manager,previous,admitted,sources){
+export function projection(manager,previous,admitted,sources,settled=true){
   const hash=createHash('sha256'),branch=manager.getBranch(),bindings=new Map();
-  const rebuild=()=>projection(manager,null,admitted,sources);
+  const rebuild=()=>projection(manager,null,admitted,sources,settled);
+  // Retries remain in raw SDK history. Project at most the final assistant
+  // failure notice per user segment. Never forward provider errors, partial
+  // failed text or tool arguments.
+  const notices=new Map();
+  let sawOutcome=false,activeSegment=true,terminalNotice;
+  for(let i=branch.length-1;i>=0;i--){
+    const entry=branch[i],m=entry.type==='message'?entry.message:null;
+    if(m?.role==='user'){sawOutcome=false;activeSegment=false;}
+    else if(m?.role==='assistant'&&!sawOutcome){
+      sawOutcome=true;
+      const text=m.stopReason==='error'?'The bot hit an error.':
+        m.stopReason==='aborted'?'The bot stopped before finishing.':null;
+      if(!text)continue;
+      if(activeSegment){
+        // Working can start before the next user entry. Retain only the
+        // already-settled notice on the same branch prefix. This is tentative:
+        // if the digest or attachment checks fail, rebuild without evidence.
+        const prior=previous?.terminalNotice;
+        if(!settled&&(!entry.id||prior?.id!==entry.id||prior.index!==i||prior.text!==text||
+          !prior.tip||branch[previous.count-1]?.id!==prior.tip))continue;
+        terminalNotice={id:entry.id,index:i,text,tip:branch.at(-1)?.id};
+      }
+      notices.set(i,text);
+    }
+  }
   let lines=[],known=new Set(),bytes=0,earlier=false,start=0;
   const add=(role,raw)=>hash.update(JSON.stringify([role,raw])).update('\n');
-  function visibleEntry(entry){
+  function visibleEntry(entry,index){
+    if(notices.has(index))return {role:'assistant',raw:notices.get(index)};
     if(entry.type!=='message')return peerLine(entry);
     const m=entry.message,role=m?.role;
     if(role!=='user'&&(role!=='assistant'||!['stop','toolUse','length'].includes(m.stopReason)))return;
@@ -79,7 +106,7 @@ export function projection(manager,previous,admitted,sources){
   }
   if(previous&&branch.length>=previous.count){
     for(;start<previous.count;start++){
-      const item=visibleEntry(branch[start]);if(item)add(item.peer??item.role,item.raw);
+      const item=visibleEntry(branch[start],start);if(item)add(item.peer??item.role,item.raw);
     }
     if(hash.copy().digest('hex')!==previous.digest||previous.sources!==sources)return rebuild();
     // Equal captions are not an attachment identity. A new branch must
@@ -92,7 +119,7 @@ export function projection(manager,previous,admitted,sources){
     lines=previous.lines.slice();known=new Set(previous.known);bytes=previous.bytes;earlier=previous.earlier;
   }
   for(let i=start;i<branch.length;i++){
-    const item=visibleEntry(branch[i]);if(!item)continue;
+    const item=visibleEntry(branch[i],i);if(!item)continue;
     const {role,raw,peer}=item;add(peer??role,raw);
     const safe=ownerReply(raw,known);
     for(const fp of safe.fingerprints)known.add(fp);
@@ -124,7 +151,7 @@ export function projection(manager,previous,admitted,sources){
     const info=sources.savedImage(m,()=>manager.getBranch().some(e=>e.type==='message'&&e.message===m));
     if(info){admitted.set(m,info);line.sent=info;bytes+=8+Buffer.byteLength(JSON.stringify(info));}
   }
-  return {earlier,lines,known,bytes,bindings,sources,count:branch.length,digest:hash.digest('hex')};
+  return {earlier,lines,known,bytes,bindings,sources,count:branch.length,digest:hash.digest('hex'),terminalNotice};
 }
 // Signed negotiation: nil is never a real (v4) snapshot. A v8 first
 // cursor acknowledges newest-first. Old readers never send nil and old
@@ -205,6 +232,12 @@ export function openChat({pi,ctx,row,selected,state,ready,turn,prompts}){
   };
   const progress=windowSteps(current);
   const idle=()=>current()&&state()==='idle'&&ctx.isIdle()===true&&ctx.hasPendingMessages()===false&&ctx.ui.getEditorText()==='';
+  const interrupt=discoveredStop({turn:()=>turn?.()??0,now:counterMs,abort:()=>ctx.abort(),signal(){
+    try{
+      if(current()&&state()==='working'&&!prompts?.()&&typeof ctx.abort==='function'&&
+        ctx.isIdle()===false&&ctx.hasPendingMessages()===false&&ctx.ui.getEditorText()==='')return ctx.signal;
+    }catch{} // No turn identity or local Stop capability: no grant.
+  }});
   const one=pinFeature('one'),files=one&&pinFeature('text'),photos=one&&pinFeature('photo');
   const project=()=>!!row.cwd&&ctx.cwd===row.cwd&&manager.getCwd?.()===row.cwd;
   const admitted=new WeakMap(),sources=sentSources(()=>current()&&project()&&!!one?.());
@@ -221,6 +254,8 @@ export function openChat({pi,ctx,row,selected,state,ready,turn,prompts}){
   function dispatch(q,active,marks,subscriber=http){
     const input=q.input;
     if(!active())return null;
+    if(input.stopProbe)return {stopGrant:interrupt.probe(q.until)};
+    if(input.stop)return {stop:input.stop,outcome:interrupt.request(input.stop,active)};
     if(input.check)return {id:input.check,outcome:used.get(input.check)??'unknown'};
     if(input.answer){
       if(!tools||!active())return null;
@@ -252,19 +287,20 @@ export function openChat({pi,ctx,row,selected,state,ready,turn,prompts}){
       }
       const prev=leases.get(subscriber)?.cursor;leases.delete(subscriber);
       let cursor;
-      const prior=cache,restore=imageHistory();
+      const prior=cache,restore=imageHistory(),observed=state(),settled=observed==='idle';
       const changed=cache&&Array.from(cache.bindings.values()).some(b=>b.message.content?.[1]?.data!==b.data||b.message.content?.[1]?.mimeType!==b.mime);
-      if(!cache||changed||start!==cache.leaf||cache.sources!==restore){
-        const next=projection(manager,prior,admitted,restore);
+      if(!cache||changed||start!==cache.leaf||cache.sources!==restore||cache.settled!==settled){
+        const next=projection(manager,prior,admitted,restore,settled);
         // An SDK progress entry can advance the leaf between signed pages.
         // Keep only the display cursor, only on that same branch after the
         // screened prefix and attachment checks reused every original line.
         // Idle authority is still issued anew against the current leaf.
-        const samePage=input.page&&prev?.next===input.page&&prior&&prior.leaf&&prior.count>0&&
-          !changed&&next.count>prior.count&&next.earlier===prior.earlier&&next.digest===prior.digest&&
+        const sameProjection=prior&&prior.leaf&&prior.count>0&&!changed&&next.earlier===prior.earlier&&next.digest===prior.digest&&
           next.lines.length===prior.lines.length&&next.lines.every((line,i)=>line===prior.lines[i])&&
           manager.getBranch()[prior.count-1]?.id===prior.leaf;
-        cache={leaf:start,snapshot:samePage?prior.snapshot:randomUUID(),...next};
+        const samePage=sameProjection&&input.page&&prev?.next===input.page&&next.count>prior.count;
+        const sameLeaf=sameProjection&&start===prior.leaf&&next.count===prior.count;
+        cache={leaf:start,settled,snapshot:samePage||sameLeaf?prior.snapshot:randomUUID(),...next};
       }
       const {snapshot,earlier}=cache;
       if(input.page&&(!prev||prev.next!==input.page||prev.snapshot!==snapshot||prev.until<=counterMs()))return null;
@@ -302,7 +338,7 @@ export function openChat({pi,ctx,row,selected,state,ready,turn,prompts}){
         if(leases.size>=16)leases.delete(leases.keys().next().value);
         leases.set(subscriber,{cursor,revision,until:q.until});
       }
-      return {...body,state:state(),revision:revision?.token??null,...(one?{one}:{}),...(stream?{stream}:{}),
+      return {...body,state:observed,revision:revision?.token??null,...(one?{one}:{}),...(stream?{stream}:{}),
         ...(!cursor&&steps.length?{steps}:{}),...(!cursor&&question?{question}:{})};
     }
     const grant=spend(input.revision);
