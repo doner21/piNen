@@ -538,6 +538,7 @@ function drawHome(rows,message='',until=catalogDeadlines.get(rows)??Infinity){
       if(botChoices!==rows)return;
       const left=until-relayNow();
       if(left>0){labelTimer=setTimeout(expire,Math.min(left+1,60000));return;}
+      if(home.chatOpen()){returnPending=true;home.suspendChat();}
       home.stale(true);drawHome([]);retired.access(0);newBot.enable(false);dropWindows();
     };
     labelTimer=setTimeout(expire,Math.min(60000,Math.max(1,until-relayNow()+1)));
@@ -698,7 +699,7 @@ function deviceHints(headers){
   return 'directory';
 }
 async function secondary(enabled,refresh=false){
-  if(enabled&&enabled===secondPc&&(!refresh||directory)&&!lanes.pc1.removed)return;
+  if(enabled&&enabled===secondPc&&(!refresh||directory)&&!lanes.pc1.removed)return !directory;
   directory?.abort();directory=undefined;
   secondPc=enabled;
   let choices=enabled?[{id:'pc2',label:'PC2'}]:[];
@@ -712,12 +713,12 @@ async function secondary(enabled,refresh=false){
     const timer=setTimeout(()=>r.abort(),INVENTORY_MS);
     try{
       const page=await deviceDirectory(r.signal);
-      if(directory!==r||!showing()||!botsMenu.open||r.signal.aborted)return;
-      if(!page.modern)throw Error();
+      if(directory!==r||!showing()||!botsMenu.open)return false;
+      if(r.signal.aborted||!page.modern)throw Error();
       choices=page.choices;
     }catch{
       if(directory===r){secondPc=false;for(const pc of Object.keys(lanes))if(pc!=='pc1')home.staleWindows(true,pc);}
-      return;
+      return false;
     }finally{clearTimeout(timer);if(directory===r)directory=undefined;}
   }
   // Reuse the accepted directory; choosing a group never starts an inventory.
@@ -739,6 +740,7 @@ async function secondary(enabled,refresh=false){
     const lane=lanes[id]??={};lane.label=label;
     if(added||!renewInventory||refresh!=='directory-only')void refreshPc(id);
   }
+  return true;
 }
 function refreshWindows(catalogReady,take){
   void refreshPc('pc1',catalogReady,take);
@@ -793,7 +795,7 @@ async function refreshPc(pc,catalogReady,take){
     // On a multi-page list start the read early, but never publish rows
     // until every catalog page and the Start receipt check have passed.
     if(catalogReady&&!await catalogReady)return;
-    if(active()){
+    if(active()&&!returnPending&&listCurrent()){
       if(response.status===429){
         lane.backoff=Math.min(60000,(lane.backoff||2500)*2);
         const seconds=response.headers.get('Retry-After');
@@ -815,16 +817,16 @@ async function refreshPc(pc,catalogReady,take){
   }catch{if(active())missed();}
   finally{clearTimeout(timeout);if(request===lane.request)lane.request=undefined;complete();}
 }
-function stopMenuRefresh(retain=false) {
-  managePCs(false);retired.access(0);
-  if(retain){
-    stopInventories();
-    home.staleWindows(retain==='menu');
-  }else dropWindows();
+function stopMenuRefresh(retain=false,suspending=false) {
   clearTimeout(menuTimer);
   const request = menuRequest;
   menuRequest = undefined;
   request?.abort();
+  managePCs(false);retired.access(0);
+  if(retain){
+    stopInventories();
+    home.staleWindows(retain==='menu',undefined,false,false,suspending);
+  }else dropWindows();
 }
 let returnCatalog,returnTimer,pageReturnCatalog;
 function cacheReturn(){
@@ -888,7 +890,8 @@ async function refreshBots() {
   const request = menuRequest = new AbortController();
   const deadline=setTimeout(()=>request.abort(),7000);
   // Aborting is not sufficient if a reply or its JSON body already resolved.
-  const active = () => menuRequest === request && botsMenu.open && !document.hidden;
+  const active = () => menuRequest === request && botsMenu.open && showing();
+  const returningChat=returnPending&&home.chatOpen();
   let denied = false,release;
   // Only renew independently inside an already validated open menu. First
   // loads, returns and re-entry after suspension still wait for every page.
@@ -903,7 +906,7 @@ async function refreshBots() {
       if(active()&&secondPc&&!second)secondary(false);
       if(active()&&!until)retired.access(0);
       if(!enabled&&active()&&renewing)dropWindows();
-      if(enabled&&active()&&!renewing&&!release&&!lanes.pc1.request){
+      if(enabled&&active()&&!returningChat&&!renewing&&!release&&!lanes.pc1.request){
         const ready=new Promise(resolve=>{release=resolve;});
         void refreshWindows(ready);
       }
@@ -962,10 +965,19 @@ async function refreshBots() {
     if(!validCatalog(rows))throw Error('Expired list');
     if(aggregatePages.has(rows))listAvailability('catalog');
     managePCs(manage);retired.access(expiry);newBot.enable(canStart);home.stale(false);
+    drawHome(rows, rows.length ? '' : 'No bots yet.');
+    if(returningChat&&inventory){
+      // On return even PC1 must wait if the fresh catalog requires a
+      // directory walk. Nothing from the last directory releases a read.
+      const confirmed=await secondary(second,true);
+      if(!active())return;
+      request.signal.throwIfAborted();
+      if(!confirmed||!validCatalog(rows))throw Error('Device list unavailable');
+    }
     returnPending=false;
     renewInventory=inventory&&catalogDeadlines.has(rows);
-    drawHome(rows, rows.length ? '' : 'No bots yet.');
-    if(!inventory)dropWindows();
+    if(!inventory){home.closeChat();dropWindows();}
+    else if(returningChat)refreshWindows();
     else{
       if(release)release(true);
       else if(!renewing)void refreshPc('pc1');
@@ -1550,6 +1562,9 @@ byId('delete-confirm').addEventListener('click', async () => {
 async function connect() {
   if (socket || discovering || !showing()) return;
   const discovery = discovering = new AbortController();
+  // The open chat's menu owns inventory even after return validation ends.
+  // Snapshot ownership: the menu can finish or lose authority during discovery.
+  const menuOwnsChat=botsMenu.open&&home.chatOpen();
   const deadline=setTimeout(()=>discovery.abort(),7000);
   let denied = false;
   try {
@@ -1560,19 +1575,20 @@ async function connect() {
     });
     if (discovering !== discovery) return;
     denied = rows === null;
-    const initial=newBot.recoveryAccess(!denied&&canStart,{clear:denied||!canStart});
+    const initial=menuOwnsChat&&!denied?undefined:newBot.recoveryAccess(!denied&&canStart,{clear:denied||!canStart});
     if (denied) throw new Error('Bot list unavailable');
     const bot=routedBot??requested;
+    if(menuOwnsChat&&!bot)return;
     if (bot&&!rows.some(row => row.id === bot)) {
       // The live socket may close before the retirement receipt arrives.
       if(botsMenu.open&&retired.closing(bot)){
-        forgetRoute();drawHome(rows);void refreshBots();return;
+        forgetRoute();if(!menuOwnsChat)drawHome(rows);void refreshBots();return;
       }
       closeBotMenu();
       discardWatch();
       return; // An explicit or previously connected selection never silently falls back.
     }
-    if(restoreBots||!botsMenu.open||!bot){
+    if(!menuOwnsChat&&(restoreBots||!botsMenu.open||!bot)){
       await newBot.beforeCatalog(rows,discovery.signal,initial);
       if(discovering!==discovery||!showing())return;
     }
@@ -1582,9 +1598,11 @@ async function connect() {
       newBot.enable(canStart);drawHome(rows,rows.length?'':'No bots yet.');openBotMenu();return;
     }
     routedBot = bot;
-    if (!botsMenu.open) {home.expectDirectory(grouped);drawHome(rows);cacheReturn();}
+    if (!menuOwnsChat&&!botsMenu.open) {home.expectDirectory(grouped);drawHome(rows);cacheReturn();}
     if (restoreBots) {restoreBots=false;botsClose.hidden=false;}
-    if (botsMenu.open && !document.hidden) {
+    // The menu's own complete catalog, Start check and directory own its
+    // inventory lanes. A watch success must not reset or republish them.
+    if (!menuOwnsChat&&botsMenu.open&&!document.hidden) {
       // Discovery rechecks assignments. Drop revoked rows and fence status replies that may predate it.
       // Keep grouping until a new authorized directory replaces it. Dropping
       // it here briefly rendered the two PCs as a single list on Back.
@@ -1747,10 +1765,13 @@ function openWatch(bot) {
   });
 }
 reconnect.addEventListener('click', () => { backoff = 1000; clearTimeout(retry); connect(); });
+let needsPageReturn=document.hidden;
 function returnToPage(){
-  if(!showing())return;
+  if(!showing()||!needsPageReturn)return;
+  needsPageReturn=false;
   if(model.state.exp && !model.hasAccess()){endAccess(socket);return;}
-  resumeMenuList(pageReturnCatalog);pageReturnCatalog=undefined;
+  if(!home.chatOpen())resumeMenuList(pageReturnCatalog);
+  pageReturnCatalog=undefined;
   newBot.foreground();
   trimViews(botChoices);
   if(authorizedSocket){if(currentAccess()){resumeDraft();watchProbe?.();}}
@@ -1759,11 +1780,12 @@ function returnToPage(){
   refreshBots();
 }
 function suspendPage(){
+  needsPageReturn=true;returnPending=true;firstIndex=false;clearPreview();
+  home.suspendChat();
   marks.clear();newBot.background();clearTimeout(retry);clearTimeout(warningTimer);failedAt=undefined;delete reconnect.dataset.retry;
   if(media)render();else attachment.changed();
-  if(paused&&botsMenu.open)home.stale(true);
-  stopMenuRefresh(botsMenu.open);
-  // Preserve list order, filters and scroll while native picker or lock hides this page.
+  if(botsMenu.open&&(paused||home.chatOpen()))home.stale(true);
+  stopMenuRefresh(botsMenu.open,true);
 }
 addEventListener('blur',()=>{
   background=true;
@@ -1777,7 +1799,7 @@ addEventListener('focus',()=>{
 });
 document.addEventListener('visibilitychange', () => {
   if(document.hidden){
-    returnPending=true;firstIndex=false;clearPreview();home.suspendChat();suspendPage();
+    if(!paused)suspendPage();
   }else returnToPage();
 });
 addEventListener('hashchange',()=>{
@@ -1787,12 +1809,10 @@ addEventListener('hashchange',()=>{
   else if(!transferActive()){routeRevision++;if(media)render();}
 });
 addEventListener('pagehide',e=>{
-  pageReturnCatalog=e.persisted&&botsMenu.open&&!botsList.inert&&listCurrent()?botChoices:undefined;
-  paused=true;returnPending=true;firstIndex=false;clearPreview();
-  // A persisted history entry can return to the same modal. Suspend its
-  // content and transport; the fresh catalog and exact inventory must still
-  // authorize opening the chat and restoring its unsent draft.
-  if(e.persisted)home.suspendChat();else home.closeChat();
+  if(!paused)pageReturnCatalog=e.persisted&&botsMenu.open&&!home.chatOpen()&&!botsList.inert&&listCurrent()?botChoices:undefined;
+  paused=true;
+  // Only a persisted document can keep its inert discovered transcript.
+  if(!e.persisted)home.closeChat();
   newBot.pagehide();suspendPage();
   const ws=socket;
   socket=authorizedSocket=watchProbe=undefined;

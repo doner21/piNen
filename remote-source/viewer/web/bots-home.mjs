@@ -402,7 +402,7 @@ export function botsHome(root,choose,changeIcon,components,renew){
     const item={status};links.set(id,item);
     if(status==='Offline')item.timer=setTimeout(()=>{item.status='Unavailable';draw();},12000);
   }
-  function staleWindows(quiet=false,id,offline=false,limited=false){
+  function staleWindows(quiet=false,id,offline=false,limited=false,suspending=false){
     link(id,id?(limited?'Retrying…':offline?'Offline':'Unavailable'):null);
     for(const key of id?[id]:samples.keys()){
       const old=samples.get(key);
@@ -414,7 +414,8 @@ export function botsHome(root,choose,changeIcon,components,renew){
       }
       if(offline)lastDisplay.delete(key);
       if(!old)continue;
-      const rows=key!=='pc1'||offline?old.rows.map(row=>({...row,state:'offline',chat:false})):old.rows;
+      const rows=suspending?old.rows.filter(row=>!row.revision).map(({project,...row})=>({...row,chat:false})):
+        key!=='pc1'||offline?old.rows.map(row=>({...row,state:'offline',chat:false})):old.rows;
       samples.set(key,{rows,deadline:0});
     }
     if(!id||id==='pc1'){finding=false;failed=!quiet;}
@@ -422,7 +423,7 @@ export function botsHome(root,choose,changeIcon,components,renew){
   }
   const chat=windowChat(target=>{
     const id=target?.includes(':')?target.slice(0,target.indexOf(':')):'pc1';
-    return liveSample(id)&&samples.get(id).rows.find(r=>r.target===target&&r.chat===true);
+    return available()&&liveSample(id)&&samples.get(id).rows.find(r=>r.target===target&&r.chat===true&&r.state!=='unknown');
   },components,renew,label=>glyph(label));
   function windows(data,deadline,push=false,unavailable=false,id=data?.pc,bits,deviceLabel,leaseExpired=false){
     // Only the observation timer can leave a display snapshot behind.
@@ -437,8 +438,11 @@ export function botsHome(root,choose,changeIcon,components,renew){
       const known=bits&&bits.length===data.rows.length&&/^[01]+$/.test(bits);
       const rows=data.rows.map((row,i)=>({...row,pcId:id,push:push&&(!known||bits[i]==='1'),deviceLabel:deviceLabel??id.toUpperCase(),target:id!=='pc1'?id+':'+row.target:row.target}));
       remember(id,rows);
-      const expires=setTimeout(()=>windows(null,0,false,true,id,undefined,undefined,true),deadline-performance.now());
-      samples.set(id,{rows,deadline,expires});
+      const sample={rows,deadline};
+      sample.expires=setTimeout(()=>{
+        if(samples.get(id)===sample)windows(null,0,false,true,id,undefined,undefined,true);
+      },deadline-performance.now());
+      samples.set(id,sample);
     }
     const sample=samples.get(id);
     link(id,unavailable?'Unavailable':null);
@@ -447,7 +451,7 @@ export function botsHome(root,choose,changeIcon,components,renew){
     if(!id||id==='pc1')failed=unavailable;
     if(!samples.size&&!unavailable)showClosed=false;
     // Explicit withdrawal is conclusive for that device only.
-    chat.inventory(!!sample||!!id&&!data&&!unavailable,
+    chat.inventory(!!sample&&available()||!!id&&!data&&!unavailable,
       target=>sample?.rows.some(r=>r.target===target&&r.state==='unknown'),
       available()&&push&&sample?.rows.some(r=>r.chat===true&&r.push),id);draw();
   }

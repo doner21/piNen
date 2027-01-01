@@ -117,42 +117,27 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(!lines.length)return;
     historyText.delete(s.target);
     if(historyText.size>=64)historyText.delete(historyText.keys().next().value);
-    historyText.set(s.target,{lines,earlier:s.earlier||lines.length<s.lines.length,first:s.lines.length-lines.length,stamp:{}});
+    historyText.set(s.target,{lines,earlier:s.earlier||lines.length<s.lines.length});
   }
-  // Park ordinals/offsets only, never more text. Outside the cache, the
-  // old snapshot is a local equality marker, not a cursor or grant.
-  function parkReading(s){
-    if(s.ready)return readingPosition(s,historyText.get(s.target),0,s.known);
-  }
-  function readingPosition(s,saved,first=0,snapshot){
-    if(scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop<56)return;
-    const top=scroll.getBoundingClientRect().top;
-    const rows=s.rows.filter(r=>r.item);
-    const row=rows.findIndex(r=>r.node.getBoundingClientRect().bottom>top);
-    if(row<0||row>=s.lines.length)return;
-    const index=first+row,y=rows[row].node.getBoundingClientRect().top-top;
-    if(saved&&index>=saved.first&&index<saved.first+saved.lines.length)return {index,stamp:saved.stamp,y};
-    if(opaque(snapshot)&&snapshot!==newest)return {index,snapshot,y};
-  }
-  function readingValid(s,saved){
-    return !!saved&&s.restore?.reading?.stamp===saved.stamp&&s.restore.until>performance.now();
-  }
-  function restoreReading(s,p,saved,lines,preview=false,snapshot){
-    if(!p)return false;
-    if(p.snapshot?preview||snapshot!==p.snapshot||!lines?.[p.index]:!saved||saved.stamp!==p.stamp)return false;
-    const index=preview?p.index-saved.first:p.index;
-    if(!preview&&!p.snapshot){
-      // Restore an unchanged position when the snapshot is unchanged or
-      // gains a suffix. Never guess from an equal line elsewhere.
-      for(let i=saved.first;i<=index;i++){
-        const prior=saved.lines[i-saved.first],fresh=lines?.[i];
-        if(!fresh||prior?.role!==fresh.role||prior?.text!==fresh.text)return false;
-      }
+  // Capture the live viewport, not a position from the moment we hid.
+  // A reader may scroll the inert transcript while a fresh read is pending.
+  function viewport(rows){
+    const top=scroll.scrollTop,bottom=scroll.scrollHeight-scroll.clientHeight-top<56;
+    const clip=scroll.getBoundingClientRect(),anchors=[];
+    if(!bottom)for(const {node,item} of rows??[]){
+      if(!item||node.parentNode!==log)continue;
+      const rect=node.getBoundingClientRect();
+      if(rect.bottom>clip.top&&rect.top<clip.bottom)anchors.push([node,rect.top-clip.top]);
     }
-    const row=s.rows.filter(r=>r.item)[index]?.node;
-    if(!row)return false;
-    scroll.scrollTop+=row.getBoundingClientRect().top-scroll.getBoundingClientRect().top-p.y;
-    return true;
+    return {top,bottom,anchors,replacements:new Map()};
+  }
+  function placeView({top,bottom,anchors,replacements}){
+    if(bottom){scroll.scrollTop=scroll.scrollHeight;return;}
+    for(const [old,y] of anchors){
+      const node=replacements.get(old)??old;
+      if(node.parentNode===log){scroll.scrollTop+=node.getBoundingClientRect().top-scroll.getBoundingClientRect().top-y;return;}
+    }
+    scroll.scrollTop=top;
   }
   function socket(query=''){
     const url=new URL('/newbot/window-live'+query,location.href);url.protocol=location.protocol==='https:'?'wss:':'ws:';
@@ -219,7 +204,6 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(saved&&listLive()&&lookup(s.target)){
         s.textOnly=s.previewing=true;log.inert=true;
         render(s,saved.lines,saved.earlier);
-        if(restoreReading(s,s.restore?.reading,saved,saved.lines,true))s.resumedTop=scroll.scrollTop;
       }
       return;
     }
@@ -234,7 +218,10 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(input.target!==s.target)throw Error();
     return route(s)?{...input,target:s.target.slice(s.target.indexOf(':')+1)}:input;
   };
-  const session=target=>({target,lines:[],queue:[],echo:[],failures:0,unsupported:0});
+  // The inventory target already includes the window/session generation.
+  // Also require the same observed device and window identity, not a label alias.
+  const identity=row=>JSON.stringify([row.pcId,row.target,row.type,row.name,row.folder]);
+  const session=(target,row)=>({target,identity:identity(row),lines:[],queue:[],echo:[],failures:0,unsupported:0});
   const scope=()=>current&&active(current)&&live(current)&&!document.hidden?current:null;
   const files=document.createElement('section');files.className='window-files';log.after(files);
   const media=components.hasMedia?mediaView({...components,scope:()=>scope()?.lane,binding:()=>scope()?.tab,
@@ -439,7 +426,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     });
   }
   const nextRead=s=>({target:s.target,...(s.partial?{page:s.partial.next}:s.known?{known:s.known}:
-    !s.ready&&!route(s)?{known:newest}:{})});
+    !s.returning&&!s.ready&&!route(s)?{known:newest}:{})});
   function schedule(s,soon){
     if(!active(s)||s.exchange||s.request||s.failedHistory||s.incompatible)return;
     clearTimeout(s.poll);
@@ -448,7 +435,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     const quick=s.busy||s.queue.length||s.fast>performance.now();
     // Count time spent reading toward the busy poll period. No overlap or idle speed-up.
     const gap=quick?Math.max(80,350-(s.readMs??0)):1800;
-    if(s.link?.ready&&!s.failures&&!s.partial&&!s.catching&&!s.regrant&&!soon){
+    if(s.link?.ready&&!s.failures&&!s.partial&&!s.catching&&!soon){
       // The PC's budget also pays for the signed inventory's return trip
       // and the SDK reserves 500 ms for acknowledgement. Renew the follow
       // early; a change near expiry must not keep postponing that renewal.
@@ -458,8 +445,8 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       s.partial?0:s.moving?80:soon?40:Math.max(80,Math.min(gap,(s.deadline-performance.now())/2));
     s.poll=setTimeout(()=>request(s,nextRead(s)),delay);
   }
-  // A native chooser can hide the browser. Keep only the local selection and
-  // opaque target across that interruption, never a grant, history or draft.
+  // A native chooser can hide the browser. Its local selection must open
+  // a new attachment session; never carry its old attachment token forward.
   let picker;
   controls.bind({...attachments,
     open(source){
@@ -483,32 +470,33 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     check();
   }
   function suspend(){
-    // No short projection, delta cursor or connection crosses suspension.
-    // Only screened text may preview after fresh catalog AND inventory.
     forget();discardSpare();tried=canWarm=false;
     const s=current;if(!s)return;
-    const pending=localReloadWork(s)||parkedReloadWork(s.restore)||s.incompatible?.blocked;
+    const view=viewport(s.rows);
+    const reloadWork=!!(s.reloadWork||localReloadWork(s)||s.incompatible?.blocked);
     if(picker&&picker.target===s.target&&!s.posting){picker.interrupted=true;picker.token=null;}
     else picker=undefined;
-    // An in-flight write is only ever restored as a status check.
-    parked=s.restore??{target:s.target,text:picker||s.posting&&!s.sending?'':draft.value,queue:s.queue,
-      echo:[...s.echo,...(s.sending?[{...s.sending,check:true}]:[])].slice(-16),
-      notice:s.posting?unknown:s.notice,queuePaused:s.queuePaused,
-      stopNotice:s.stopAsked?'Stop not confirmed. Check Pi.':s.stopNotice,reading:parkReading(s),until:performance.now()+120000};
-    // Keep only a local veto for work not otherwise representable after
-    // parking (e.g. a question or active transfer), never a capability.
-    if(pending)parked.reloadWork=true;
-    if(s.incompatible){
-      // Keep edits to the copyable draft, not previously parked text.
-      parked={...parked,text:draft.value,incompatible:{target:s.incompatible.target,
-        blocked:!!pending,note:s.incompatible.note}};
-    }
-    if(receiving())parked.download={g:s.lane.g,mode:s.mode,tab:s.tab};
-    current=undefined;disconnect(s);question?.reset();
-    clearTimeout(s.poll);clearTimeout(s.expiry);s.request?.abort();
-    sent?.reset();media?.suspend();files.replaceChildren();controls.closeMenu();attachments.close();
-    draft.value='';draft.disabled=send.disabled=true;
-    resetView();
+    // Keep the painted transcript and editor in this document. The only
+    // wire value retained from a complete read is its equality hint, never
+    // a page cursor. A possibly submitted item can only be checked by ID.
+    parked={target:s.target,identity:s.identity,key:s.key,rows:s.rows,lines:s.lines,earlier:s.earlier,steps:s.steps,
+      known:(s.ready||s.returning)&&opaque(s.known)&&s.known!==newest?s.known:undefined,
+      queue:s.queue.map(({id,text,role,expires})=>({id,text,role,expires})),
+      echo:[...s.echo.map(item=>({...item})),...(s.sending?[{...s.sending,check:true}]:[])].slice(-16),
+      notice:s.posting?unknown:s.notice,stopNotice:s.stopAsked?'Stop not confirmed. Check Pi.':s.stopNotice,
+      reloadWork,incompatible:s.incompatible&&{target:s.incompatible.target,blocked:reloadWork,note:s.incompatible.note}};
+    current=undefined;
+    clearTimeout(warning);clearTimeout(stopTimer);clearTimeout(s.poll);clearTimeout(s.expiry);
+    s.request?.abort();disconnect(s);
+    // Old DOM handlers can still hold the detached session. Make that
+    // session inert and scrub its authority as well as rejecting callbacks.
+    Object.assign(s,{request:null,deadline:0,revision:null,partial:null,known:null,lane:null,tab:null,one:null,
+      question:null,stopGrant:null,stopTicket:null,cancel:null,timing:null,sending:null,queue:[],echo:[],rows:[]});
+    log.inert=dock.inert=files.inert=true;
+    draft.readOnly=false;draft.disabled=send.disabled=true;updateButton.disabled=true;
+    question?.reset();media?.suspend();clearFiles();controls.closeMenu();attachments.close();
+    progress(false);dot.className='dot offline';state.textContent=note.textContent=earlier.textContent='';
+    check();placeView(view);
   }
   function reconnect(s,readConflict=false,unsupported=false){
     if(!selected(s)||s.replaced||s.incompatible)return;
@@ -537,9 +525,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     }else disconnect(s);
     s.revision=null;s.partial=null;s.moving=null;s.failures++;
     // Keep the exact window’s rendered snapshot, not its permission to act.
-    // Explicit denial, removal, hiding and close still use full teardown.
+    // Explicit denial, removal and close still clear the projection.
     s.catching=true;
-    waiting(s);
+    if(!s.returning)waiting(s);
     if(!unsupported)components.clearLocal();
     check();
     if(!s.request)schedule(s);
@@ -558,30 +546,27 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(confirmed)for(const key of [...previews.keys(),...drafts.keys()])if(affected(key)&&!lookup(key)&&!inconclusive?.(key)){
       forget(key);drafts.delete(key);
     }
-    if(document.hidden||!dialog.open)return;
-    const target=current?.target??parked?.target,row=lookup(target);
-    if(!affected(target))return;
-    if(!row){
-      if(confirmed&&!inconclusive?.(target))return close(false,pc);
-      if(current)reconnect(current);
+    if(!dialog.open)return;
+    const selection=current??parked,target=selection?.target,row=target&&lookup(target);
+    if(!selection||!affected(target))return;
+    if(confirmed&&!inconclusive?.(target)&&(!row||selection.identity!==identity(row)))return close(false,pc);
+    if(document.hidden)return;
+    if(!row||inconclusive?.(target)){
+      if(current?.returning)suspend();
+      else if(current)reconnect(current);
       return;
     }
     if(parked&&!current){
+      if(!confirmed||!listLive())return;
       const p=parked;parked=undefined;
-      identify(row.name);
-      current=session(target);
-      if(p.incompatible){
-        // Same generation, newly confirmed inventory. No stale cursor or
-        // grant crosses this boundary, but local work/stopped reads do.
-        current.incompatible=p.incompatible;current.catching=true;
-        current.queue=p.queue;current.echo=p.echo;current.queuePaused=p.queuePaused;
-        current.stopNotice=p.stopNotice;draft.value=p.text;draft.disabled=false;
-        drafts.delete(target);previewLast(current);draft.value=p.text;paintIncompatible(current);check();
-      }else{
-        if(p.until>performance.now())current.restore=p;
-        waiting(current);previewLast(current);void request(current,nextRead(current));
-      }
-    }else if(current&&!current.incompatible&&!current.request&&!current.exchange&&(current.failures||current.queue.length&&row.state==='idle')){
+      const s=current=Object.assign(session(target,row),p,{returning:true,catching:true,queuePaused:!!p.queue.length});
+      if(s.incompatible){
+        // Keep the stopped-read/manual update state, but only after a
+        // fresh exact inventory. Its previous asynchronous probe is dead.
+        draft.disabled=false;drafts.delete(target);paintIncompatible(s);check();
+        if(!s.incompatible.target)void probeChatUpdate(s,s.incompatible);
+      }else void request(s,nextRead(s));
+    }else if(current&&!current.incompatible&&!current.request&&!current.exchange&&(current.failures||current.queue.length&&!current.queuePaused&&row.state==='idle')){
       identify(row.name);void request(current,nextRead(current));
     }
   }
@@ -595,11 +580,10 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   function capabilities(s,mask,stream,mode){
     const offer=stream?.offer;
-    if(s.lane?.g!==stream?.g||s.mode!==mode||s.regrant){
-      const saved=s.restore?.download??(s.regrant?{g:s.lane?.g,mode:s.mode,tab:s.tab}:null);
-      const resume=saved&&saved.g===stream?.g&&saved.mode===mode&&(mode&2);
-      s.key=null;s.resetting=true;if(!resume)clearFiles();s.resetting=false;s.one=undefined;s.regrant=false;
-      s.mode=mode;s.tab=resume?saved.tab:crypto.randomUUID();
+    if(s.lane?.g!==stream?.g||s.mode!==mode){
+      if(!s.returning)s.key=null;
+      s.resetting=true;clearFiles();s.resetting=false;s.one=undefined;
+      s.mode=mode;s.tab=crypto.randomUUID();
       s.lane=mode?{g:stream.g,base:0,ws:{bufferedAmount:0}}:null;
       if(mode)transfer.frame(s.lane.ws,{t:'media-ready',g:stream.g,base:0,mode});
       drawFiles();
@@ -677,13 +661,14 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     const s=current;
     const asking=!!question?.busy()&&!s?.incompatible;
     if(form.hidden!==asking)form.hidden=asking;
-    dock.inert=!!s?.catching||!!s?.request||!!s?.exchange;
-    files.inert=!!s?.catching||!!s?.request&&!s.exchange;
+    dock.inert=!!parked||!!s?.catching||!!s?.request||!!s?.exchange;
+    files.inert=!!parked||!!s?.catching||!!s?.request&&!s.exchange;
     drawStop(s);
     const row=active(s);
-    resumeQueue.hidden=!(s?.queuePaused&&s.queue.length&&row);
+    resumeQueue.hidden=!(s?.queuePaused&&s.queue.length&&row&&!s.returning);
     resumeQueue.disabled=!row||s.busy||!live(s)||!s.revision||!stopFree(s);
     if(!s)return;
+    if(s.returning&&!s.incompatible){send.disabled=draft.disabled=true;return;}
     if(!row||!live(s))s.revision=null;
     const chip=controls.hasChip();
     const error=draft.value&&!literal(draft.value);
@@ -714,7 +699,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(row?.parentNode===log)scroll.scrollTop+=row.getBoundingClientRect().top-y;
     };
   }
-  function render(s,lines=s.lines,earlier=s.earlier){
+  function render(s,lines=s.lines,earlier=s.earlier,view){
     s.lines=lines;s.earlier=earlier;
     // History can beat the submission result. Suppress the extra drawing,
     // not the ID check. Repeated equal text is never proof of admission.
@@ -729,7 +714,8 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       pending.push(p.missing?{...p,status:'May not have been sent. Try again'}:p);
     }
     const visible=[...lines,...pending,...s.queue.map(item=>({...item,status:s.queuePaused?'Paused on phone':'Queued on phone · waiting for Pi'}))];
-    const key=JSON.stringify([earlier,visible,s.steps]);if(s.key===key)return;
+    const key=JSON.stringify([earlier,visible,s.steps]);
+    if(s.key===key&&!(view&&s.rows?.some(r=>r.steps||r.item?.sent)))return;
     // Reuse only presentation, within this selection and grant. Consume
     // each occurrence once. Steps retain their own current detail binding;
     // attachment equality includes the complete trusted descriptor.
@@ -752,8 +738,12 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     s.rows=components.rows(items);
     for(const row of s.rows){
       row.phase=row.item?.status;
+      let old;
       if(row.item){
-        row.display=JSON.stringify(row.item);row.node=reusable.get(row.display)?.shift();
+        row.display=JSON.stringify(row.item);old=reusable.get(row.display)?.shift();
+        // Sent cards (like Steps) must bind fresh handlers. Never revive an
+        // old effect just because its display descriptor compares equal.
+        if(!view||!row.item.sent)row.node=old;
       }
       if(!row.node){
         if(row.item?.kind==='peer'){
@@ -765,6 +755,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         }else components.updateRow(row,undefined,context);
         if(row.item)row.node.classList.add(row.item.kind);
       }
+      if(view&&old&&old!==row.node)view.replacements.set(old,row.node);
       nodes.push(row.node);
     }
     const keep=new Set(nodes);
@@ -773,7 +764,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     for(const node of nodes){
       if(node===next)next=next.nextSibling;else log.insertBefore(node,next);
     }
-    scroll.scrollTop=bottom?scroll.scrollHeight:top;
+    if(!view)scroll.scrollTop=bottom?scroll.scrollHeight:top;
     components.refreshDetails();
   }
   // A lost result is NOT a refusal. Query the exact id, never its text or
@@ -807,12 +798,15 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     });return true;
   }
   // Dequeue BEFORE fetch. Only never-submitted text waits for a fresh idle grant.
-  function drain(s,tap){
-    if(!active(s)||s.incompatible||s.request||s.exchange||s.queuePaused||!s.queue.length||s.sending||s.partial||s.question||controls.streaming())return false;
+  function expireQueue(s){
     while(s.queue.length&&s.queue[0].expires<=performance.now()){
       const expired=s.queue.shift();if(!draft.value)draft.value=expired.text;
-      s.notice='Queue expired. Check the draft.';render(s);
+      s.notice='Queue expired. Check the draft.';
     }
+  }
+  function drain(s,tap){
+    if(!active(s)||s.incompatible||s.request||s.exchange||s.queuePaused||!s.queue.length||s.sending||s.partial||s.question||controls.streaming())return false;
+    const queued=s.queue.length;expireQueue(s);if(s.queue.length!==queued)render(s);
     if(!s.queue.length||!s.revision||!live(s))return false;
     // Never submit a queued live text on the last sliver of a lease. The
     // ordinary follow timer obtains a new idle revision before dequeue.
@@ -838,9 +832,6 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   const incompatibleText='This chat can’t be read by this version of Remote.';
   const blockedText='Reload paused. Copy your draft or finish pending work in Pi first.';
   function samePause(s,p){return !!active(s)&&s.incompatible===p;}
-  function parkedReloadWork(p){
-    return !!p&&(p.reloadWork||p.queue.length>0||p.echo.some(item=>item.check)||!!p.download);
-  }
   function localReloadWork(s){
     return s.queue.length>0||s.echo.some(item=>item.check)||s.exchange||s.posting||s.sending||s.cancel||
       s.stopAsked||s.stopTicket&&!s.stopTicket.idle||s.question||question?.busy()||
@@ -849,7 +840,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   function reloadSafe(s){
     // At incompatibility the parked draft is already in the editor. An
     // anchor or emptied editor isn't pending work; unresolved work is.
-    return !s.incompatible?.blocked&&!parkedReloadWork(s.restore)&&!draft.value&&!s.request&&!s.busy&&
+    return !s.incompatible?.blocked&&!s.reloadWork&&!draft.value&&!s.request&&!s.busy&&
       active(s)?.state==='idle'&&!localReloadWork(s);
   }
   function paintIncompatible(s){
@@ -880,7 +871,6 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     disconnect(s);progress(false);dot.className='dot offline';
     // Never install the rejected snapshot or clear local media, question,
     // Stop/receipt state or text. Copy remains possible; writes stay fenced.
-    if(s.restore&&!draft.value){draft.value=s.restore.text;}
     const saved=drafts.get(s.target);
     if(!draft.value&&saved){draft.value=saved.text;draft.setSelectionRange(saved.start,saved.end);}
     if(saved)drafts.delete(s.target);
@@ -889,18 +879,23 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   async function request(s,input){
     if(!active(s)||s.request||s.failedHistory||s.incompatible)return;
-    const packet=input.media,posting=!!input.id,stopping=!!(input.stopProbe||input.stop),controller=s.request=new AbortController();
+    const packet=input.media,posting=!!input.id,stopping=!!(input.stopProbe||input.stop);
+    const reading=!stopping&&!posting&&!packet&&!input.answer&&!input.check;
+    if(s.returning&&!reading)return;
+    const controller=s.request=new AbortController();
     const ticket=input.stop?s.stopTicket:null;
     const start=performance.now(),timer=setTimeout(()=>controller.abort(),stopping&&input.stopProbe?2200:ttl);
     clearTimeout(s.poll);if(!stopping&&(!packet||input.revision))s.revision=null;
-    s.reading=!stopping&&!posting&&!packet&&!input.answer&&!input.check;
+    s.reading=reading;
     let outcome='unknown';
     if(posting){s.posting=true;s.notice='';}
     check();
     try{
       if(!active(s))return;
       let x,left;
-      const follow=s.reading&&!input.page&&active(s).push&&!s.legacy;
+      // A signed POST can report definitive denial; an upgrade failure
+      // cannot. Rebind a live socket only after the complete fresh read.
+      const follow=s.reading&&!s.returning&&!input.page&&active(s).push&&!s.legacy;
       const socket=follow||posting&&!input.attachment&&s.link?.ready;
       if(socket){
         const reply=await transmit(s,follow?{...input,follow:true,tail:true}:input,controller);
@@ -925,7 +920,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         headers:{'Content-Type':'application/json','X-Pinen-Window-Steps':'1','X-Pinen-Wide':'1',...(media?{'X-Pinen-Window-Features':'1','X-Pinen-Sent':'1'}:{}),
           ...(stopping?{'X-Pinen-Discovered-Stop':'1'}:{}),...(packet?{[MEDIA_HEADER]:input.direction==='up'?'1':'2'}:{}),...(input.attachment?{[ONE_SEND_HEADER]:'1'}:{}),
           ...(needsOneFile(input.attachment)?{[ONE_FILE_HEADER]:'1'}:{})},body:JSON.stringify(packetFor(s,input))});
-      if(!selected(s))return;
+      if(!selected(s)||controller.signal.aborted)return;
       if(stopping&&res.status===426){
         stopUnsupported=true;
         if(input.stop)reportStop(s,ticket,'unknown');
@@ -1068,7 +1063,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
               if(!lines.length||lines.length+prior.suffix.length>128)throw Error();
               lines=lines.concat(prior.suffix);joined=true;
             }
-            s.partial=null;s.known=x.snapshot;
+            // Until the new complete transcript is installed, neither its
+            // identity nor the superseded base can serve as an equality hint.
+            s.partial=null;s.known=null;
           }
         }
         components.marks?.step?.(log,s.partial?'page':'data');
@@ -1077,6 +1074,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         if(s.partial){
           if(s.link)s.link.ready=false;
           s.revision=null;
+          if(s.returning)return; // No partial page can replace the retained display or grant effects.
           // A validated non-working page supersedes the last activity timer,
           // but only the complete joined read may make the composer ready.
           if(x.state!=='working')progress(false);
@@ -1085,17 +1083,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
             clearTimeout(warning);s.waiting=false;s.loadingHistory=true;s.failures=0;
             earlier.textContent='Loading earlier messages…';log.inert=true;
             state.textContent=states[x.state];dot.className=`dot ${x.state}`;
-            // A newest-first suffix may omit the row being read. Leave the
-            // already authorized inert text preview in place until the join.
-            if(!(s.textOnly&&s.resumedTop!==undefined&&readingValid(s,historyText.get(s.target)))){
-              s.resumedTop=undefined;
-              // Never expose attachment controls or grant state from this view.
-              const moved=s.suffixTop!==undefined&&Math.abs(scroll.scrollTop-s.suffixTop)>1;
-              render(s,suffix.map(({role,text})=>({role,text})),true);
-              anchor?.(false);
-              if(s.restore?.reading?.snapshot&&!moved&&s.suffixTop!==null)s.suffixTop=scroll.scrollTop;
-              else s.suffixTop=null;
-            }
+            // Never expose attachment controls or grant state from this view.
+            render(s,suffix.map(({role,text})=>({role,text})),true);
+            anchor?.(false);
           }else if(!s.ready)waiting(s);
           else if(x.state==='working'){
             // Signed activity is useful before the final page. Never
@@ -1115,24 +1105,10 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
           return;
         }
         s.failures=0;if(s.link)s.link.conflicts=0;
-        const resumed=s.textOnly&&s.resumedTop!==undefined;
-        const outside=s.restore?.reading?.snapshot?s.restore.reading:undefined;
-        const moved=outside&&(s.suffixTop===null||s.suffixTop!==undefined&&Math.abs(scroll.scrollTop-s.suffixTop)>1);
-        const anchor=resumed||outside&&!moved?undefined:readingAnchor(s);
-        // Do not send the parked identity back as `known`. Only a newly
-        // authorized complete read can confirm the out-of-cache ordinal.
-        const full=outside&&!moved&&!s.ready&&lines&&!Object.hasOwn(x,'drop')&&
-          performance.now()<Math.min(s.restore.until,deadline)?x.snapshot:undefined;
-        s.suffixTop=undefined;
+        const view=s.returning?viewport(s.rows):null;
+        const anchor=view?undefined:readingAnchor(s);
         s.failedHistory=s.loadingHistory=false;earlier.textContent='';
         const preserve=s.previewing&&s.key&&scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop>=56?scroll.scrollTop:null;
-        const saved=historyText.get(s.target);
-        // Read the current viewport before rendering the joined history.
-        // A deliberate move (including to the bottom) beats the parked row.
-        let reading;
-        if(readingValid(s,saved))reading=resumed&&Math.abs(scroll.scrollTop-s.resumedTop)>1?
-          readingPosition(s,saved,saved.first):s.restore.reading;
-        s.resumedTop=undefined;
         s.moving=null;s.textOnly=s.previewing=false;log.inert=false;forget(s.target);historyText.delete(s.target);
         clearTimeout(warning);s.waiting=false;
         s.readAt=performance.now();s.readMs=s.readAt-start;
@@ -1155,24 +1131,19 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         if(state.textContent!==caption)state.textContent=caption;
         if(s.notice===skew)s.notice='';
         s.revision=x.revision;if(draft.disabled)draft.disabled=false;
-        if(!s.restore&&drafts.has(s.target)){
+        // A return can be the first complete read since Back and reopen.
+        if(drafts.has(s.target)){
           const saved=drafts.get(s.target);drafts.delete(s.target);
           if(!draft.value){draft.value=saved.text;draft.setSelectionRange(saved.start,saved.end);}
         }
-        if(s.restore){
-          const p=s.restore;s.restore=null;
-          if(p.until>performance.now()){draft.value=p.text;s.queue=p.queue;s.echo=p.echo??[];s.notice=p.notice;s.queuePaused=p.queuePaused&&!!s.queue.length;s.stopNotice=p.stopNotice??s.stopNotice;}
-          else draft.value='';
-        }
+        if(view){expireQueue(s);s.queuePaused=!!s.queue.length;s.reloadWork=false;}
         if(lines&&JSON.stringify(lines)!==JSON.stringify(s.lines))s.echo=s.echo.filter(item=>item.status||item.check);
-        render(s,lines,x.earlier);
+        render(s,lines,x.earlier,view);
+        if(lines)s.known=x.snapshot;
         retainText(s);
-        if(outside&&!moved){
-          if(!restoreReading(s,outside,null,s.lines,false,full))scroll.scrollTop=scroll.scrollHeight;
-        }else if(resumed||reading&&!anchor){
-          if(!restoreReading(s,reading,saved,s.lines))scroll.scrollTop=scroll.scrollHeight;
-        }else if(!anchor&&preserve!==null)scroll.scrollTop=preserve;
-        showQuestion(s,prompt);s.ready=true;restorePick();anchor?.(joined);
+        if(!anchor&&preserve!==null)scroll.scrollTop=preserve;
+        showQuestion(s,prompt);s.ready=true;s.returning=false;restorePick();anchor?.(joined);
+        if(view){check();placeView(view);}
         // Only a fully applied logical snapshot (or exact unchanged) can
         // break an unsupported-read streak. A valid prefix cannot.
         return true;
@@ -1217,13 +1188,14 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   dialog.addEventListener('cancel',e=>{e.preventDefault();backToBots();});
   dialog.addEventListener('close',()=>{if(!dialog.open&&(current||parked))close();});
   function retireReason(target){
-    if(drafts.has(target)||parked?.target===target&&parked.text||current?.target===target&&draft.value)return 'draft';
+    if(drafts.has(target)||(parked?.target===target||current?.target===target)&&draft.value)return 'draft';
     if(parked?.target===target&&parked.queue?.length||current?.target===target&&current.queue.length)return 'queued';
     if(parked?.target===target||current?.target===target||dialog.open)return 'busy';
   }
   return {check,close,suspend,inventory,retireReason,hasDraft:()=>drafts.size>0,opened:pc=>dialog.open&&(!pc||pc===device(current?.target??parked?.target)),open(target,label){
-    if(current||!lookup(target))return;
-    const s=session(target);
+    const row=lookup(target);
+    if(current||parked||!row)return;
+    const s=session(target,row);
     components.marks?.chat(log,send,()=>selected(s)&&!s.replaced&&!document.querySelector('dialog[open]:not(#bots-menu):not(#window-chat)'),
       ()=>!!active(s)&&live(s)&&s.ready&&!!s.revision&&!s.request&&!s.busy&&!s.sending&&!s.queue.length);
     identify(label);dialog.showModal();

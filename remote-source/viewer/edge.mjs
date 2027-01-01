@@ -789,8 +789,11 @@ export async function viewer(r, env, verify = access) {
       headers.set('Content-Type','text/javascript; charset=utf-8');
       headers.set('Content-Security-Policy',"default-src 'none'; script-src 'self'; connect-src 'none'");
     }
-    // Only allowlisted static files. Never cache the entry page, service
-    // worker, API responses, signed-in content or denied requests.
+    // The authenticated HTML shell may be kept privately but must revalidate.
+    // Signed data, service worker and denial/error responses stay no-store.
+    if(r.method==='GET'&&url.pathname==='/'&&asset.status===200&&/^text\/html(?:\s*;|$)/i.test(headers.get('Content-Type'))){
+      headers.set('Cache-Control','private, no-cache');
+    }
     if(asset.status===200&&url.pathname!=='/'&&url.pathname!==PUSH_SW){
       const art=/\.(svg|woff2)$/.test(url.pathname);
       headers.set('Cache-Control',art?'private, max-age=86400':'private, no-cache');
