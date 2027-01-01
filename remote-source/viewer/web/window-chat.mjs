@@ -21,12 +21,20 @@ function literal(text){
   return text.trim()&&utf8.encode(text).length<=32768&&!/^[^\S\n]*[!/]/m.test(text)&&
     !/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(text.replace(/[\t\n]/g,''));
 }
-export function messages(x,result=[]){
+const unsupportedHistory=Symbol('unsupported history row');
+// Only a bounded simple typed history row is classifiable. Malformed
+// known rows, unsupported packet envelopes and transport errors stay on
+// their ordinary recovery path; no unknown row can reach rendering.
+const futureRole=line=>exact(line,['role','text'])&&typeof line.role==='string'&&/^[a-z][a-z0-9-]{0,31}$/.test(line.role)&&
+  !['user','assistant','peer'].includes(line.role)&&displayText(line.text);
+export function messages(x,result=[],classify=false){
   if(!exact(x,['state','revision','earlier','lines',...(opaque(x?.snapshot)?['snapshot']:[]),...(opaque(x?.next)?['next']:[])])||
     x.next&&(!x.snapshot||x.revision!==null||!x.lines?.length)||!Object.hasOwn(states,x.state)||
     typeof x.state!=='string'||typeof x.earlier!=='boolean'||!(x.revision===null||x.state==='idle'&&opaque(x.revision))||
     !Array.isArray(x.lines)||x.lines.length>64)return null;
+  let unsupported=false;
   for(const line of x.lines){
+    if(classify&&futureRole(line)){unsupported=true;result.push({role:line.role});continue;}
     if(line?.role==='peer'){
       const p=line.peer;
       if(!exact(line,['role','text','peer'])||!displayText(line.text)||!exact(p,['action','direction','bot','pc','outcome'])||
@@ -38,7 +46,7 @@ export function messages(x,result=[]){
     if(more){if(result.at(-1)?.role!==line.role)return null;result.at(-1).text+=line.text;}
     else result.push({...line});
   }
-  return result;
+  return unsupported?unsupportedHistory:result;
 }
 
 // The Bots dialog continues renewing its signed inventory underneath this
@@ -54,7 +62,10 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   stopButton.type='button';stopButton.className='pr-button';stopButton.textContent='Stop';stopButton.hidden=true;
   const resumeQueue=document.createElement('button');
   resumeQueue.type='button';resumeQueue.className='pr-button';resumeQueue.textContent='Resume queue';resumeQueue.hidden=true;
-  header.append(stopButton,resumeQueue);
+  const updateButton=document.createElement('button');
+  updateButton.type='button';updateButton.className='pr-button';updateButton.textContent='Reload Remote';updateButton.hidden=true;
+  header.append(stopButton,resumeQueue,updateButton);
+  state.setAttribute('aria-live','polite');
   let stopTimer,stopUnsupported=!document.querySelector('meta[name="pinen-discovered-stop"][content="on"]');
   // Nil is a signed cache miss on older windows. Only a signed v8 cursor
   // in direct response to that opt-in identifies a whole-message suffix.
@@ -75,7 +86,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     draft.placeholder=label?`Message ${label}…`:'';draft.setAttribute('aria-label',`Message ${label}`);
   }
   function resetView(){
-    clearTimeout(stopTimer);stopButton.hidden=true;stopButton.disabled=true;resumeQueue.hidden=true;
+    clearTimeout(stopTimer);stopButton.hidden=true;stopButton.disabled=true;resumeQueue.hidden=true;updateButton.hidden=true;
     progress(false);components.clearLocal();dot.className='dot offline';
     identify('');state.textContent=note.textContent=earlier.textContent='';log.replaceChildren();
   }
@@ -164,7 +175,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     }catch{discardSpare();}
   }
   function saveDraft(s){
-    if(!s?.ready||!selected(s)||s.replaced||s.posting||picker||controls.streaming())return;
+    if(!s||!s.ready&&!s.incompatible||!selected(s)||s.replaced||s.posting||picker||controls.streaming())return;
     drafts.delete(s.target);
     if(!draft.value)return;
     drafts.set(s.target,{text:draft.value,start:draft.selectionStart,end:draft.selectionEnd});
@@ -173,7 +184,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     for(const [key,p] of previews)if(!target||target===key){clearTimeout(p.timer);previews.delete(key);}
   }
   function waiting(s){
-    if(!s||s.waiting||s.replaced)return;
+    if(!s||s.waiting||s.replaced||s.incompatible)return;
     // An unavailable or recovering read cannot confirm ongoing activity.
     // Hide the running timer without granting a send or discarding the queue.
     s.waiting=true;progress(false);state.textContent='';dot.className='dot offline';clearTimeout(warning);
@@ -193,7 +204,10 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     const p={target:s.target,deadline:s.deadline,lines:s.lines,earlier:s.earlier,steps:s.steps,known:s.known};
     previews.set(p.target,p);
     p.timer=setTimeout(()=>{
-      if(current?.previewing&&current.target===p.target){current.previewing=false;current.key=null;log.replaceChildren();draft.value='';}
+      if(current?.previewing&&current.target===p.target){
+        current.previewing=false;current.key=null;log.replaceChildren();
+        if(!current.incompatible)draft.value='';
+      }
       forget(p.target);
     },Math.max(0,Math.ceil(p.deadline-performance.now())));
   }
@@ -220,7 +234,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(input.target!==s.target)throw Error();
     return route(s)?{...input,target:s.target.slice(s.target.indexOf(':')+1)}:input;
   };
-  const session=target=>({target,lines:[],queue:[],echo:[],failures:0});
+  const session=target=>({target,lines:[],queue:[],echo:[],failures:0,unsupported:0});
   const scope=()=>current&&active(current)&&live(current)&&!document.hidden?current:null;
   const files=document.createElement('section');files.className='window-files';log.after(files);
   const media=components.hasMedia?mediaView({...components,scope:()=>scope()?.lane,binding:()=>scope()?.tab,
@@ -261,9 +275,12 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     }
     check();
   }}):null;
+  function validQuestion(q){
+    return question&&questionFrame(q,'phone-question-show')&&q.card&&withinQuestionFrame(JSON.stringify(q))&&q.base===0&&opaque(q.g)&&opaque(q.id);
+  }
   function showQuestion(s,q){
     if(!q){if(s.question){s.question=null;question?.sync();}return;}
-    if(!question||!questionFrame(q,'phone-question-show')||!q.card||!withinQuestionFrame(JSON.stringify(q))||q.base!==0||!opaque(q.g)||!opaque(q.id))throw Error();
+    if(!validQuestion(q))throw Error();
     if(sameQuestion(s.question,q)){
       if(s.question.content!==JSON.stringify(q.card))throw Error();
       return;
@@ -377,7 +394,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
             dot.className='dot working';state.textContent=states.working;
             progress(true,true);draft.placeholder='Queue a message';check();return;
           }
-          applyRead(s,{known:x.known},x.output,Math.min(s.deadline,performance.now()+x.remainingMs),performance.now());
+          // A push is not a completed request. Reject it, but do not
+          // count it as a solicited unsupported read or reuse its base.
+          if(applyRead(s,{known:x.known},x.output,Math.min(s.deadline,performance.now()+x.remainingMs),performance.now()))s.unsupported=0;
           check();
           // On a slow link renew behind an already displayed reply, not
           // ahead of its tail delta or on the next tap. This is a read only.
@@ -422,7 +441,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   const nextRead=s=>({target:s.target,...(s.partial?{page:s.partial.next}:s.known?{known:s.known}:
     !s.ready&&!route(s)?{known:newest}:{})});
   function schedule(s,soon){
-    if(!active(s)||s.exchange||s.request||s.failedHistory)return;
+    if(!active(s)||s.exchange||s.request||s.failedHistory||s.incompatible)return;
     clearTimeout(s.poll);
     const cancel=s.cancel;s.cancel=null;
     if(cancel&&cancel.lane===s.lane&&sendFrame(cancel.lane,cancel.msg,cancel.direction))return;
@@ -468,6 +487,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     // Only screened text may preview after fresh catalog AND inventory.
     forget();discardSpare();tried=canWarm=false;
     const s=current;if(!s)return;
+    const pending=localReloadWork(s)||parkedReloadWork(s.restore)||s.incompatible?.blocked;
     if(picker&&picker.target===s.target&&!s.posting){picker.interrupted=true;picker.token=null;}
     else picker=undefined;
     // An in-flight write is only ever restored as a status check.
@@ -475,6 +495,14 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       echo:[...s.echo,...(s.sending?[{...s.sending,check:true}]:[])].slice(-16),
       notice:s.posting?unknown:s.notice,queuePaused:s.queuePaused,
       stopNotice:s.stopAsked?'Stop not confirmed. Check Pi.':s.stopNotice,reading:parkReading(s),until:performance.now()+120000};
+    // Keep only a local veto for work not otherwise representable after
+    // parking (e.g. a question or active transfer), never a capability.
+    if(pending)parked.reloadWork=true;
+    if(s.incompatible){
+      // Keep edits to the copyable draft, not previously parked text.
+      parked={...parked,text:draft.value,incompatible:{target:s.incompatible.target,
+        blocked:!!pending,note:s.incompatible.note}};
+    }
     if(receiving())parked.download={g:s.lane.g,mode:s.mode,tab:s.tab};
     current=undefined;disconnect(s);question?.reset();
     clearTimeout(s.poll);clearTimeout(s.expiry);s.request?.abort();
@@ -482,8 +510,10 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     draft.value='';draft.disabled=send.disabled=true;
     resetView();
   }
-  function reconnect(s,readConflict=false){
-    if(!selected(s)||s.replaced)return;
+  function reconnect(s,readConflict=false,unsupported=false){
+    if(!selected(s)||s.replaced||s.incompatible)return;
+    if(!unsupported)s.unsupported=0;
+    if(unsupported)s.loadingHistory=false;
     if(s.loadingHistory){
       if(!active(s))return close(false,device(s.target));
       if(readConflict&&!s.restarted&&!s.failedHistory){
@@ -510,7 +540,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     // Explicit denial, removal, hiding and close still use full teardown.
     s.catching=true;
     waiting(s);
-    components.clearLocal();
+    if(!unsupported)components.clearLocal();
     check();
     if(!s.request)schedule(s);
   }
@@ -539,18 +569,32 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(parked&&!current){
       const p=parked;parked=undefined;
       identify(row.name);
-      current=session(target);if(p.until>performance.now())current.restore=p;
-      waiting(current);previewLast(current);void request(current,nextRead(current));
-    }else if(current&&!current.request&&!current.exchange&&(current.failures||current.queue.length&&row.state==='idle')){
+      current=session(target);
+      if(p.incompatible){
+        // Same generation, newly confirmed inventory. No stale cursor or
+        // grant crosses this boundary, but local work/stopped reads do.
+        current.incompatible=p.incompatible;current.catching=true;
+        current.queue=p.queue;current.echo=p.echo;current.queuePaused=p.queuePaused;
+        current.stopNotice=p.stopNotice;draft.value=p.text;draft.disabled=false;
+        drafts.delete(target);previewLast(current);draft.value=p.text;paintIncompatible(current);check();
+      }else{
+        if(p.until>performance.now())current.restore=p;
+        waiting(current);previewLast(current);void request(current,nextRead(current));
+      }
+    }else if(current&&!current.incompatible&&!current.request&&!current.exchange&&(current.failures||current.queue.length&&row.state==='idle')){
       identify(row.name);void request(current,nextRead(current));
     }
   }
-  function capabilities(s,mask,stream){
+  function streamMode(stream){
     const mode=stream?.mode??0;
     if(stream&&(!media||!mediaId(stream.g)||![1,2,3].includes(mode)||
        !exact(stream,['g','mode',...(stream.offer?['offer']:[])])))throw Error();
     const offer=stream?.offer;
     if(offer&&(!(mode&2)||!mediaFrame(offer)||offer.t!=='media-offer'||offer.g!==stream.g||offer.base!==0))throw Error();
+    return mode;
+  }
+  function capabilities(s,mask,stream,mode){
+    const offer=stream?.offer;
     if(s.lane?.g!==stream?.g||s.mode!==mode||s.regrant){
       const saved=s.restore?.download??(s.regrant?{g:s.lane?.g,mode:s.mode,tab:s.tab}:null);
       const resume=saved&&saved.g===stream?.g&&saved.mode===mode&&(mode&2);
@@ -631,7 +675,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   function check(){
     const s=current;
-    const asking=!!question?.busy();
+    const asking=!!question?.busy()&&!s?.incompatible;
     if(form.hidden!==asking)form.hidden=asking;
     dock.inert=!!s?.catching||!!s?.request||!!s?.exchange;
     files.inert=!!s?.catching||!!s?.request&&!s.exchange;
@@ -643,7 +687,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(!row||!live(s))s.revision=null;
     const chip=controls.hasChip();
     const error=draft.value&&!literal(draft.value);
-    const locked=!!s.posting&&!s.sending||controls.streaming();
+    const locked=!s.incompatible&&(!!s.posting&&!s.sending||controls.streaming());
     if(draft.readOnly!==locked)draft.readOnly=locked;
     const disabled=!!(asking||picker||locked||s.exchange||receiving()||error||!s.ready||!row||!live(s)||
       (chip?(!s.revision||s.request||s.queue.length||!controls.canSend()||controls.blocked()):!draft.value||s.queue.length>=16));
@@ -764,7 +808,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   // Dequeue BEFORE fetch. Only never-submitted text waits for a fresh idle grant.
   function drain(s,tap){
-    if(!active(s)||s.request||s.exchange||s.queuePaused||!s.queue.length||s.sending||s.partial||s.question||controls.streaming())return false;
+    if(!active(s)||s.incompatible||s.request||s.exchange||s.queuePaused||!s.queue.length||s.sending||s.partial||s.question||controls.streaming())return false;
     while(s.queue.length&&s.queue[0].expires<=performance.now()){
       const expired=s.queue.shift();if(!draft.value)draft.value=expired.text;
       s.notice='Queue expired. Check the draft.';render(s);
@@ -791,13 +835,65 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     }else render(s);
     return true;
   }
+  const incompatibleText='This chat can’t be read by this version of Remote.';
+  const blockedText='Reload paused. Copy your draft or finish pending work in Pi first.';
+  function samePause(s,p){return !!active(s)&&s.incompatible===p;}
+  function parkedReloadWork(p){
+    return !!p&&(p.reloadWork||p.queue.length>0||p.echo.some(item=>item.check)||!!p.download);
+  }
+  function localReloadWork(s){
+    return s.queue.length>0||s.echo.some(item=>item.check)||s.exchange||s.posting||s.sending||s.cancel||
+      s.stopAsked||s.stopTicket&&!s.stopTicket.idle||s.question||question?.busy()||
+      picker||controls.hasChip()||controls.blocked()||controls.streaming()||transfer?.status('up')||transfer?.status('down');
+  }
+  function reloadSafe(s){
+    // At incompatibility the parked draft is already in the editor. An
+    // anchor or emptied editor isn't pending work; unresolved work is.
+    return !s.incompatible?.blocked&&!parkedReloadWork(s.restore)&&!draft.value&&!s.request&&!s.busy&&
+      active(s)?.state==='idle'&&!localReloadWork(s);
+  }
+  function paintIncompatible(s){
+    const p=s.incompatible;
+    state.textContent=p.note||(p.target?'Update available, tap to reload':incompatibleText);
+    updateButton.hidden=!p.target;updateButton.disabled=!!p.applying;
+  }
+  async function probeChatUpdate(s,p){
+    const result=await components.probeChatUpdate?.(()=>samePause(s,p));
+    if(!samePause(s,p))return;
+    if(result?.kind==='available'){p.target=result.target;paintIncompatible(s);}
+  }
+  updateButton.onclick=async e=>{
+    const s=current,p=s?.incompatible;
+    if(!e.isTrusted||!p?.target||p.applying||!samePause(s,p))return;
+    p.applying=true;p.note='';paintIncompatible(s);
+    const result=await components.applyChatUpdate?.(p.target,dialog,()=>samePause(s,p)&&reloadSafe(s));
+    if(!samePause(s,p)||result?.kind==='reloading')return;
+    p.applying=false;
+    if(result?.kind==='blocked')p.note=blockedText;
+    else p.target=undefined;
+    paintIncompatible(s);
+  };
+  function unsupportedRead(s){
+    if(++s.unsupported<3){reconnect(s,false,true);return;}
+    s.incompatible={};s.revision=null;s.partial=null;s.catching=true;
+    clearTimeout(s.poll);clearTimeout(s.expiry);clearTimeout(warning);clearTimeout(stopTimer);
+    disconnect(s);progress(false);dot.className='dot offline';
+    // Never install the rejected snapshot or clear local media, question,
+    // Stop/receipt state or text. Copy remains possible; writes stay fenced.
+    if(s.restore&&!draft.value){draft.value=s.restore.text;}
+    const saved=drafts.get(s.target);
+    if(!draft.value&&saved){draft.value=saved.text;draft.setSelectionRange(saved.start,saved.end);}
+    if(saved)drafts.delete(s.target);
+    draft.disabled=false;earlier.textContent='';paintIncompatible(s);
+    void probeChatUpdate(s,s.incompatible);
+  }
   async function request(s,input){
-    if(!active(s)||s.request||s.failedHistory)return;
+    if(!active(s)||s.request||s.failedHistory||s.incompatible)return;
     const packet=input.media,posting=!!input.id,stopping=!!(input.stopProbe||input.stop),controller=s.request=new AbortController();
     const ticket=input.stop?s.stopTicket:null;
     const start=performance.now(),timer=setTimeout(()=>controller.abort(),stopping&&input.stopProbe?2200:ttl);
     clearTimeout(s.poll);if(!stopping&&(!packet||input.revision))s.revision=null;
-    s.reading=!stopping&&!posting&&!packet&&!input.answer;
+    s.reading=!stopping&&!posting&&!packet&&!input.answer&&!input.check;
     let outcome='unknown';
     if(posting){s.posting=true;s.notice='';}
     check();
@@ -808,8 +904,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       const socket=follow||posting&&!input.attachment&&s.link?.ready;
       if(socket){
         const reply=await transmit(s,follow?{...input,follow:true,tail:true}:input,controller);
-        if(!active(s))return;
+        if(!active(s)||controller.signal.aborted)return;
         if(follow&&!s.established&&reply.code===426){
+          s.unsupported=0;
           disconnect(s);s.legacy=true;return;
         }
         if(posting&&[409,429].includes(reply.code)){outcome='refused';return;}
@@ -886,9 +983,11 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         if(x.outcome==='accepted'){outcome='received';s.notice='';s.fast=performance.now()+5000;}
         else if(x.outcome==='refused'){outcome='refused';}
         else s.notice=unknown;
-      }else if(!s.failedHistory)applyRead(s,input,x,start+left,start);
-    }catch{
+      }else if(!s.failedHistory&&applyRead(s,input,x,start+left,start))s.unsupported=0;
+    }catch(error){
       if(current!==s)return;
+      if(s.reading&&!controller.signal.aborted&&error===unsupportedHistory&&active(s)){unsupportedRead(s);return;}
+      if(s.reading)s.unsupported=0;
       if(stopping){if(input.stop)reportStop(s,ticket,'unknown');}
       else if(input.answer){question.reset(true);s.notice='Answer not confirmed. Check Pi.';}
       else if(posting){s.notice='';if(s.link)reconnect(s);}
@@ -924,7 +1023,8 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
           const {steps:unused,...rest}=x;x=rest;
         }
         if(Object.hasOwn(x,'question')){
-          if(!prompt||x.next||x.revision!==null)throw Error();const {question:unused,...rest}=x;x=rest;
+          if(!validQuestion(prompt)||x.next||x.revision!==null||sameQuestion(s.question,prompt)&&s.question.content!==JSON.stringify(prompt.card))throw Error();
+          const {question:unused,...rest}=x;x=rest;
         }
         if(Object.hasOwn(x,'stream')){
           if(!stream||x.next)throw Error();const {stream:unused,...rest}=x;x=rest;
@@ -933,7 +1033,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
           if(![1,2,3].includes(mask)||x.next)throw Error();
           const {one,...rest}=x;x=rest;
         }
+        const mode=streamMode(stream);
         let lines,suffix,joined=false;
+        const read=(body,base)=>messages(body,base?.map(line=>({...line})),true);
         if(input.known&&exact(x,['state','revision','unchanged'])){
           if(s.known!==input.known)throw Error();
           if(x.unchanged!==input.known||typeof x.state!=='string'||!Object.hasOwn(states,x.state)||
@@ -945,18 +1047,23 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
             const {drop,...body}=x;
             if(!input.known||s.known!==input.known||prior||x.next||!opaque(x.snapshot)||x.snapshot===input.known||
                !Number.isInteger(drop)||drop<0||drop>s.lines.length)throw Error();
-            const tail=messages(body);if(!tail||s.lines.length-drop+tail.length>128)throw Error();
+            const tail=read(body);
+            if(tail===unsupportedHistory){if(s.lines.length-drop+body.lines.length>128)throw Error();throw unsupportedHistory;}
+            if(!tail||s.lines.length-drop+tail.length>128)throw Error();
             lines=s.lines.slice(drop).concat(tail);
-          }else lines=messages(x,prior?.lines);
+          }else lines=read(x,prior?.lines);
           if(!lines)throw Error();
           if(x.next){
-            const seen=prior?.seen??new Set();if(seen.has(x.next)||seen.size>=128)throw Error();seen.add(x.next);
+            const seen=prior?.seen??new Set();if(seen.has(x.next)||seen.size>=128)throw Error();
+            if(x.next[14]==='8'&&(input.known!==newest||prior||s.ready))throw Error();
+            if(lines===unsupportedHistory)throw unsupportedHistory;
+            seen.add(x.next);
             if(x.next[14]==='8'){
-              if(input.known!==newest||prior||s.ready)throw Error();
               suffix=lines;lines=[];
             }
             s.partial={lines,seen,next:x.next,snapshot:x.snapshot,earlier:x.earlier,suffix:suffix??prior?.suffix};
           }else{
+            if(lines===unsupportedHistory)throw unsupportedHistory;
             if(prior?.suffix){
               if(!lines.length||lines.length+prior.suffix.length>128)throw Error();
               lines=lines.concat(prior.suffix);joined=true;
@@ -1030,7 +1137,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         clearTimeout(warning);s.waiting=false;
         s.readAt=performance.now();s.readMs=s.readAt-start;
         const caughtUp=s.catching;s.catching=false;
-        capabilities(s,mask,stream);
+        capabilities(s,mask,stream,mode);
         if(caughtUp)media?.changed();
         if(x.state!=='working'){
           if(s.stopAsked&&x.state==='idle'&&s.stopTicket){
@@ -1066,6 +1173,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
           if(!restoreReading(s,reading,saved,s.lines))scroll.scrollTop=scroll.scrollHeight;
         }else if(!anchor&&preserve!==null)scroll.scrollTop=preserve;
         showQuestion(s,prompt);s.ready=true;restorePick();anchor?.(joined);
+        // Only a fully applied logical snapshot (or exact unchanged) can
+        // break an unsupported-read streak. A valid prefix cannot.
+        return true;
   }
   send.addEventListener('click',()=>{
     check();const s=current;

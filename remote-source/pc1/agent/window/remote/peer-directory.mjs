@@ -6,7 +6,7 @@ import {profile} from './peer-wire.mjs';
 import {canonicalPath} from './gate.mjs';
 export const hint=b=>fileURLToPath(new URL('./windows-v1/'+chatTarget(b)+'.peer',import.meta.url));
 function ready(b){try{const f=hint(b),st=lstatSync(f);return st.size===3&&st.nlink===1&&canonicalPath(f,'file')&&readFileSync(f,'utf8')==='on\n';}catch{return false;}}
-export function directory({load,guard,project,pc,probe,mac,identity,observation,recent}){
+export function directory({load,loadPeer,clearPeer,guard,project,pc,probe,mac,identity,observation,recent}){
   const eligible=b=>b.chat===true&&!b.watch||pc==='pc1'&&!b.chat&&!!b.watch;
   function info(b,all){
     if(!eligible(b)||!b.tick||!b.sessionFile||!b.model||!['idle','working','waiting'].includes(b.state)||!recent(b)||
@@ -16,18 +16,29 @@ export function directory({load,guard,project,pc,probe,mac,identity,observation,
     if(profile(entry))return entry;
   }
   return {
-    async peers(){
-      guard();const before=load(true).filter(b=>eligible(b)&&b.tick&&b.state!=='closed'&&ready(b));
-      if(before.length>1000)return null;
-      const known=new Set(before.map(identity)),births=before.length?await probe([...new Set(before.map(b=>b.pid))]):new Map();
-      guard();const all=load(true),rows=[];
-      for(const b of all)if(known.has(identity(b))&&['idle','working','waiting'].includes(observation(b,births))){const item=info(b,all);if(item)rows.push(item);}
-      guard();return rows;
+    async peers(full){
+      const scan=pc==='pc1'&&typeof full==='boolean'&&loadPeer?loadPeer:()=>load(true);
+      try{
+        guard();const before=scan(full).filter(b=>eligible(b)&&b.tick&&b.state!=='closed'&&ready(b));
+        if(before.length>1000){clearPeer?.();return null;}
+        const known=new Set(before.map(identity)),births=before.length?await probe([...new Set(before.map(b=>b.pid))]):new Map();
+        guard();const all=scan(),rows=[];
+        for(const b of all)if(known.has(identity(b))&&['idle','working','waiting'].includes(observation(b,births))){const item=info(b,all);if(item)rows.push(item);}
+        guard();return rows;
+      }catch(error){clearPeer?.();throw error;}
     },
-    peerSeat(bot){
-      guard();const all=load(true),matches=all.filter(b=>eligible(b)&&chatTarget(b)===bot.target);
-      if(matches.length!==1)return;
-      const row=matches[0],item=info(row,all);guard();if(item&&item.name===bot.name&&item.key===bot.key)return row;
+    peerSeat(bot,full){
+      const observed=pc==='pc1'&&typeof full==='boolean'&&loadPeer;
+      try{
+        guard();
+        const selected=b=>eligible(b)&&chatTarget(b)===bot.target;
+        // Any unchanged matching row (including closed) is reread. New or
+        // changed rows are read regardless of their previous target.
+        const all=observed?loadPeer(full,selected):load(true),matches=all.filter(selected);
+        if(matches.length!==1)return;
+        const row=matches[0],item=info(row,all);guard();
+        if(item&&item.name===bot.name&&item.key===bot.key)return observed?structuredClone(row):row;
+      }catch(error){clearPeer?.();throw error;}
     }
   };
 }

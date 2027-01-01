@@ -246,7 +246,10 @@ const home=botsHome(botsMenu,bot=>{
     stopMenuRefresh();await refreshBots();return true;
   }catch{return false;}
 },{marks,listCurrent,retire:row=>retired.retire(row),project:row=>retired.project(row),clone,hasMedia,openImage:openFullImage,closeImage:closeFullImage,rows,updateRow,refreshDetails,
-  clearLocal:()=>{if(selection?.local)closeDetails();}},refreshWindows);
+  clearLocal:()=>{if(selection?.local)closeDetails();},
+  probeChatUpdate:valid=>updates?.probe(valid),
+  applyChatUpdate:(expected,dialog,valid)=>updates?.update(expected,()=>valid()&&refreshIdle(dialog)),
+},refreshWindows);
 const newBot = newBotSheet(byId,{
   minimize(){ if(botsMenu.open)home.focusStart(); },
   showStart:row=>{home.start(row);if(row?.bot){startConfirmedAt=performance.now();void refreshBots();}},
@@ -1826,14 +1829,16 @@ try{
     if(typeof history.state.pc==='string')restorePc=history.state.pc;
   }
 }catch{}
-function refreshIdle(){
-  if(signedOut || parkedTransfers.size || [...parkedViews.values()].some(v=>v.draft) || home.hasDraft() || document.querySelector('dialog[open]:not(#bots-menu)') || !panel.hidden || unsettled() ||
+function refreshIdle(except){
+  if(except && except!==byId('window-chat'))return false;
+  if(signedOut || parkedTransfers.size || [...parkedViews.values()].some(v=>v.draft) || home.hasDraft() ||
+     Array.from(document.querySelectorAll('dialog[open]:not(#bots-menu)')).some(open=>open!==except) || !panel.hidden || unsettled() ||
      newBot.holdRefresh() || alertSettings.busy() || document.activeElement===byId('phone-text') ||
      model.state.activity==='working' || performance.now()-startConfirmedAt<10_000)return false;
   const search=botsMenu.querySelector('[data-pr=bot-search]');
   return !botsMenu.open || (!search.value && document.activeElement!==search);
 }
-viewRefresh({loaded:document.querySelector?.('meta[name="pinen-view-version"]')?.content,
+const updates=viewRefresh({loaded:document.querySelector?.('meta[name="pinen-view-version"]')?.content,
   idle:refreshIdle,
   beforeReload:()=>{
     if(routedBot)history.replaceState(botsMenu.open?{pinenReturnToBots:true,pc:home.selectedPc()}:null,'',location.hash||`#${routedBot}`);

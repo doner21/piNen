@@ -11,22 +11,46 @@ export function viewRefresh({loaded, idle, beforeReload}) {
   const safe = () => foreground() && !reloading &&
     performance.now()-lastActivity >= quietMs && idle();
   const touch = () => {lastActivity = performance.now();};
+  // Compatibility reads never share the automatic navigation path. A
+  // document can announce a specific update only after a fresh version HEAD.
+  let manual, lifecycleEpoch=0;
+  async function readVersion(signal) {
+    const res = await fetch('/view-version',{method:'HEAD',credentials:'same-origin',mode:'same-origin',
+      redirect:'error',cache:'no-store',signal});
+    const target = res.headers.get('X-Pinen-View-Version');
+    if(res.status===204 && version(target) && target!==loaded)return target;
+  }
+  function reserve(target) {
+    const previous = JSON.parse(sessionStorage.getItem(attemptKey) ?? '[]');
+    const now = Date.now();
+    if (!Array.isArray(previous) || previous.some(p=>p.from === loaded && p.to === target) ||
+        now-(previous.at(-1)?.at ?? -Infinity) < reloadCooldownMs) return false;
+    sessionStorage.setItem(attemptKey,JSON.stringify([...previous.slice(-15),{from:loaded,to:target,at:now}]));
+    return true;
+  }
+  async function explicit(valid, expected) {
+    const safe=()=>foreground()&&!reloading&&valid();
+    if(manual||!safe())return {kind:'blocked'};
+    const epoch=lifecycleEpoch,controller=manual=new AbortController();
+    const bound=setTimeout(()=>controller.abort(),8000);
+    try{
+      const target=await readVersion(controller.signal);
+      if(epoch!==lifecycleEpoch||!safe())return {kind:'blocked'};
+      if(controller.signal.aborted||!target||expected&&target!==expected)return {kind:'incompatible'};
+      if(!expected)return {kind:'available',target};
+      if(!reserve(target))return {kind:'blocked'};
+      beforeReload();reloading=true;
+      location.reload();return {kind:'reloading'};
+    }catch{return {kind:'incompatible'};}
+    finally{clearTimeout(bound);if(manual===controller)manual=undefined;}
+  }
   async function check() {
     if (!safe() || current) return;
     const controller = current = new AbortController();
     const bound = setTimeout(()=>controller.abort(),8000);
     try {
-      const res = await fetch('/view-version',{method:'HEAD',credentials:'same-origin',mode:'same-origin',
-        redirect:'error',cache:'no-store',signal:controller.signal});
-      const target = res.headers.get('X-Pinen-View-Version');
-      if (current !== controller || controller.signal.aborted || res.status !== 204 || !version(target) || target === loaded || !safe()) return;
-      // Persist deduplication across the reload; if storage is unavailable,
-      // avoid auto-reload rather than risk a loop on split deployments.
-      const previous = JSON.parse(sessionStorage.getItem(attemptKey) ?? '[]');
-      const now = Date.now();
-      if (!Array.isArray(previous) || previous.some(p=>p.from === loaded && p.to === target) ||
-          now-(previous.at(-1)?.at ?? -Infinity) < reloadCooldownMs) return;
-      sessionStorage.setItem(attemptKey,JSON.stringify([...previous.slice(-15),{from:loaded,to:target,at:now}]));
+      const target=await readVersion(controller.signal);
+      if (current !== controller || controller.signal.aborted || !target || !safe() || !reserve(target)) return;
       reloading = true;
       beforeReload();
       location.reload();
@@ -39,7 +63,7 @@ export function viewRefresh({loaded, idle, beforeReload}) {
   }
   // Returning is navigation, not update consent. Restart the idle poll on
   // foregrounding; never carry a version check (or its result) across it.
-  function lifecycle(){current?.abort();arm();}
+  function lifecycle(){lifecycleEpoch++;current?.abort();manual?.abort();arm();}
   for (const type of ['pointerdown','keydown','input','submit','wheel']) document.addEventListener(type,touch,true);
   document.addEventListener('visibilitychange',lifecycle);
   addEventListener('blur',()=>{focused=false;lifecycle();});
@@ -47,4 +71,5 @@ export function viewRefresh({loaded, idle, beforeReload}) {
   addEventListener('pagehide',()=>{leaving=true;lifecycle();});
   addEventListener('pageshow',e=>{if(e.persisted){leaving=false;lifecycle();}});
   arm();
+  return {probe:valid=>explicit(valid),update:(expected,valid)=>version(expected)&&expected!==loaded?explicit(valid,expected):{kind:'incompatible'}};
 }
