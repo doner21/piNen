@@ -22,9 +22,10 @@ function local(p){
   return typeof p==='string'&&p.length<=4096&&/^[a-z]:\\/i.test(p)&&win32.normalize(p)===p&&
     p.slice(3).split('\\').every(s=>s&&!/[. ]$|[\x00-\x1f<>:"/|?*]/.test(s)&&!/^(?:aux|nul|prn|con|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s));
 }
-function load(includeExcluded=false,windowId){
+function load(includeExcluded=false,windowId){return validated(registry.readRows(includeExcluded,windowId),includeExcluded);}
+function validated(input,includeExcluded){
   const rows=[];
-  for(const b of registry.readRows(includeExcluded,windowId)){
+  for(const b of input){
     const timed=positive(b?.tick),managed=!b?.chat&&watchAddress(b?.watch);
     if(!exact(b,['version','window','generation','pid','started','cwd','id','sessionFile','model','label','state','heartbeat',
        ...(timed?['tick']:[]),...(b?.chat===true?['chat',...(timed&&b.push===true?['push',...(b.tail===true?['tail']:[])]:[])]:[]),
@@ -62,6 +63,8 @@ export function registryInventory({pc,namespaceKey,roster,current,chat,probe=pro
   let busy=false,closed=false;
   const life=pinFeature('lifecycle'),original=origins(mac,()=>!closed&&life?.()===true);
   let locations=new Map();
+  const peer=registry.peerReader?.();
+  function loadPeer(full,target){return validated(peer.read(full,target),true);}
   function guard(){if(closed||!enabled()||current()!==true)invalid();}
   function conflict(rows,b){
     return rows.some(other=>other!==b&&other.state!=='closed'&&(other.id===b.id||other.watch?.bot===b.watch.bot||
@@ -81,7 +84,7 @@ export function registryInventory({pc,namespaceKey,roster,current,chat,probe=pro
     return Object.freeze({target,session,type,state,name,...(open?{chat:true,...(!b.tick?{legacy:true}:b.push?{push:true,...(b.tail?{tail:true}:{})}:{})}:{}),folder:projectLabel(folder)&&redact(folder)===folder?folder:null});
   }
   return Object.freeze({
-    ...directory({load,guard,project,pc,probe:peerProbe,mac,identity,observation,recent}),
+    ...directory({load,loadPeer:peer?loadPeer:undefined,clearPeer:peer?.clear,guard,project,pc,probe:peerProbe,mac,identity,observation,recent}),
     remember(entry){guard();return original.record(entry);},
     async read(){
       if(busy||closed)return null;
@@ -206,6 +209,6 @@ export function registryInventory({pc,namespaceKey,roster,current,chat,probe=pro
       if(!b.chat||identity(b)!==hint.identity||chatTarget(b)!==target)return null;
       guard();return recent(b)&&(send?b.state==='idle':['idle','working','waiting'].includes(b.state))?b:null;
     },
-    close(){closed=true;seats.close();locations.clear();key.fill(0);}
+    close(){closed=true;peer?.clear();seats.close();locations.clear();key.fill(0);}
   });
 }

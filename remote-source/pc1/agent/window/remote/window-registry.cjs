@@ -132,8 +132,10 @@ function register(ctx,pi,guard){
     beat();
   },stop(reason){if(!done){quit=reason==='quit';beat(quit?'closed':'switching');finish();}}};
 }
-function readRows(all=false,windowId){
+function readRows(all=false,windowId){return sampleRows(all,windowId);}
+function sampleRows(all,windowId,peer){
   const dir=directory(),rows=[];
+  const prior=peer&&same(dir,peer.dir)?peer.rows:undefined,nextRows=peer?new Map():undefined;
   // The optional hint comes from a full local inventory, never a caller path.
   // A selected read still performs all the file and directory checks below.
   if(windowId!==undefined&&(all||!opaque(windowId)))fail();
@@ -155,7 +157,7 @@ function readRows(all=false,windowId){
   }
   for(const name of selected){
     const window=name.slice(0,-5);if(!opaque(window))fail();
-    const path=join(root,name);
+    const path=join(root,name),previous=prior?.get(name);
     // A heartbeat atomically replaces the file. Discard the entire sample
     // on that race and read the replacement once, under all the same checks.
     // No retry of a permit, dispatch, malformed row or in-place change.
@@ -163,6 +165,12 @@ function readRows(all=false,windowId){
       const st=stat(path);
       if(!file(st)||fs.realpathSync.native(path)!==path)fail();
       const stable=s=>same(st,s)&&file(s)&&st.size===s.size&&st.mtimeNs===s.mtimeNs&&st.ctimeNs===s.ctimeNs;
+      if(!attempt&&previous&&stable(previous.st)&&!peer.target?.(previous.row)){
+        const now=stat(path);
+        if(stable(now)){rows.push(previous.row);nextRows.set(name,previous);break;}
+        if(!attempt&&file(now)&&!same(st,now)&&same(dir,directory()))continue;
+        fail();
+      }
       const fd=fs.openSync(path,'r');
       try{
         const buf=Buffer.alloc(Number(st.size)+1);
@@ -172,10 +180,28 @@ function readRows(all=false,windowId){
           fail();
         }
         const text=buf.toString('utf8',0,buf.length-1),row=JSON.parse(text);
-        if(text!==JSON.stringify(row)+'\n'||row.window!==window)fail();rows.push(row);break;
+        if(text!==JSON.stringify(row)+'\n'||row.window!==window)fail();
+        rows.push(row);nextRows?.set(name,{st,row});break;
       }finally{fs.closeSync(fd);}
     }
   }
-  if(!same(dir,directory()))fail();return rows;
+  if(!same(dir,directory()))fail();
+  if(peer){peer.dir=dir;peer.rows=nextRows;}
+  return rows;
 }
-module.exports={register,readRows,TTL};
+// OFFLINE COPIES ONLY: reuse observations of the baseline atomic-replacement
+// writer. Matching stat data does not prove readability or detect out-of-band
+// edits that preserve metadata. No retained descriptors or authority.
+function peerReader(){
+  let dir,rows;
+  function clear(){dir=rows=undefined;}
+  return {
+    read(full,target){
+      const peer={dir,rows:full?undefined:rows,target};
+      try{const result=sampleRows(true,undefined,peer);dir=peer.dir;rows=peer.rows;return result;}
+      catch(error){clear();throw error;}
+    },
+    clear
+  };
+}
+module.exports={register,readRows,TTL,peerReader};
