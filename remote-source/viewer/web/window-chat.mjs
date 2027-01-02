@@ -58,6 +58,18 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   const note=footer.querySelector('.pr-feedback');note.dataset.pr='window-note';
   const log=hook(scroll,'thread'),draft=hook(form,'draft'),send=hook(form,'send');
   send.dataset.pr='window-send';log.classList.add('window');
+  const sendIcon=send.querySelector('.send-glyph'),waitingLabel=document.createElement('span');
+  waitingLabel.textContent='Sending…';waitingLabel.hidden=true;
+  waitingLabel.setAttribute('aria-hidden','true');send.append(waitingLabel);
+  function labelSend(waiting){
+    if(waitingLabel.hidden===!waiting)return;
+    waitingLabel.hidden=!waiting;
+    send.setAttribute('aria-label',waiting?'Sending…':'Send message');
+    if(sendIcon)sendIcon.style.display=waiting?'none':'';
+    send.style.width=waiting?'max-content':'';
+    send.style.justifySelf=waiting?'end':'';
+    send.style.paddingInline=waiting?'12px':'';
+  }
   const stopButton=document.createElement('button');
   stopButton.type='button';stopButton.className='pr-button';stopButton.textContent='Stop';stopButton.hidden=true;
   const resumeQueue=document.createElement('button');
@@ -90,7 +102,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     progress(false);components.clearLocal();dot.className='dot offline';
     identify('');state.textContent=note.textContent=earlier.textContent='';log.replaceChildren();
   }
-  let current,parked,warning;
+  let current,parked,warning,draftEdit=0;
   // Single document only. Keep complete display projections, not sessions,
   // connections, revisions, questions, pending input or transfer grants.
   const previews=new Map(),drafts=new Map();
@@ -117,42 +129,27 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(!lines.length)return;
     historyText.delete(s.target);
     if(historyText.size>=64)historyText.delete(historyText.keys().next().value);
-    historyText.set(s.target,{lines,earlier:s.earlier||lines.length<s.lines.length,first:s.lines.length-lines.length,stamp:{}});
+    historyText.set(s.target,{identity:s.identity,lines,earlier:s.earlier||lines.length<s.lines.length});
   }
-  // Park ordinals/offsets only, never more text. Outside the cache, the
-  // old snapshot is a local equality marker, not a cursor or grant.
-  function parkReading(s){
-    if(s.ready)return readingPosition(s,historyText.get(s.target),0,s.known);
-  }
-  function readingPosition(s,saved,first=0,snapshot){
-    if(scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop<56)return;
-    const top=scroll.getBoundingClientRect().top;
-    const rows=s.rows.filter(r=>r.item);
-    const row=rows.findIndex(r=>r.node.getBoundingClientRect().bottom>top);
-    if(row<0||row>=s.lines.length)return;
-    const index=first+row,y=rows[row].node.getBoundingClientRect().top-top;
-    if(saved&&index>=saved.first&&index<saved.first+saved.lines.length)return {index,stamp:saved.stamp,y};
-    if(opaque(snapshot)&&snapshot!==newest)return {index,snapshot,y};
-  }
-  function readingValid(s,saved){
-    return !!saved&&s.restore?.reading?.stamp===saved.stamp&&s.restore.until>performance.now();
-  }
-  function restoreReading(s,p,saved,lines,preview=false,snapshot){
-    if(!p)return false;
-    if(p.snapshot?preview||snapshot!==p.snapshot||!lines?.[p.index]:!saved||saved.stamp!==p.stamp)return false;
-    const index=preview?p.index-saved.first:p.index;
-    if(!preview&&!p.snapshot){
-      // Restore an unchanged position when the snapshot is unchanged or
-      // gains a suffix. Never guess from an equal line elsewhere.
-      for(let i=saved.first;i<=index;i++){
-        const prior=saved.lines[i-saved.first],fresh=lines?.[i];
-        if(!fresh||prior?.role!==fresh.role||prior?.text!==fresh.text)return false;
-      }
+  // Capture the live viewport, not a position from the moment we hid.
+  // A reader may scroll the inert transcript while a fresh read is pending.
+  function viewport(rows){
+    const top=scroll.scrollTop,bottom=scroll.scrollHeight-scroll.clientHeight-top<56;
+    const clip=scroll.getBoundingClientRect(),anchors=[];
+    if(!bottom)for(const {node,item} of rows??[]){
+      if(!item||node.parentNode!==log)continue;
+      const rect=node.getBoundingClientRect();
+      if(rect.bottom>clip.top&&rect.top<clip.bottom)anchors.push([node,rect.top-clip.top]);
     }
-    const row=s.rows.filter(r=>r.item)[index]?.node;
-    if(!row)return false;
-    scroll.scrollTop+=row.getBoundingClientRect().top-scroll.getBoundingClientRect().top-p.y;
-    return true;
+    return {top,bottom,anchors,replacements:new Map()};
+  }
+  function placeView({top,bottom,anchors,replacements}){
+    if(bottom){scroll.scrollTop=scroll.scrollHeight;return;}
+    for(const [old,y] of anchors){
+      const node=replacements.get(old)??old;
+      if(node.parentNode===log){scroll.scrollTop+=node.getBoundingClientRect().top-scroll.getBoundingClientRect().top-y;return;}
+    }
+    scroll.scrollTop=top;
   }
   function socket(query=''){
     const url=new URL('/newbot/window-live'+query,location.href);url.protocol=location.protocol==='https:'?'wss:':'ws:';
@@ -174,11 +171,19 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       ws.idle=setTimeout(drop,20000);
     }catch{discardSpare();}
   }
-  function saveDraft(s){
-    if(!s||!s.ready&&!s.incompatible||!selected(s)||s.replaced||s.posting||picker||controls.streaming())return;
+  function saveDraft(s,needsRead,keepUpload=false){
+    if(!s||!draft.value||controls.streaming()&&!keepUpload)return;
+    const prior=drafts.get(s.target);
+    drafts.set(s.target,{identity:s.identity,text:draft.value,start:draft.selectionStart,end:draft.selectionEnd,
+      direction:draft.selectionDirection,needsRead:needsRead||prior?.identity===s.identity&&prior.needsRead});
+  }
+  function restoreDraft(s,authorized=false){
+    const saved=drafts.get(s.target);
+    if(!saved)return;
+    if(saved.identity!==s.identity){drafts.delete(s.target);return;}
+    if(saved.needsRead&&!authorized)return;
     drafts.delete(s.target);
-    if(!draft.value)return;
-    drafts.set(s.target,{text:draft.value,start:draft.selectionStart,end:draft.selectionEnd});
+    if(!draft.value){draft.value=saved.text;draft.setSelectionRange(saved.start,saved.end,saved.direction);}
   }
   function forget(target){
     for(const [key,p] of previews)if(!target||target===key){clearTimeout(p.timer);previews.delete(key);}
@@ -201,12 +206,11 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(!s?.ready||!live(s)||s.partial||s.replaced||s.posting)return;
     forget(s.target);
     if(previews.size>=4)forget(previews.keys().next().value);
-    const p={target:s.target,deadline:s.deadline,lines:s.lines,earlier:s.earlier,steps:s.steps,known:s.known};
+    const p={target:s.target,identity:s.identity,deadline:s.deadline,lines:s.lines,earlier:s.earlier,steps:s.steps,known:s.known};
     previews.set(p.target,p);
     p.timer=setTimeout(()=>{
       if(current?.previewing&&current.target===p.target){
         current.previewing=false;current.key=null;log.replaceChildren();
-        if(!current.incompatible)draft.value='';
       }
       forget(p.target);
     },Math.max(0,Math.ceil(p.deadline-performance.now())));
@@ -214,12 +218,11 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   function previewLast(s){
     const p=previews.get(s.target);
     if(s.ready||s.previewing)return;
-    if(!p||s.target!==p.target||p.deadline<=performance.now()){
+    if(!p||s.identity!==p.identity||p.deadline<=performance.now()){
       const saved=historyText.get(s.target);
-      if(saved&&listLive()&&lookup(s.target)){
+      if(saved?.identity===s.identity&&listLive()&&lookup(s.target)){
         s.textOnly=s.previewing=true;log.inert=true;
         render(s,saved.lines,saved.earlier);
-        if(restoreReading(s,s.restore?.reading,saved,saved.lines,true))s.resumedTop=scroll.scrollTop;
       }
       return;
     }
@@ -234,14 +237,25 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(input.target!==s.target)throw Error();
     return route(s)?{...input,target:s.target.slice(s.target.indexOf(':')+1)}:input;
   };
-  const session=target=>({target,lines:[],queue:[],echo:[],failures:0,unsupported:0});
+  // The inventory target already includes the window/session generation.
+  // Also require the same observed device and window identity, not a label alias.
+  const identity=row=>JSON.stringify([row.pcId,row.target,row.type,row.name,row.folder]);
+  const session=(target,row)=>({target,identity:identity(row),lines:[],queue:[],echo:[],failures:0,unsupported:0});
   const scope=()=>current&&active(current)&&live(current)&&!document.hidden?current:null;
   const files=document.createElement('section');files.className='window-files';log.after(files);
+  let savedDownload,downloadTimer,savedUpload,uploadTimer;
   const media=components.hasMedia?mediaView({...components,scope:()=>scope()?.lane,binding:()=>scope()?.tab,
+    receiveBlocked:()=>!!savedDownload&&!savedDownload.state.reason,
     room:()=>JSON.stringify(['window',current.target,current.lane.g]),position:()=>current.lines.length,
     visible:()=>!!scope(),access:()=>!!scope()&&!current.posting&&!transfer.status('up'),sendFrame,
     change:()=>{if(current&&!current.resetting){attachments.changed();drawFiles();}},
-    uploaded:()=>{attachments.finishStream();draft.value='';current.notice='';}
+    allowUpload:()=>!savedUpload,
+    uploadInterrupted:state=>showInterruptedUpload(current,state),
+    uploaded:({after,text})=>{
+      attachments.finishStream();
+      if(after===draftEdit&&draft.value===text){draft.value='';drafts.delete(current.target);}
+      current.uploadRoute=undefined;current.notice='';
+    }
   }):null;
   const transfer=media?.transfer;
   const sent=media&&sentCards({...components,scope:()=>scope()?.mode&2?current.lane:null,
@@ -319,6 +333,90 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(bottom||reveal)scroll.scrollTop=scroll.scrollHeight;
   }
   function clearFiles(){sent?.reset();media?.reset();files.item=undefined;files.replaceChildren();}
+  function dropUpload(){clearTimeout(uploadTimer);uploadTimer=undefined;savedUpload=undefined;}
+  document.addEventListener('pinen-access-ended',dropUpload,{once:true});
+  function sweepUpload(){
+    if(!savedUpload||savedUpload.state.interrupted)return;
+    savedUpload.state=transfer.sweepDiscoveryUpload(savedUpload.state);
+    clearTimeout(uploadTimer);uploadTimer=undefined;
+    if(!savedUpload.state.interrupted)uploadTimer=setTimeout(sweepUpload,Math.max(1,transfer.discoveryUploadMs(savedUpload.state)));
+  }
+  function parkUpload(s){
+    if(!s?.lane||!transfer)return;
+    const tab=s.uploadRoute?.tab??s.tab, state=transfer.detachDiscoveryUpload();
+    if(state){savedUpload={target:s.target,identity:s.identity,tab,state};sweepUpload();}
+    else if(savedUpload?.target===s.target)savedUpload.proof=undefined;
+  }
+  function showInterruptedUpload(s,state){
+    if(s!==scope())return;
+    s.uploadRoute=undefined;
+    if(state.committed){
+      attachments.finishStream();s.notice='Upload not confirmed. Check this chat before sending again.';
+    }else if(!attachments.restoreStream(state))s.notice='Upload interrupted. Choose the file again to send it.';
+    else s.notice='';
+    check();
+  }
+  function restoreUpload(s,stream,start){
+    const saved=savedUpload;
+    if(!saved||saved.target!==s.target||saved.proof===undefined||saved.proof>start||!active(s)||!listLive())return;
+    dropUpload();
+    if(saved.identity!==s.identity)return;
+    if(saved.state.interrupted||stream?.g!==saved.state.g||!(stream.mode&1)||!transfer.attachDiscoveryUpload(saved.state)){
+      showInterruptedUpload(s,saved.state.interrupted?saved.state:transfer.sweepDiscoveryUpload(saved.state,true));return;
+    }
+    s.uploadRoute={id:saved.state.id,tab:saved.tab,lane:s.lane};
+  }
+  function dropDownload(){clearTimeout(downloadTimer);downloadTimer=undefined;savedDownload=undefined;}
+  document.addEventListener('pinen-access-ended',dropDownload,{once:true});
+  function sweepDownload(){
+    if(!savedDownload)return;
+    savedDownload.state=transfer.sweepDiscoveryDownload(savedDownload.state);
+    clearTimeout(downloadTimer);downloadTimer=undefined;
+    if(!savedDownload.state.reason)downloadTimer=setTimeout(sweepDownload,Math.max(1,transfer.discoveryDownloadMs(savedDownload.state)));
+    else if(current)drawFiles();
+  }
+  function parkDownload(s){
+    if(!s?.lane||!transfer)return;
+    const state=transfer.detachDiscoveryDownload();if(!state)return;
+    // Receive is disabled in other chats while this document owns a
+    // resumable checkpoint. Only an expired/terminal record can be replaced.
+    const tab=s.downloadRoute?.id===state.id?s.downloadRoute.tab:s.tab;
+    savedDownload={target:s.target,identity:s.identity,tab,state};sweepDownload();
+  }
+  function restoreDownload(s,stream,start){
+    const saved=savedDownload;
+    // A confirmed inventory for this target must precede the complete
+    // history request. Ordinary polls in another chat cannot advance it.
+    if(!saved||saved.target!==s.target||saved.proof===undefined||saved.proof>start||!active(s)||!listLive())return;
+    if(saved.identity!==s.identity||stream?.g!==saved.state.g||!(stream.mode&2)){
+      dropDownload();drawFiles();return;
+    }
+    // A new offer supersedes an incomplete download, not a dispatched
+    // receipt. PC retains the previous exact-ID status beside its new offer.
+    if(stream.offer&&stream.offer.id!==saved.state.id&&!saved.state.committed){
+      dropDownload();drawFiles();return;
+    }
+    if(transfer.status('down')?.phase==='offered')transfer.withdrawOffer();
+    s.downloadRoute={id:saved.state.id,tab:saved.tab,lane:s.lane};
+    dropDownload();
+    if(!transfer.attachDiscoveryDownload(saved.state)){s.downloadRoute=undefined;return;}
+    if(!s.request)schedule(s);
+  }
+  function showDownloadOffer(s,stream){
+    const offer=stream?.offer, saved=savedDownload;
+    if(!offer){if(transfer?.status('down')?.phase==='offered')transfer.withdrawOffer();return;}
+    if(saved?.state.committed&&saved.target===s.target&&saved.identity===s.identity&&saved.state.g===stream.g)return;
+    const down=transfer.status('down');
+    if(down?.committed&&s.downloadRoute?.id===down.id){
+      // Keep the next offer off the previous receipt's lane. Do not cache
+      // its advertisement: publish only from a complete current read once
+      // the receipt is confirmed or has reached an honest unknown outcome.
+      if(down.id===offer.id||down.phase!=='unconfirmed')return;
+      transfer.dismiss('down',down.id);s.downloadRoute=undefined;
+      s.notice='Previous file receipt not confirmed. No new saved copy was created.';
+    }
+    transfer.frame(s.lane.ws,offer);
+  }
   // One bounded request at a time. Refresh the exact chat between chunks,
   // including a new one-use idle revision before publication. Never replay a POST.
   function sendFrame(lane,msg,direction){
@@ -335,6 +433,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   async function exchange(s,lane,msg,direction,fresh){
     const start=performance.now(),cancel=msg.t==='media-cancel';
+    let answer;
     try{
       if(msg.t==='media-finish'||performance.now()-s.readAt>1950){
         do{await request(s,nextRead(s));}while(scope()===s&&s.partial);
@@ -342,12 +441,20 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       const x=transfer.status(direction);
       if(scope()!==s||lane!==s.lane||performance.now()-start>=4900||fresh&&!s.revision||
          !cancel&&(x?.id!==msg.id||!['sending','receiving'].includes(x.phase)))return;
-      const answer=await request(s,{target:s.target,tab:s.tab,direction,media:msg,...(fresh?{revision:s.revision}:{})});
+      if(!cancel&&!(direction==='down'?transfer.canSendDownload(msg.id):transfer.canSendUpload(msg.id)))return;
+      const savedRoute=direction==='down'?s.downloadRoute:s.uploadRoute;
+      const tab=savedRoute?.lane===lane&&savedRoute.id===msg.id?savedRoute.tab:s.tab;
+      answer=await request(s,{target:s.target,tab,direction,media:msg,...(fresh?{revision:s.revision}:{})});
       if(answer&&!cancel&&scope()===s&&s.lane===lane)transfer.frame(lane.ws,answer);
       else if(!answer&&direction==='down'&&scope()===s&&!cancel)transfer.interrupted(lane,msg);
     }finally{
+      if(!answer&&direction==='up'&&!cancel&&scope()===s&&s.lane===lane)transfer.interrupted(lane,msg);
       s.exchange=false;
-      if(scope()===s){check();schedule(s,!transfer.status(direction)&&(msg.t==='media-finish'||msg.t==='media-received'));}
+      if(scope()===s){
+        const x=transfer.status(direction);
+        const statusSettled=msg.t==='media-status'&&direction==='down'&&(!x||x.phase==='unconfirmed');
+        check();schedule(s,statusSettled||!x&&(msg.t==='media-finish'||msg.t==='media-received'));
+      }
     }
   }
   // A route belongs to this document, target and socket only. Nothing in
@@ -369,7 +476,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(e.code!==4001)return lost();
       // Legacy hosts expose only one subscription. Wait for interaction
       // instead of starting a reconnect fight between unattended tabs.
-      s.replaced=s.catching=true;s.revision=null;clearTimeout(s.poll);clearTimeout(s.expiry);
+      s.replaced=s.catching=true;s.intent=s.revision=null;clearTimeout(s.poll);clearTimeout(s.expiry);
       disconnect(s);question?.reset();progress(false);dot.className='dot offline';
       state.textContent='Paused';check();
     };
@@ -439,16 +546,17 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     });
   }
   const nextRead=s=>({target:s.target,...(s.partial?{page:s.partial.next}:s.known?{known:s.known}:
-    !s.ready&&!route(s)?{known:newest}:{})});
+    !s.returning&&!s.ready&&!route(s)?{known:newest}:{})});
   function schedule(s,soon){
     if(!active(s)||s.exchange||s.request||s.failedHistory||s.incompatible)return;
     clearTimeout(s.poll);
     const cancel=s.cancel;s.cancel=null;
     if(cancel&&cancel.lane===s.lane&&sendFrame(cancel.lane,cancel.msg,cancel.direction))return;
+    if(!s.partial&&!s.returning&&(transfer?.continueDiscoveryDownload()||transfer?.continueDiscoveryUpload()))return;
     const quick=s.busy||s.queue.length||s.fast>performance.now();
     // Count time spent reading toward the busy poll period. No overlap or idle speed-up.
     const gap=quick?Math.max(80,350-(s.readMs??0)):1800;
-    if(s.link?.ready&&!s.failures&&!s.partial&&!s.catching&&!s.regrant&&!soon){
+    if(s.link?.ready&&!s.failures&&!s.partial&&!s.catching&&!soon){
       // The PC's budget also pays for the signed inventory's return trip
       // and the SDK reserves 500 ms for acknowledgement. Renew the follow
       // early; a change near expiry must not keep postponing that renewal.
@@ -458,8 +566,8 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       s.partial?0:s.moving?80:soon?40:Math.max(80,Math.min(gap,(s.deadline-performance.now())/2));
     s.poll=setTimeout(()=>request(s,nextRead(s)),delay);
   }
-  // A native chooser can hide the browser. Keep only the local selection and
-  // opaque target across that interruption, never a grant, history or draft.
+  // A native chooser can hide the browser. Its local selection must open
+  // a new attachment session; never carry its old attachment token forward.
   let picker;
   controls.bind({...attachments,
     open(source){
@@ -482,33 +590,37 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     else if(p.file)s.notice='This window no longer accepts that attachment.';
     check();
   }
-  function suspend(){
-    // No short projection, delta cursor or connection crosses suspension.
-    // Only screened text may preview after fresh catalog AND inventory.
+  function suspend(keepIntent=false){
     forget();discardSpare();tried=canWarm=false;
-    const s=current;if(!s)return;
-    const pending=localReloadWork(s)||parkedReloadWork(s.restore)||s.incompatible?.blocked;
+    const s=current;
+    if(!s){if(parked&&!keepIntent){parked.intent=null;check();}return;}
+    const view=viewport(s.rows);
+    const reloadWork=!!(s.reloadWork||localReloadWork(s)||s.incompatible?.blocked);
     if(picker&&picker.target===s.target&&!s.posting){picker.interrupted=true;picker.token=null;}
     else picker=undefined;
-    // An in-flight write is only ever restored as a status check.
-    parked=s.restore??{target:s.target,text:picker||s.posting&&!s.sending?'':draft.value,queue:s.queue,
-      echo:[...s.echo,...(s.sending?[{...s.sending,check:true}]:[])].slice(-16),
-      notice:s.posting?unknown:s.notice,queuePaused:s.queuePaused,
-      stopNotice:s.stopAsked?'Stop not confirmed. Check Pi.':s.stopNotice,reading:parkReading(s),until:performance.now()+120000};
-    // Keep only a local veto for work not otherwise representable after
-    // parking (e.g. a question or active transfer), never a capability.
-    if(pending)parked.reloadWork=true;
-    if(s.incompatible){
-      // Keep edits to the copyable draft, not previously parked text.
-      parked={...parked,text:draft.value,incompatible:{target:s.incompatible.target,
-        blocked:!!pending,note:s.incompatible.note}};
-    }
-    if(receiving())parked.download={g:s.lane.g,mode:s.mode,tab:s.tab};
-    current=undefined;disconnect(s);question?.reset();
-    clearTimeout(s.poll);clearTimeout(s.expiry);s.request?.abort();
-    sent?.reset();media?.suspend();files.replaceChildren();controls.closeMenu();attachments.close();
-    draft.value='';draft.disabled=send.disabled=true;
-    resetView();
+    // Keep the painted transcript and editor in this document. The only
+    // wire value retained from a complete read is its equality hint, never
+    // a page cursor. A possibly submitted item can only be checked by ID.
+    parked={target:s.target,identity:s.identity,key:s.key,rows:s.rows,lines:s.lines,earlier:s.earlier,steps:s.steps,
+      known:(s.ready||s.returning)&&opaque(s.known)&&s.known!==newest?s.known:undefined,
+      queue:s.queue.map(({id,text,role,expires,edit})=>({id,text,role,expires,edit})),
+      echo:[...s.echo.map(item=>({...item})),...(s.sending?[{...s.sending,check:true}]:[])].slice(-16),
+      notice:s.posting?unknown:s.notice,stopNotice:s.stopAsked?'Stop not confirmed. Check Pi.':s.stopNotice,
+      intent:keepIntent?s.intent:null,reloadWork,
+      incompatible:s.incompatible&&{target:s.incompatible.target,blocked:reloadWork,note:s.incompatible.note}};
+    parkDownload(s);parkUpload(s);
+    current=undefined;
+    clearTimeout(warning);clearTimeout(stopTimer);clearTimeout(s.poll);clearTimeout(s.expiry);
+    s.request?.abort();disconnect(s);
+    // Old DOM handlers can still hold the detached session. Make that
+    // session inert and scrub its authority as well as rejecting callbacks.
+    Object.assign(s,{request:null,deadline:0,revision:null,partial:null,known:null,lane:null,tab:null,one:null,
+      question:null,stopGrant:null,stopTicket:null,cancel:null,timing:null,sending:null,intent:null,queue:[],echo:[],rows:[],uploadRoute:null});
+    log.inert=dock.inert=files.inert=true;
+    draft.readOnly=false;updateButton.disabled=true;
+    question?.reset();media?.suspend();clearFiles();controls.closeMenu();attachments.close();
+    progress(false);dot.className='dot offline';state.textContent=note.textContent=earlier.textContent='';
+    check();placeView(view);
   }
   function reconnect(s,readConflict=false,unsupported=false){
     if(!selected(s)||s.replaced||s.incompatible)return;
@@ -537,9 +649,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     }else disconnect(s);
     s.revision=null;s.partial=null;s.moving=null;s.failures++;
     // Keep the exact window’s rendered snapshot, not its permission to act.
-    // Explicit denial, removal, hiding and close still use full teardown.
+    // Explicit denial, removal and close still clear the projection.
     s.catching=true;
-    waiting(s);
+    if(!s.returning)waiting(s);
     if(!unsupported)components.clearLocal();
     check();
     if(!s.request)schedule(s);
@@ -555,33 +667,44 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(canWarm)prepare();else discardSpare();
       if(document.hidden)tried=false;
     }
-    if(confirmed)for(const key of [...previews.keys(),...drafts.keys()])if(affected(key)&&!lookup(key)&&!inconclusive?.(key)){
-      forget(key);drafts.delete(key);
+    if(confirmed){
+      for(const key of previews.keys())if(affected(key)&&!lookup(key)&&!inconclusive?.(key))forget(key);
+      for(const [key,saved] of drafts){
+        if(!affected(key))continue;
+        const row=lookup(key);
+        if(row&&saved.identity!==identity(row))drafts.delete(key);
+        else if(!row&&!inconclusive?.(key))saved.needsRead=true;
+      }
     }
-    if(document.hidden||!dialog.open)return;
-    const target=current?.target??parked?.target,row=lookup(target);
-    if(!affected(target))return;
-    if(!row){
-      if(confirmed&&!inconclusive?.(target))return close(false,pc);
-      if(current)reconnect(current);
+    for(const [saved,drop] of [[savedDownload,dropDownload],[savedUpload,dropUpload]])if(saved&&affected(saved.target)){
+      if(!confirmed||inconclusive?.(saved.target)||document.hidden)saved.proof=undefined;
+      else{
+        const match=lookup(saved.target);
+        if(!match||identity(match)!==saved.identity)drop();
+        else saved.proof??=performance.now();
+      }
+    }
+    if(!dialog.open)return;
+    const selection=current??parked,target=selection?.target,row=target&&lookup(target);
+    if(!selection||!affected(target))return;
+    if(confirmed&&!inconclusive?.(target)&&(!row||selection.identity!==identity(row)))return close(false,pc,!!row,true);
+    if(document.hidden)return;
+    if(!row||inconclusive?.(target)){
+      if(current?.returning)suspend(true);
+      else if(current)reconnect(current);
       return;
     }
     if(parked&&!current){
+      if(!confirmed||!listLive())return;
       const p=parked;parked=undefined;
-      identify(row.name);
-      current=session(target);
-      if(p.incompatible){
-        // Same generation, newly confirmed inventory. No stale cursor or
-        // grant crosses this boundary, but local work/stopped reads do.
-        current.incompatible=p.incompatible;current.catching=true;
-        current.queue=p.queue;current.echo=p.echo;current.queuePaused=p.queuePaused;
-        current.stopNotice=p.stopNotice;draft.value=p.text;draft.disabled=false;
-        drafts.delete(target);previewLast(current);draft.value=p.text;paintIncompatible(current);check();
-      }else{
-        if(p.until>performance.now())current.restore=p;
-        waiting(current);previewLast(current);void request(current,nextRead(current));
-      }
-    }else if(current&&!current.incompatible&&!current.request&&!current.exchange&&(current.failures||current.queue.length&&row.state==='idle')){
+      const s=current=Object.assign(session(target,row),p,{returning:true,catching:true,queuePaused:!!p.queue.length});
+      if(s.incompatible){
+        // Keep the stopped-read/manual update state, but only after a
+        // fresh exact inventory. Its previous asynchronous probe is dead.
+        paintIncompatible(s);check();
+        if(!s.incompatible.target)void probeChatUpdate(s,s.incompatible);
+      }else void request(s,nextRead(s));
+    }else if(current&&!current.incompatible&&!current.request&&!current.exchange&&(current.failures||current.queue.length&&!current.queuePaused&&row.state==='idle')){
       identify(row.name);void request(current,nextRead(current));
     }
   }
@@ -594,12 +717,11 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     return mode;
   }
   function capabilities(s,mask,stream,mode){
-    const offer=stream?.offer;
-    if(s.lane?.g!==stream?.g||s.mode!==mode||s.regrant){
-      const saved=s.restore?.download??(s.regrant?{g:s.lane?.g,mode:s.mode,tab:s.tab}:null);
-      const resume=saved&&saved.g===stream?.g&&saved.mode===mode&&(mode&2);
-      s.key=null;s.resetting=true;if(!resume)clearFiles();s.resetting=false;s.one=undefined;s.regrant=false;
-      s.mode=mode;s.tab=resume?saved.tab:crypto.randomUUID();
+    if(s.lane?.g!==stream?.g||s.mode!==mode){
+      if(!s.returning)s.key=null;
+      if(transfer?.status('up')){parkUpload(s);renew();}
+      s.resetting=true;clearFiles();s.resetting=false;s.one=undefined;
+      s.mode=mode;s.tab=crypto.randomUUID();s.downloadRoute=s.uploadRoute=undefined;
       s.lane=mode?{g:stream.g,base:0,ws:{bufferedAmount:0}}:null;
       if(mode)transfer.frame(s.lane.ws,{t:'media-ready',g:stream.g,base:0,mode});
       drawFiles();
@@ -609,29 +731,41 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(mask)attachments.oneSnapshot(s,mask);
       else attachments.changed();
     }
-    if(offer)transfer.frame(s.lane.ws,offer);
-    else if(transfer?.status('down')?.phase==='offered')transfer.withdrawOffer();
   }
-  function close(keep=false,pc){
+  function close(keep=false,pc,replaced=false,inventoryOnly=false){
     clearTimeout(warning);
-    if(keep===true){remember(current);saveDraft(current);}
-    else if(pc){
-      for(const key of new Set([...previews.keys(),...drafts.keys(),...historyText.keys()])){
-        if(device(key)===pc){forget(key);drafts.delete(key);clearText(key);}
+    const selection=current??parked;
+    if(replaced)drafts.delete(selection.target);
+    else saveDraft(selection,keep!==true,keep===true);
+    if(keep!==true){
+      // A device/global denial also affects drafts saved by earlier Back
+      // taps. A confirmed inventory change only affects the missing rows.
+      for(const [key,saved] of drafts)if(inventoryOnly?key===selection?.target:!pc||device(key)===pc)saved.needsRead=true;
+    }
+    if(keep===true){remember(current);parkDownload(current);parkUpload(current);}
+    else for(const [saved,drop] of [[savedDownload,dropDownload],[savedUpload,dropUpload]]){
+      if(saved&&(!pc||(inventoryOnly?saved.target===selection?.target:device(saved.target)===pc)))drop();
+    }
+    if(keep!==true&&pc){
+      for(const key of new Set([...previews.keys(),...historyText.keys()])){
+        if(device(key)===pc){forget(key);clearText(key);}
       }
       if(pc==='pc1'){discardSpare();tried=canWarm=false;}
-    }else {forget();drafts.clear();clearText();discardSpare();tried=canWarm=false;}
+    }else if(keep!==true){forget();clearText();discardSpare();tried=canWarm=false;}
     log.inert=false;picker=parked=undefined;
     const old=current;current=undefined;question?.reset();
-    if(old){disconnect(old);clearTimeout(old.poll);clearTimeout(old.expiry);old.request?.abort();}
+    if(old){old.intent=null;disconnect(old);clearTimeout(old.poll);clearTimeout(old.expiry);old.request?.abort();}
     clearFiles();controls.closeMenu();attachments.close();
     for(const input of dialog.querySelectorAll('input[type=file]'))input.value='';
     draft.value='';draft.readOnly=false;draft.disabled=send.disabled=true;
-    resetView();
+    labelSend(false);resetView();
     if(dialog.open)dialog.close();
     if(keep===true&&old?.established&&lookup(old.target)?.push){tried=false;prepare();}
   }
-  function active(s){return selected(s)&&!s.replaced&&lookup(s.target);}
+  function active(s){
+    const row=selected(s)&&!s.replaced&&lookup(s.target);
+    return row&&s.identity===identity(row)?row:null;
+  }
   const live=s=>!s.catching&&s.deadline>performance.now();
   function clearStop(s){
     s.stopGrant=null;s.stopAsked=false;s.stopTicket=null;s.stopNotice='';s.stopProbeAt=0;
@@ -673,29 +807,39 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     s.stopNotice=ticket.idle?(outcome==='unknown'?'Pi is idle; Stop was not confirmed.':'Pi is idle.'):
       outcome==='requested'?'Stop requested. Waiting for Pi.':outcome==='refused'?'That turn can no longer be stopped.':'Stop not confirmed. Check Pi.';
   }
+  const composeReady=(s,row)=>!!(s?.ready&&!s.returning&&!s.partial&&!s.failedHistory&&row&&live(s));
+  const textBlocked=s=>!!(s.incompatible||s.replaced||s.question||question?.busy()||picker||s.exchange||
+    receiving()||controls.streaming()||controls.hasChip()||controls.blocked());
   function check(){
-    const s=current;
+    const s=current,editor=s??parked;
     const asking=!!question?.busy()&&!s?.incompatible;
     if(form.hidden!==asking)form.hidden=asking;
-    dock.inert=!!s?.catching||!!s?.request||!!s?.exchange;
-    files.inert=!!s?.catching||!!s?.request&&!s.exchange;
+    dock.inert=!!parked||!!s?.catching||!!s?.request||!!s?.exchange;
+    files.inert=!!parked||!!s?.catching||!!s?.request&&!s.exchange;
     drawStop(s);
     const row=active(s);
-    resumeQueue.hidden=!(s?.queuePaused&&s.queue.length&&row);
+    resumeQueue.hidden=!(s?.queuePaused&&s.queue.length&&row&&!s.returning);
     resumeQueue.disabled=!row||s.busy||!live(s)||!s.revision||!stopFree(s);
-    if(!s)return;
-    if(!row||!live(s))s.revision=null;
-    const chip=controls.hasChip();
+    if(!editor)return;
+    if(editor.intent&&editor.intent!==draft.value)editor.intent=null;
+    if(s&&(!row||!live(s)))s.revision=null;
+    const ready=composeReady(s,row),chip=controls.hasChip();
     const error=draft.value&&!literal(draft.value);
-    const locked=!s.incompatible&&(!!s.posting&&!s.sending||controls.streaming());
+    const locked=!!(s&&!s.incompatible&&(s.posting&&!s.sending||controls.streaming()));
+    if(draft.disabled)draft.disabled=false;
     if(draft.readOnly!==locked)draft.readOnly=locked;
-    const disabled=!!(asking||picker||locked||s.exchange||receiving()||error||!s.ready||!row||!live(s)||
-      (chip?(!s.revision||s.request||s.queue.length||!controls.canSend()||controls.blocked()):!draft.value||s.queue.length>=16));
+    const disabled=!!(asking||picker||locked||editor.exchange||receiving()||error||editor.intent||
+      (chip?(!ready||!s.revision||s.request||s.queue.length||!controls.canSend()||controls.blocked()||controls.isStream()&&savedUpload):
+        !draft.value||editor.queue.length>=16||!ready&&textBlocked(editor)));
     if(send.disabled!==disabled)send.disabled=disabled;
-    if(!s.reading||chip||!s.ready||s.controlsUpdated)controls.draw();
-    s.controlsUpdated=false;
-    const message=error?'Use plain text up to 32,768 bytes. Commands aren’t supported.':s.stopNotice||s.notice||
-      (s.queue.length>=16?'Queue full. Wait for Pi.':chip&&!s.revision&&!s.request&&!controls.streaming()?'Attachments need an idle window.':'');
+    labelSend(!!editor.intent);
+    if(s&&!s.returning){
+      if(!s.reading||chip||!s.ready||s.controlsUpdated)controls.draw();
+      s.controlsUpdated=false;
+    }
+    const message=editor.intent?'Sending…':error?'Use plain text up to 32,768 bytes. Commands aren’t supported.':
+      (s&&(!s.returning||s.incompatible)&&(s.stopNotice||s.notice))||(editor.queue.length>=16?'Queue full. Wait for Pi.':
+        chip&&!s?.revision&&!s?.request&&!controls.streaming()?'Attachments need an idle window.':'');
     if(note.textContent!==message)note.textContent=message;
   }
   function projected(p,lines){
@@ -714,7 +858,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(row?.parentNode===log)scroll.scrollTop+=row.getBoundingClientRect().top-y;
     };
   }
-  function render(s,lines=s.lines,earlier=s.earlier){
+  function render(s,lines=s.lines,earlier=s.earlier,view){
     s.lines=lines;s.earlier=earlier;
     // History can beat the submission result. Suppress the extra drawing,
     // not the ID check. Repeated equal text is never proof of admission.
@@ -729,7 +873,8 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       pending.push(p.missing?{...p,status:'May not have been sent. Try again'}:p);
     }
     const visible=[...lines,...pending,...s.queue.map(item=>({...item,status:s.queuePaused?'Paused on phone':'Queued on phone · waiting for Pi'}))];
-    const key=JSON.stringify([earlier,visible,s.steps]);if(s.key===key)return;
+    const key=JSON.stringify([earlier,visible,s.steps]);
+    if(s.key===key&&!(view&&s.rows?.some(r=>r.steps||r.item?.sent)))return;
     // Reuse only presentation, within this selection and grant. Consume
     // each occurrence once. Steps retain their own current detail binding;
     // attachment equality includes the complete trusted descriptor.
@@ -752,8 +897,12 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     s.rows=components.rows(items);
     for(const row of s.rows){
       row.phase=row.item?.status;
+      let old;
       if(row.item){
-        row.display=JSON.stringify(row.item);row.node=reusable.get(row.display)?.shift();
+        row.display=JSON.stringify(row.item);old=reusable.get(row.display)?.shift();
+        // Sent cards (like Steps) must bind fresh handlers. Never revive an
+        // old effect just because its display descriptor compares equal.
+        if(!view||!row.item.sent)row.node=old;
       }
       if(!row.node){
         if(row.item?.kind==='peer'){
@@ -765,6 +914,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         }else components.updateRow(row,undefined,context);
         if(row.item)row.node.classList.add(row.item.kind);
       }
+      if(view&&old&&old!==row.node)view.replacements.set(old,row.node);
       nodes.push(row.node);
     }
     const keep=new Set(nodes);
@@ -773,7 +923,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     for(const node of nodes){
       if(node===next)next=next.nextSibling;else log.insertBefore(node,next);
     }
-    scroll.scrollTop=bottom?scroll.scrollHeight:top;
+    if(!view)scroll.scrollTop=bottom?scroll.scrollHeight:top;
     components.refreshDetails();
   }
   // A lost result is NOT a refusal. Query the exact id, never its text or
@@ -807,20 +957,29 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     });return true;
   }
   // Dequeue BEFORE fetch. Only never-submitted text waits for a fresh idle grant.
-  function drain(s,tap){
-    if(!active(s)||s.incompatible||s.request||s.exchange||s.queuePaused||!s.queue.length||s.sending||s.partial||s.question||controls.streaming())return false;
+  function expireQueue(s){
     while(s.queue.length&&s.queue[0].expires<=performance.now()){
       const expired=s.queue.shift();if(!draft.value)draft.value=expired.text;
-      s.notice='Queue expired. Check the draft.';render(s);
+      s.notice='Queue expired. Check the draft.';
     }
-    if(!s.queue.length||!s.revision||!live(s))return false;
+  }
+  const textItem=text=>({id:crypto.randomUUID(),text,role:'user',expires:performance.now()+600000,edit:draftEdit});
+  function drain(s,tap){
+    const row=active(s);
+    if(!row||s.incompatible||s.request||s.exchange||s.queuePaused||s.sending||s.partial||s.question||controls.streaming())return false;
+    const queued=s.queue.length;expireQueue(s);if(s.queue.length!==queued)render(s);
+    const promote=!s.queue.length&&s.intent===draft.value&&literal(draft.value)&&composeReady(s,row)&&!textBlocked(s);
+    if((!s.queue.length&&!promote)||!s.revision||!live(s))return false;
     // Never submit a queued live text on the last sliver of a lease. The
     // ordinary follow timer obtains a new idle revision before dequeue.
     if(s.link?.ready&&s.deadline-performance.now()<2000)return false;
-    if((!s.link?.ready&&active(s).state!=='idle')||s.deadline-performance.now()<250){
+    if((!s.link?.ready&&row.state!=='idle')||s.deadline-performance.now()<250){
       if(!(s.renewAt>performance.now())){s.renewAt=performance.now()+1500;renew();}
       return false;
     }
+    // Until this very dequeue the tap is not a queued item: a hide, edit
+    // or close must never carry it forward as work to resume.
+    if(promote){s.queue.push(textItem(s.intent));s.intent=null;draft.value='';s.notice='';}
     const item=s.sending=s.queue.shift();item.before=s.lines.filter(x=>x.role==='user'&&x.text===item.text).length;
     // Start the admitted write before layout. The echo is still drawn in
     // this same task, before any response can run.
@@ -838,9 +997,6 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   const incompatibleText='This chat can’t be read by this version of Remote.';
   const blockedText='Reload paused. Copy your draft or finish pending work in Pi first.';
   function samePause(s,p){return !!active(s)&&s.incompatible===p;}
-  function parkedReloadWork(p){
-    return !!p&&(p.reloadWork||p.queue.length>0||p.echo.some(item=>item.check)||!!p.download);
-  }
   function localReloadWork(s){
     return s.queue.length>0||s.echo.some(item=>item.check)||s.exchange||s.posting||s.sending||s.cancel||
       s.stopAsked||s.stopTicket&&!s.stopTicket.idle||s.question||question?.busy()||
@@ -849,7 +1005,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   function reloadSafe(s){
     // At incompatibility the parked draft is already in the editor. An
     // anchor or emptied editor isn't pending work; unresolved work is.
-    return !s.incompatible?.blocked&&!parkedReloadWork(s.restore)&&!draft.value&&!s.request&&!s.busy&&
+    return !s.incompatible?.blocked&&!s.reloadWork&&!draft.value&&!s.request&&!s.busy&&
       active(s)?.state==='idle'&&!localReloadWork(s);
   }
   function paintIncompatible(s){
@@ -880,27 +1036,28 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     disconnect(s);progress(false);dot.className='dot offline';
     // Never install the rejected snapshot or clear local media, question,
     // Stop/receipt state or text. Copy remains possible; writes stay fenced.
-    if(s.restore&&!draft.value){draft.value=s.restore.text;}
-    const saved=drafts.get(s.target);
-    if(!draft.value&&saved){draft.value=saved.text;draft.setSelectionRange(saved.start,saved.end);}
-    if(saved)drafts.delete(s.target);
-    draft.disabled=false;earlier.textContent='';paintIncompatible(s);
+    s.intent=null;earlier.textContent='';paintIncompatible(s);
     void probeChatUpdate(s,s.incompatible);
   }
   async function request(s,input){
     if(!active(s)||s.request||s.failedHistory||s.incompatible)return;
-    const packet=input.media,posting=!!input.id,stopping=!!(input.stopProbe||input.stop),controller=s.request=new AbortController();
+    const packet=input.media,posting=!!input.id,stopping=!!(input.stopProbe||input.stop);
+    const reading=!stopping&&!posting&&!packet&&!input.answer&&!input.check;
+    if(s.returning&&!reading)return;
+    const controller=s.request=new AbortController();
     const ticket=input.stop?s.stopTicket:null;
     const start=performance.now(),timer=setTimeout(()=>controller.abort(),stopping&&input.stopProbe?2200:ttl);
     clearTimeout(s.poll);if(!stopping&&(!packet||input.revision))s.revision=null;
-    s.reading=!stopping&&!posting&&!packet&&!input.answer&&!input.check;
+    s.reading=reading;
     let outcome='unknown';
     if(posting){s.posting=true;s.notice='';}
     check();
     try{
       if(!active(s))return;
       let x,left;
-      const follow=s.reading&&!input.page&&active(s).push&&!s.legacy;
+      // A signed POST can report definitive denial; an upgrade failure
+      // cannot. Rebind a live socket only after the complete fresh read.
+      const follow=s.reading&&!s.returning&&!input.page&&active(s).push&&!s.legacy;
       const socket=follow||posting&&!input.attachment&&s.link?.ready;
       if(socket){
         const reply=await transmit(s,follow?{...input,follow:true,tail:true}:input,controller);
@@ -920,18 +1077,27 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         if(follow){s.established=true;if(s.link)s.link.followMs=performance.now()-start;}
       }else{
       if(s.reading&&!input.page)components.marks?.step?.(log,'post');
+      if(input.direction==='down'&&packet.t==='media-received')transfer.receiptDispatched(packet.id);
+      if(input.direction==='up'&&packet.t==='media-finish'&&!transfer.finishDispatched(packet.id))return;
       const res=await sessionFetch('/newbot/window-chat'+route(s),{method:'POST',mode:'same-origin',credentials:'same-origin',
         cache:'no-store',redirect:'error',referrerPolicy:'origin',signal:controller.signal,
         headers:{'Content-Type':'application/json','X-Pinen-Window-Steps':'1','X-Pinen-Wide':'1',...(media?{'X-Pinen-Window-Features':'1','X-Pinen-Sent':'1'}:{}),
           ...(stopping?{'X-Pinen-Discovered-Stop':'1'}:{}),...(packet?{[MEDIA_HEADER]:input.direction==='up'?'1':'2'}:{}),...(input.attachment?{[ONE_SEND_HEADER]:'1'}:{}),
           ...(needsOneFile(input.attachment)?{[ONE_FILE_HEADER]:'1'}:{})},body:JSON.stringify(packetFor(s,input))});
-      if(!selected(s))return;
+      if(!selected(s)||controller.signal.aborted)return;
       if(stopping&&res.status===426){
         stopUnsupported=true;
         if(input.stop)reportStop(s,ticket,'unknown');
         return;
       }
       if(res.status===403||res.status===401){
+        const item=s.sending;
+        // Only the same explicitly denied HTTP text write can become a
+        // draft. A newer edit (even a clear) wins; unknown writes stay echoes.
+        if(posting&&!input.attachment&&s.request===controller&&item?.id===input.id&&item.text===input.text&&
+           item.edit===draftEdit&&!draft.value&&!drafts.has(s.target)){
+          drafts.set(s.target,{identity:s.identity,text:item.text,start:item.text.length,end:item.text.length,direction:'none',needsRead:true});
+        }
         const pc=device(s.target);
         return close(false,res.status===403&&(route(s)||res.headers.get('X-Pinen-Device-Denied')===pc)?pc:undefined);
       }
@@ -1068,7 +1234,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
               if(!lines.length||lines.length+prior.suffix.length>128)throw Error();
               lines=lines.concat(prior.suffix);joined=true;
             }
-            s.partial=null;s.known=x.snapshot;
+            // Until the new complete transcript is installed, neither its
+            // identity nor the superseded base can serve as an equality hint.
+            s.partial=null;s.known=null;
           }
         }
         components.marks?.step?.(log,s.partial?'page':'data');
@@ -1077,6 +1245,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         if(s.partial){
           if(s.link)s.link.ready=false;
           s.revision=null;
+          if(s.returning)return; // No partial page can replace the retained display or grant effects.
           // A validated non-working page supersedes the last activity timer,
           // but only the complete joined read may make the composer ready.
           if(x.state!=='working')progress(false);
@@ -1085,17 +1254,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
             clearTimeout(warning);s.waiting=false;s.loadingHistory=true;s.failures=0;
             earlier.textContent='Loading earlier messages…';log.inert=true;
             state.textContent=states[x.state];dot.className=`dot ${x.state}`;
-            // A newest-first suffix may omit the row being read. Leave the
-            // already authorized inert text preview in place until the join.
-            if(!(s.textOnly&&s.resumedTop!==undefined&&readingValid(s,historyText.get(s.target)))){
-              s.resumedTop=undefined;
-              // Never expose attachment controls or grant state from this view.
-              const moved=s.suffixTop!==undefined&&Math.abs(scroll.scrollTop-s.suffixTop)>1;
-              render(s,suffix.map(({role,text})=>({role,text})),true);
-              anchor?.(false);
-              if(s.restore?.reading?.snapshot&&!moved&&s.suffixTop!==null)s.suffixTop=scroll.scrollTop;
-              else s.suffixTop=null;
-            }
+            // Never expose attachment controls or grant state from this view.
+            render(s,suffix.map(({role,text})=>({role,text})),true);
+            anchor?.(false);
           }else if(!s.ready)waiting(s);
           else if(x.state==='working'){
             // Signed activity is useful before the final page. Never
@@ -1115,24 +1276,10 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
           return;
         }
         s.failures=0;if(s.link)s.link.conflicts=0;
-        const resumed=s.textOnly&&s.resumedTop!==undefined;
-        const outside=s.restore?.reading?.snapshot?s.restore.reading:undefined;
-        const moved=outside&&(s.suffixTop===null||s.suffixTop!==undefined&&Math.abs(scroll.scrollTop-s.suffixTop)>1);
-        const anchor=resumed||outside&&!moved?undefined:readingAnchor(s);
-        // Do not send the parked identity back as `known`. Only a newly
-        // authorized complete read can confirm the out-of-cache ordinal.
-        const full=outside&&!moved&&!s.ready&&lines&&!Object.hasOwn(x,'drop')&&
-          performance.now()<Math.min(s.restore.until,deadline)?x.snapshot:undefined;
-        s.suffixTop=undefined;
+        const view=s.returning?viewport(s.rows):null;
+        const anchor=view?undefined:readingAnchor(s);
         s.failedHistory=s.loadingHistory=false;earlier.textContent='';
         const preserve=s.previewing&&s.key&&scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop>=56?scroll.scrollTop:null;
-        const saved=historyText.get(s.target);
-        // Read the current viewport before rendering the joined history.
-        // A deliberate move (including to the bottom) beats the parked row.
-        let reading;
-        if(readingValid(s,saved))reading=resumed&&Math.abs(scroll.scrollTop-s.resumedTop)>1?
-          readingPosition(s,saved,saved.first):s.restore.reading;
-        s.resumedTop=undefined;
         s.moving=null;s.textOnly=s.previewing=false;log.inert=false;forget(s.target);historyText.delete(s.target);
         clearTimeout(warning);s.waiting=false;
         s.readAt=performance.now();s.readMs=s.readAt-start;
@@ -1154,34 +1301,31 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         const caption=prompt?'Answer the question below':states[x.state];
         if(state.textContent!==caption)state.textContent=caption;
         if(s.notice===skew)s.notice='';
-        s.revision=x.revision;if(draft.disabled)draft.disabled=false;
-        if(!s.restore&&drafts.has(s.target)){
-          const saved=drafts.get(s.target);drafts.delete(s.target);
-          if(!draft.value){draft.value=saved.text;draft.setSelectionRange(saved.start,saved.end);}
-        }
-        if(s.restore){
-          const p=s.restore;s.restore=null;
-          if(p.until>performance.now()){draft.value=p.text;s.queue=p.queue;s.echo=p.echo??[];s.notice=p.notice;s.queuePaused=p.queuePaused&&!!s.queue.length;s.stopNotice=p.stopNotice??s.stopNotice;}
-          else draft.value='';
-        }
+        s.revision=x.revision;
+        if(view){expireQueue(s);s.queuePaused=!!s.queue.length;s.reloadWork=false;}
         if(lines&&JSON.stringify(lines)!==JSON.stringify(s.lines))s.echo=s.echo.filter(item=>item.status||item.check);
-        render(s,lines,x.earlier);
+        render(s,lines,x.earlier,view);
+        if(lines)s.known=x.snapshot;
         retainText(s);
-        if(outside&&!moved){
-          if(!restoreReading(s,outside,null,s.lines,false,full))scroll.scrollTop=scroll.scrollHeight;
-        }else if(resumed||reading&&!anchor){
-          if(!restoreReading(s,reading,saved,s.lines))scroll.scrollTop=scroll.scrollHeight;
-        }else if(!anchor&&preserve!==null)scroll.scrollTop=preserve;
-        showQuestion(s,prompt);s.ready=true;restorePick();anchor?.(joined);
+        if(!anchor&&preserve!==null)scroll.scrollTop=preserve;
+        showQuestion(s,prompt);s.ready=true;s.returning=false;restoreDraft(s,true);restorePick();anchor?.(joined);
+        if(view){check();placeView(view);}
+        restoreUpload(s,stream,start);
+        restoreDownload(s,stream,start);
+        showDownloadOffer(s,stream);
         // Only a fully applied logical snapshot (or exact unchanged) can
         // break an unsupported-read streak. A valid prefix cannot.
         return true;
   }
-  send.addEventListener('click',()=>{
-    check();const s=current;
-    if(!selected(s)||send.disabled)return;
+  send.addEventListener('click',e=>{
+    check();const s=current,editor=s??parked;
+    if(!editor||!dialog.open||document.hidden||send.disabled)return;
+    if(!composeReady(s,active(s))){
+      if(e.isTrusted&&!textBlocked(editor)&&literal(draft.value)){editor.intent=draft.value;check();}
+      return;
+    }
     if(!controls.hasChip()){
-      const item={id:crypto.randomUUID(),text:draft.value,role:'user',expires:performance.now()+600000};
+      const item=textItem(draft.value);
       if(!s.busy&&!s.queue.length&&!s.sending&&s.link?.ready)taps.set(item,screenMark(s.link.ws));
       s.queue.push(item);
       draft.value='';s.notice='';
@@ -1190,7 +1334,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     }
     if(!active(s)||s.request||!s.revision||!live(s))return;
     if(controls.isStream()){
-      s.notice='';if(!controls.startStream(draft.value))s.notice='Transfer not started.';check();return;
+      s.notice='';if(!controls.startStream(draft.value,draftEdit))s.notice='Transfer not started.';check();return;
     }
     const chip=controls.hasChip(),capsule=chip?controls.take():null;
     if(chip&&!capsule)return;
@@ -1208,25 +1352,39 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     reconnect(s);
   }
   window.addEventListener('focus',resumeLegacy);
+  window.addEventListener('pagehide',()=>{
+    // Release editor focus only on document departure, including if a
+    // preceding visibility change already parked this chat.
+    if(dialog.open&&document.activeElement===draft)draft.blur();
+  },true);
   dialog.addEventListener('pointerdown',resumeLegacy,true);
   dialog.addEventListener('keydown',resumeLegacy,true);
   draft.addEventListener('focus',resumeLegacy);
-  draft.addEventListener('input',()=>{resumeLegacy();if(current)current.notice='';check();});
+  draft.addEventListener('input',()=>{
+    draftEdit++;
+    const editor=current??parked;
+    if(editor){editor.intent=null;editor.notice='';drafts.delete(editor.target);}
+    resumeLegacy();check();
+  });
   function backToBots(){components.marks?.list();close(true);}
   back.addEventListener('click',backToBots);
   dialog.addEventListener('cancel',e=>{e.preventDefault();backToBots();});
   dialog.addEventListener('close',()=>{if(!dialog.open&&(current||parked))close();});
   function retireReason(target){
-    if(drafts.has(target)||parked?.target===target&&parked.text||current?.target===target&&draft.value)return 'draft';
+    if(drafts.has(target)||(parked?.target===target||current?.target===target)&&draft.value)return 'draft';
     if(parked?.target===target&&parked.queue?.length||current?.target===target&&current.queue.length)return 'queued';
     if(parked?.target===target||current?.target===target||dialog.open)return 'busy';
   }
-  return {check,close,suspend,inventory,retireReason,hasDraft:()=>drafts.size>0,opened:pc=>dialog.open&&(!pc||pc===device(current?.target??parked?.target)),open(target,label){
-    if(current||!lookup(target))return;
-    const s=session(target);
+  return {check,close,suspend,inventory,retireReason,hasDraft:()=>drafts.size>0,
+    hasParkedMedia:()=>!!(savedDownload||savedUpload),opened:pc=>dialog.open&&(!pc||pc===device(current?.target??parked?.target)),open(target,label){
+    const row=lookup(target);
+    if(current||parked||!row)return;
+    const s=session(target,row);
     components.marks?.chat(log,send,()=>selected(s)&&!s.replaced&&!document.querySelector('dialog[open]:not(#bots-menu):not(#window-chat)'),
       ()=>!!active(s)&&live(s)&&s.ready&&!!s.revision&&!s.request&&!s.busy&&!s.sending&&!s.queue.length);
-    identify(label);dialog.showModal();
-    current=s;waiting(current);previewLast(current);void request(current,nextRead(current));
+    current=s;identify(label);restoreDraft(s);check();dialog.showModal();
+    waiting(s);previewLast(s);
+    if([savedDownload,savedUpload].some(saved=>saved?.target===target&&saved.proof===undefined))renew();
+    void request(s,nextRead(s));
   }};
 }

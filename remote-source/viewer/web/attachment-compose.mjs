@@ -147,6 +147,12 @@ export function attachmentCompose({identity,current,revision,binding=()=>identit
       const {file,video,mp4}=streamDraft;
       return stream.start({file,name,kind:video?'video':'file',mp4,text,after});
     },
+    restoreStream({file,name:label,kind,mp4}){
+      const s=current();
+      if(!s||!(file instanceof Blob)||opening||queued||reading||onePending||up()||active&&streamDraft?.file!==file)return false;
+      chosen={address:binding()};owner=s;active='stream';name=label;
+      streamDraft={file,bytes:file.size,video:kind==='video',mp4,busy:true};status='upload-interrupted';expose();return true;
+    },
     finishStream(){if(active==='stream')this.remove();},
     take(){
       const s=current(), d=snapshot(active), kind=active==='photo'?'image':active==='file'?'file':null;
