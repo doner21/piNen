@@ -380,6 +380,7 @@ async function runSubagent(
 	onStandardTests?: (value: any) => void,
 	verifyRuntime?: (runtime: any, command?: any) => void,
 	onProgress?: (value: any) => void,
+	ordinaryRetryAgentDir?: string,
 ): Promise<string> {
 	// Cancellation is caller-owned; startup latency is not a cancellation policy.
 	if (signal?.aborted) throw new Error(`Subagent ${agent.name} aborted`);
@@ -429,6 +430,12 @@ async function runSubagent(
 	}
 	diagnostic?.setStep("model-selection");
 	const { provider, model, thinkingLevel } = resolveModelSelection(agent, ctx, allowLocalModel, modelOverride);
+	// Only the ordinary L2 composition callback supplies the bound directory.
+	// This explicit extension is not discovered, a tool field, or an env toggle.
+	if (ordinaryRetryAgentDir && verifyRuntime && noForceKill && standardScope && provider === 'openai-codex'
+		&& command.env?.PI_CODING_AGENT_DIR === ordinaryRetryAgentDir && command.argsPrefix[0] === cli) {
+		args.push('--extension', join(String(command.runtimeFreshness?.sourceRoot), 'pi-orchestrator-extension/src/ordinary-helper-ws-retry.ts'));
+	}
 	if (provider) args.push("--provider", provider);
 	if (model) args.push("--model", model);
 	if (thinkingLevel) args.push("--thinking", thinkingLevel);
@@ -730,13 +737,13 @@ function getTemplate(choice: string): Pick<AgentDef, "description" | "systemProm
 // Composition-only dependency. Never supplied by tool input, results or events.
 export function createSubagentExtension(diagnosticAdapter: (agent: string, id: string) => any,
 	standardAdapter?: (agent: string, id: string, value: any) => void,
-	dispatchAdapter?: (id: string, params: any, receiveVerifier?: (verify: any) => void) => any) {
+	dispatchAdapter?: (id: string, params: any, receiveVerifier?: (verify: any, ordinaryRetryAgentDir?: string) => void) => any) {
 	return (pi: ExtensionAPI) => subagentExtension(pi, diagnosticAdapter, standardAdapter, dispatchAdapter);
 }
 
 export default function subagentExtension(pi: ExtensionAPI, diagnosticAdapter?: (agent: string, id: string) => any,
 	standardAdapter?: (agent: string, id: string, value: any) => void,
-	dispatchAdapter?: (id: string, params: any, receiveVerifier?: (verify: any) => void) => any) {
+	dispatchAdapter?: (id: string, params: any, receiveVerifier?: (verify: any, ordinaryRetryAgentDir?: string) => void) => any) {
 	// Tool and slash share this boundary, including errors before child creation.
 	let invoke: (...args: any[]) => Promise<any>;
 	const register = (definition: any) => {
@@ -745,8 +752,9 @@ export default function subagentExtension(pi: ExtensionAPI, diagnosticAdapter?: 
 			// Before runtime resolution, configuration reads or provider admission.
 			// The ordinary L2 host supplies this closure; tool input cannot do so.
 			let verifyRuntime: ((runtime: any, command?: any) => void) | undefined;
+			let ordinaryRetryAgentDir: string | undefined;
 			if (dispatchAdapter) {
-				try { args[1] = dispatchAdapter(args[0], args[1], verify => { verifyRuntime = verify; }); }
+				try { args[1] = dispatchAdapter(args[0], args[1], (verify, boundDir) => { verifyRuntime = verify; ordinaryRetryAgentDir = boundDir; }); }
 				catch { return { isError: true, content: [{ type: 'text', text: 'L2_PRODUCER_BINDING_REFUSED' }], details: { code: 'L2_PRODUCER_BINDING_REFUSED' } }; }
 			}
 			let attached;
@@ -756,7 +764,7 @@ export default function subagentExtension(pi: ExtensionAPI, diagnosticAdapter?: 
             // Owned path authority is the explicit write scope, never cwd or
             // a path/metadata claim extracted from arbitrary command output.
             const observedExecute = async () => {
-                const result = await execute(...args, diagnostic, verifyRuntime);
+                const result = await execute(...args, diagnostic, verifyRuntime, ordinaryRetryAgentDir);
                 if (result.isError && !diagnostic.snapshot().count) diagnostic.fail(diagnostic.step, undefined);
                 return { ...result, details: { ...result.details, helperDiagnostics: diagnostic.snapshot() } };
             };
@@ -799,7 +807,7 @@ export default function subagentExtension(pi: ExtensionAPI, diagnosticAdapter?: 
 			writeSet: Type.Optional(Type.Array(Type.String())),
 			evidenceRoots: Type.Optional(Type.Array(Type.String())),
 		}),
-		async execute(_toolCallId: string, params: any, signal: AbortSignal | undefined, _onUpdate: any, ctx: any, diagnostic: any, verifyRuntime?: (runtime: any, command?: any) => void) {
+		async execute(_toolCallId: string, params: any, signal: AbortSignal | undefined, _onUpdate: any, ctx: any, diagnostic: any, verifyRuntime?: (runtime: any, command?: any) => void, ordinaryRetryAgentDir?: string) {
 			diagnostic.setStep("preparation");
 			const agents = loadAgents(error => diagnostic.fail('preparation', error));
 			const agent = agents.find((entry) => entry.name === params.agent);
@@ -884,7 +892,7 @@ export default function subagentExtension(pi: ExtensionAPI, diagnosticAdapter?: 
 						? { cwd: params.cwd ?? ctx.cwd, writeSet: [...params.writeSet], evidenceRoots: [...params.evidenceRoots], helperCallId: _toolCallId }
 						: undefined, retainStandardTests, verifyRuntime, testProgress => {
 						_onUpdate?.({ content: [], details: { testProgress } });
-					});
+					}, ordinaryRetryAgentDir);
 				try {
 					pi.events.emit("subagent:exit", {
 						agentName: agent.name,

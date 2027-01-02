@@ -82,6 +82,9 @@ export function createL2Guard(cfg, { beforeDispatch,
   };
   validateBlind();
   const acceptedComposition = JSON.stringify(cfg.compositionIntent);
+  const ordinaryRetryAgentDir = cfg.level === 2 && cfg.pattern === undefined && !cfg.returnAfter
+    && !cfg.resolvedCompletedWriter && cfg.credentialRenewalOwner === 'shared-login-service' && path.isAbsolute(cfg.runDir || '')
+    ? path.join(cfg.runDir, 'runtime', 'agent') : undefined;
   const serialized = JSON.stringify(boundary);
   const planMatches = () => {
     try { return JSON.stringify(assertComposition(cfg)) === JSON.stringify(helpers)
@@ -196,7 +199,9 @@ export function createL2Guard(cfg, { beforeDispatch,
     assertHelperRequest(call, params);
     if (params.task !== call.task || params.cwd !== boundary.cwd || !same(params.writeSet, boundary.writeSet)
       || !same(params.evidenceRoots, boundary.evidenceRoots) || params.runtime !== undefined) throw Error('L2_PRODUCER_SCOPE_REFUSED');
-    receiveVerifier?.(authority.verify);
+    receiveVerifier?.(authority.verify, cfg.level === 2 && cfg.pattern === undefined && !cfg.returnAfter
+      && !cfg.resolvedCompletedWriter && cfg.credentialRenewalOwner === 'shared-login-service'
+      && path.join(cfg.runDir || '', 'runtime', 'agent') === ordinaryRetryAgentDir ? ordinaryRetryAgentDir : undefined);
     return Object.freeze({ ...params, writeSet: boundary.writeSet, evidenceRoots: boundary.evidenceRoots });
   };
   const factory = pi => {
