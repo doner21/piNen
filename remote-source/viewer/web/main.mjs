@@ -1851,7 +1851,7 @@ try{
 }catch{}
 function refreshIdle(except){
   if(except && except!==byId('window-chat'))return false;
-  if(signedOut || parkedTransfers.size || [...parkedViews.values()].some(v=>v.draft) || home.hasDraft() ||
+  if(signedOut || parkedTransfers.size || home.hasParkedMedia?.() || [...parkedViews.values()].some(v=>v.draft) || home.hasDraft() ||
      Array.from(document.querySelectorAll('dialog[open]:not(#bots-menu)')).some(open=>open!==except) || !panel.hidden || unsettled() ||
      newBot.holdRefresh() || alertSettings.busy() || document.activeElement===byId('phone-text') ||
      model.state.activity==='working' || performance.now()-startConfirmedAt<10_000)return false;

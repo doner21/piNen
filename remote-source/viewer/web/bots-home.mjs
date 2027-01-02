@@ -845,7 +845,7 @@ export function botsHome(root,choose,changeIcon,components,renew){
     if(b.display!==b.name+(peers.length>1?' #'+(peers.indexOf(b.target)+1):''))return 'changed';
     return row.state==='idle'?chat.retireReason(b.target):'busy';
   }
-  return {expectDirectory,hasDirectory:()=>!!devices,selectedPc:()=>selectedPc,resumeList,pcState:id=>liveSample(id)?'Online':links.get(id)?.status??'Checking…',projects,projectReason,header,loading,windows,glyph,stale,staleWindows,computers,backToComputers,returnToPc,hasDraft:chat.hasDraft,chatOpen:chat.opened,suspendChat:chat.suspend,closeChat:chat.close,dismiss(){chat.close();if(actions.open)actions.close();},render(next){
+  return {expectDirectory,hasDirectory:()=>!!devices,selectedPc:()=>selectedPc,resumeList,pcState:id=>liveSample(id)?'Online':links.get(id)?.status??'Checking…',projects,projectReason,header,loading,windows,glyph,stale,staleWindows,computers,backToComputers,returnToPc,hasDraft:chat.hasDraft,hasParkedMedia:chat.hasParkedMedia,chatOpen:chat.opened,suspendChat:chat.suspend,closeChat:chat.close,dismiss(){chat.close();if(actions.open)actions.close();},render(next){
     const prior=JSON.stringify(rows.find(x=>x.id===startRow?.bot));
     const known=new Map(rows.filter(x=>keys.has(x)).map(x=>[x.id,keys.get(x)]));
     for(const x of next)if(x.pcId==='pc1'&&known.has(x.id))keys.set(x,known.get(x.id));

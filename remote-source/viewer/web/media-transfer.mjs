@@ -9,13 +9,23 @@ const retryable=x=>['paused','retry','unconfirmed'].includes(x.phase);
 
 // One mutable in-memory lane each way. A reconnect is not a new admission.
 // Incomplete data stays in memory. Release a Blob to the view on positive receipt.
-export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,clock=()=>performance.now(),
+export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,uploadInterrupted,allowUpload=()=>true,clock=()=>performance.now(),
   later=setTimeout,cancelTimer=clearTimeout,sendFrame}){
   let granted, up, down;
   const active=x=>!!x && (x===up||x===down);
   const same=(x,s)=>x?.g===s?.g && x?.base===s?.base;
-  const age=x=>clock()<x.until && clock()<x.idle;
-  function touch(x){x.idle=Math.min(x.until,clock()+MEDIA_IDLE_MS);}
+  const remaining=x=>Math.min(x.until-clock(),x.idle-clock(),x.wallIdle===undefined?Infinity:x.wallIdle-Date.now());
+  const age=x=>remaining(x)>0;
+  function touch(x){
+    x.idle=Math.min(x.until,clock()+MEDIA_IDLE_MS);
+    if(x.wallUntil!==undefined)x.wallIdle=Math.min(x.wallUntil,Date.now()+MEDIA_IDLE_MS);
+  }
+  function pausedDiscovery(x){
+    if(x.reason||age(x))return x;
+    const {g,base,id,name,size,kind,at,committed}=x;
+    return {g,base,id,name,size,kind,at,committed,accepted:true,phase:committed?'unconfirmed':'failed',
+      reason:committed?'timeout':'resume-expired'};
+  }
   const available=bit=>{const s=scope();return !!(s&&s===granted?.s&&binding()===granted.address&&(granted.mode&bit));};
   const transport=x=>{const s=scope();return active(x) && visible() && same(x,s) && binding()===x.binding && available(x===up?1:2) && age(x)?s:null;};
   function stop(x){cancelTimer(x.timer);cancelTimer(x.deadline);x.timer=x.deadline=x.pending=undefined;}
@@ -37,15 +47,28 @@ export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,
     const {g,base,id,name,size,kind,at,committed}=x;
     return {g,base,id,name,size,kind,at,committed:!!committed,phase:committed?'unconfirmed':'failed',reason:x.reason||'timeout'};
   }
+  function settleUpload(x){
+    if(x!==up||!sendFrame)return;
+    const state=uploadCheckpoint(x,true);
+    clear(x);uploadInterrupted?.(state);change();
+  }
+  function uploadCheckpoint(x,interrupted=false){
+    if(!interrupted&&age(x))return x;
+    // Only an explicit new Send can use a pre-Finish selection. An
+    // uncertain commit keeps no Blob or action that can send it again.
+    const {name,kind,mp4,text}=x;
+    return {interrupted:true,committed:!!x.finishStarted,name,kind,mp4,text,...(!x.finishStarted?{file:x.file}:{})};
+  }
   function expire(x){
     if(!active(x))return;
     if(!age(x)){
-      if(x===up && x.committed)idle(x,'unconfirmed');
+      if(x===up&&sendFrame)settleUpload(x);
+      else if(x===up && x.committed)idle(x,'unconfirmed');
       else if(x===up)idle(x,'failed');
-      else failedDownload(x,'timeout');
+      else failedDownload(x,x.resuming&&!x.committed?'resume-expired':'timeout');
       return;
     }
-    cancelTimer(x.deadline);x.deadline=later(()=>expire(x),Math.max(1,x.idle-clock()));
+    cancelTimer(x.deadline);x.deadline=later(()=>expire(x),Math.max(1,remaining(x)));
   }
   function make(s,source){
     const row={...source,g:s.g,base:s.base,binding:binding(),at:0,hashes:[],until:clock()+MEDIA_TOTAL_MS};
@@ -136,7 +159,7 @@ export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,
     try{
       const sum=await digest(bytes);
       if(!transport(x)||pending!==x.pending||x.at!==at)return;
-      x.misses=0;x.wide=wide;
+      x.misses=0;x.wide=wide;x.resuming=false;
       x.parts.push(bytes);x.hashes.push(sum);x.at+=bytes.length;x.pending=undefined;
       touch(x);expire(x);change();
       if(x.at<x.size){planned(x,()=>pull(x));return;}
@@ -155,8 +178,9 @@ export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,
     available,
     start({file,name,kind,mp4,text,after}){
       const s=scope(), label=mediaLabel(name);
-      if(up||!s||!binding()||!visible()||!available(1)||!(file instanceof Blob)||!mediaSize(file.size)||!label)return false;
+      if(up||!s||!binding()||!visible()||!available(1)||!allowUpload()||!(file instanceof Blob)||!mediaSize(file.size)||!label)return false;
       const x=up=make(s,{id:crypto.randomUUID(),file,name:label,size:file.size,text,kind,mp4,after});
+      if(sendFrame){x.wallUntil=Date.now()+Math.max(0,x.until-clock());x.wallIdle=Date.now()+Math.max(0,x.idle-clock());}
       x.phase='sending';expire(x);
       pendingLabel(s.g,x.id,label);
       if(!expect(x,'media-open',{name:label,size:file.size,text})){clear(x);change();return false;}
@@ -167,6 +191,7 @@ export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,
       const x=down;
       if(x?.id!==id||x.phase!=='offered'||!transport(x))return false;
       x.phase='receiving';x.parts=[];x.misses=0;
+      if(sendFrame){x.accepted=true;x.wallUntil=Date.now()+Math.max(0,x.until-clock());x.wallIdle=Date.now()+Math.max(0,x.idle-clock());}
       const ok=pull(x);change();return ok;
     },
     cancel(direction,id){
@@ -184,7 +209,7 @@ export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,
       const x=direction==='up'?up:down;
       return x&&{id:x.id,phase:x.phase,name:x.name,size:x.size,at:x.at,kind:x.kind,committed:!!x.committed,
         ...(x.phase==='offered'?{remainingMs:Math.max(0,Math.min(x.idle,x.until)-clock())}:{}),
-        ...(x.reason?{reason:x.reason}:{}),canRetry:retryable(x)&&!x.pending&&!!transport(x)};
+        ...(x.reason?{reason:x.reason}:{}),...(x.resuming?{resuming:true}:{}),canRetry:retryable(x)&&!x.pending&&!!transport(x)};
     },
     changed(){
       const s=scope(), address=binding();
@@ -205,7 +230,58 @@ export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,
     },
     interrupted(lane,msg){
       if(down&&sameMedia(down,msg)&&down.pending?.s===lane&&down.pending.op===msg.t)recover(down);
+      if(up&&sameMedia(up,msg)&&up.pending?.s===lane&&up.pending.op===msg.t){
+        if(msg.t==='media-status')settleUpload(up);
+        else if(msg.t==='media-finish'&&!up.finishStarted){up.committed=false;idle(up,'retry');}
+      }
     },
+    // The saved HTTP row is owned by the document, never copied into a
+    // second lane. All timers/closures from the previous grant are dead.
+    detachDiscoveryUpload(){
+      if(!sendFrame||!up)return;
+      const x=up;clear(x);x.binding=undefined;x.committed=!!x.finishStarted;
+      return uploadCheckpoint(x);
+    },
+    sweepDiscoveryUpload(x,interrupted=false){return uploadCheckpoint(x,interrupted);},
+    discoveryUploadMs(x){return Math.max(0,remaining(x));},
+    attachDiscoveryUpload(x){
+      const s=scope();
+      if(!sendFrame||up||!s||x.interrupted||!same(x,s)||!available(1)||!age(x))return false;
+      up={...x,binding:binding(),phase:'paused',resuming:true};expire(up);change();return true;
+    },
+    continueDiscoveryUpload(){return !!(up?.resuming&&up.phase==='paused'&&!up.pending&&resume(up));},
+    canSendUpload(id){return up?.id===id&&!!transport(up);},
+    finishDispatched(id){
+      if(up?.id!==id||up.finishStarted||up.pending?.op!=='media-finish')return false;
+      up.finishStarted=true;return true;
+    },
+    // Discovered HTTP only. Move, never copy, one accepted download between
+    // the active lane and its owning document's gated in-memory checkpoint.
+    detachDiscoveryDownload(){
+      if(!sendFrame||!down?.accepted)return;
+      const x=down;clear(x);x.binding=undefined;
+      if(!x.receiptStarted)x.committed=false;
+      return pausedDiscovery(x);
+    },
+    sweepDiscoveryDownload(x){return pausedDiscovery(x);},
+    discoveryDownloadMs(x){return x.reason?0:Math.max(0,remaining(x));},
+    attachDiscoveryDownload(saved){
+      const s=scope();
+      if(!sendFrame||down||!s||!same(saved,s)||!available(2))return false;
+      const x=pausedDiscovery(saved);
+      down={...x,binding:binding(),...(!x.reason?{phase:'paused',resuming:true,misses:0}:{})};
+      if(!down.reason)expire(down);
+      change();return true;
+    },
+    continueDiscoveryDownload(){
+      return !!(down?.resuming&&down.phase==='paused'&&!down.pending&&resume(down));
+    },
+    canSendDownload(id){
+      if(down?.id!==id)return false;
+      if(!age(down)){expire(down);return false;}
+      return !!transport(down);
+    },
+    receiptDispatched(id){if(down?.id===id)down.receiptStarted=true;},
     // Assigned watches only. Detach timers, in-flight callbacks and the old
     // grant. A resumed upload probes status, never repeats its open or commit.
     park(){
@@ -267,17 +343,20 @@ export function mediaTransfer({scope,binding,visible,change,uploaded,downloaded,
         else downloaded({id:x.id,name:x.name,blob:x.blob,prefix:x.prefix});
         change();
       }else if(msg.t==='media-denied'){
-        if(x===up)idle(x,x.committed?'unconfirmed':'failed');
+        if(x===up&&sendFrame)settleUpload(x);
+        else if(x===up)idle(x,x.committed?'unconfirmed':'failed');
         else if(x.committed)idle(x,'unconfirmed');
-        else failedDownload(x,'denied');
+        else failedDownload(x,x.resuming?'resume-denied':'denied');
       }else if(pending?.s!==s)return;
-      else if(msg.t==='media-unknown'&&x.committed){if(x===down)recover(x);else idle(x,'unconfirmed');}
+      else if(msg.t==='media-unknown'&&x.committed){if(x===down)recover(x);else if(sendFrame)settleUpload(x);else idle(x,'unconfirmed');}
       else if(msg.t==='media-ack'&&x===up){
         const expected=pending.op==='media-open'?msg.at===0:pending.op==='media-chunk'?msg.at===x.chunkEnd:
           pending.op==='media-status'&&(msg.at===x.at||msg.at===x.chunkEnd);
-        if(!expected||x.committed)return;
+        if(!expected||x.committed){if(sendFrame&&pending.op==='media-status')settleUpload(x);return;}
         if(pending.op==='media-status'&&msg.at===x.at&&x.chunkEnd>x.at)x.hashes.pop();
-        x.at=msg.at;x.chunkEnd=undefined;touch(x);expire(x);
+        x.at=msg.at;x.chunkEnd=undefined;x.resuming=false;
+        if(!sendFrame||pending.op!=='media-status')touch(x);
+        expire(x);
         planned(x,()=>void sendNext(x));change();
       }else if(msg.t==='media-bytes'&&x===down&&pending.op==='media-read'&&msg.at===x.at&&msg.size===x.size){
         if(pending.processing)return;pending.processing=true;void retain(x,pending,msg);

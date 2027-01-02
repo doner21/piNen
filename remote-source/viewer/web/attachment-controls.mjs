@@ -7,7 +7,7 @@ const notes={reselect:'Choose the file again. Your selection was not kept.',inva
   'unsupported-photo':'Unsupported photo type',received:'Text preview ready on the PC.',filed:'JPEG saved. Review the path in your draft before sending.',
   'filed-manual':'JPEG saved. The path could not be added to your draft.',
   refused:'The PC refused this attachment.', 'folder-full':'The project’s attachment folder is full.',
-  unconfirmed:'Delivery unconfirmed. Check the PC.'};
+  unconfirmed:'Delivery unconfirmed. Check the PC.', 'upload-interrupted':'Upload interrupted, tap to send again'};
 
 export function attachmentControls(form,{canUse,changed,clone,stream,canControlStream}) {
   const get=name=>hook(form,name);

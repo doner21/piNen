@@ -171,8 +171,8 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       ws.idle=setTimeout(drop,20000);
     }catch{discardSpare();}
   }
-  function saveDraft(s,needsRead){
-    if(!s||!draft.value||controls.streaming())return;
+  function saveDraft(s,needsRead,keepUpload=false){
+    if(!s||!draft.value||controls.streaming()&&!keepUpload)return;
     const prior=drafts.get(s.target);
     drafts.set(s.target,{identity:s.identity,text:draft.value,start:draft.selectionStart,end:draft.selectionEnd,
       direction:draft.selectionDirection,needsRead:needsRead||prior?.identity===s.identity&&prior.needsRead});
@@ -243,11 +243,19 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   const session=(target,row)=>({target,identity:identity(row),lines:[],queue:[],echo:[],failures:0,unsupported:0});
   const scope=()=>current&&active(current)&&live(current)&&!document.hidden?current:null;
   const files=document.createElement('section');files.className='window-files';log.after(files);
+  let savedDownload,downloadTimer,savedUpload,uploadTimer;
   const media=components.hasMedia?mediaView({...components,scope:()=>scope()?.lane,binding:()=>scope()?.tab,
+    receiveBlocked:()=>!!savedDownload&&!savedDownload.state.reason,
     room:()=>JSON.stringify(['window',current.target,current.lane.g]),position:()=>current.lines.length,
     visible:()=>!!scope(),access:()=>!!scope()&&!current.posting&&!transfer.status('up'),sendFrame,
     change:()=>{if(current&&!current.resetting){attachments.changed();drawFiles();}},
-    uploaded:()=>{attachments.finishStream();draft.value='';current.notice='';}
+    allowUpload:()=>!savedUpload,
+    uploadInterrupted:state=>showInterruptedUpload(current,state),
+    uploaded:({after,text})=>{
+      attachments.finishStream();
+      if(after===draftEdit&&draft.value===text){draft.value='';drafts.delete(current.target);}
+      current.uploadRoute=undefined;current.notice='';
+    }
   }):null;
   const transfer=media?.transfer;
   const sent=media&&sentCards({...components,scope:()=>scope()?.mode&2?current.lane:null,
@@ -325,6 +333,90 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(bottom||reveal)scroll.scrollTop=scroll.scrollHeight;
   }
   function clearFiles(){sent?.reset();media?.reset();files.item=undefined;files.replaceChildren();}
+  function dropUpload(){clearTimeout(uploadTimer);uploadTimer=undefined;savedUpload=undefined;}
+  document.addEventListener('pinen-access-ended',dropUpload,{once:true});
+  function sweepUpload(){
+    if(!savedUpload||savedUpload.state.interrupted)return;
+    savedUpload.state=transfer.sweepDiscoveryUpload(savedUpload.state);
+    clearTimeout(uploadTimer);uploadTimer=undefined;
+    if(!savedUpload.state.interrupted)uploadTimer=setTimeout(sweepUpload,Math.max(1,transfer.discoveryUploadMs(savedUpload.state)));
+  }
+  function parkUpload(s){
+    if(!s?.lane||!transfer)return;
+    const tab=s.uploadRoute?.tab??s.tab, state=transfer.detachDiscoveryUpload();
+    if(state){savedUpload={target:s.target,identity:s.identity,tab,state};sweepUpload();}
+    else if(savedUpload?.target===s.target)savedUpload.proof=undefined;
+  }
+  function showInterruptedUpload(s,state){
+    if(s!==scope())return;
+    s.uploadRoute=undefined;
+    if(state.committed){
+      attachments.finishStream();s.notice='Upload not confirmed. Check this chat before sending again.';
+    }else if(!attachments.restoreStream(state))s.notice='Upload interrupted. Choose the file again to send it.';
+    else s.notice='';
+    check();
+  }
+  function restoreUpload(s,stream,start){
+    const saved=savedUpload;
+    if(!saved||saved.target!==s.target||saved.proof===undefined||saved.proof>start||!active(s)||!listLive())return;
+    dropUpload();
+    if(saved.identity!==s.identity)return;
+    if(saved.state.interrupted||stream?.g!==saved.state.g||!(stream.mode&1)||!transfer.attachDiscoveryUpload(saved.state)){
+      showInterruptedUpload(s,saved.state.interrupted?saved.state:transfer.sweepDiscoveryUpload(saved.state,true));return;
+    }
+    s.uploadRoute={id:saved.state.id,tab:saved.tab,lane:s.lane};
+  }
+  function dropDownload(){clearTimeout(downloadTimer);downloadTimer=undefined;savedDownload=undefined;}
+  document.addEventListener('pinen-access-ended',dropDownload,{once:true});
+  function sweepDownload(){
+    if(!savedDownload)return;
+    savedDownload.state=transfer.sweepDiscoveryDownload(savedDownload.state);
+    clearTimeout(downloadTimer);downloadTimer=undefined;
+    if(!savedDownload.state.reason)downloadTimer=setTimeout(sweepDownload,Math.max(1,transfer.discoveryDownloadMs(savedDownload.state)));
+    else if(current)drawFiles();
+  }
+  function parkDownload(s){
+    if(!s?.lane||!transfer)return;
+    const state=transfer.detachDiscoveryDownload();if(!state)return;
+    // Receive is disabled in other chats while this document owns a
+    // resumable checkpoint. Only an expired/terminal record can be replaced.
+    const tab=s.downloadRoute?.id===state.id?s.downloadRoute.tab:s.tab;
+    savedDownload={target:s.target,identity:s.identity,tab,state};sweepDownload();
+  }
+  function restoreDownload(s,stream,start){
+    const saved=savedDownload;
+    // A confirmed inventory for this target must precede the complete
+    // history request. Ordinary polls in another chat cannot advance it.
+    if(!saved||saved.target!==s.target||saved.proof===undefined||saved.proof>start||!active(s)||!listLive())return;
+    if(saved.identity!==s.identity||stream?.g!==saved.state.g||!(stream.mode&2)){
+      dropDownload();drawFiles();return;
+    }
+    // A new offer supersedes an incomplete download, not a dispatched
+    // receipt. PC retains the previous exact-ID status beside its new offer.
+    if(stream.offer&&stream.offer.id!==saved.state.id&&!saved.state.committed){
+      dropDownload();drawFiles();return;
+    }
+    if(transfer.status('down')?.phase==='offered')transfer.withdrawOffer();
+    s.downloadRoute={id:saved.state.id,tab:saved.tab,lane:s.lane};
+    dropDownload();
+    if(!transfer.attachDiscoveryDownload(saved.state)){s.downloadRoute=undefined;return;}
+    if(!s.request)schedule(s);
+  }
+  function showDownloadOffer(s,stream){
+    const offer=stream?.offer, saved=savedDownload;
+    if(!offer){if(transfer?.status('down')?.phase==='offered')transfer.withdrawOffer();return;}
+    if(saved?.state.committed&&saved.target===s.target&&saved.identity===s.identity&&saved.state.g===stream.g)return;
+    const down=transfer.status('down');
+    if(down?.committed&&s.downloadRoute?.id===down.id){
+      // Keep the next offer off the previous receipt's lane. Do not cache
+      // its advertisement: publish only from a complete current read once
+      // the receipt is confirmed or has reached an honest unknown outcome.
+      if(down.id===offer.id||down.phase!=='unconfirmed')return;
+      transfer.dismiss('down',down.id);s.downloadRoute=undefined;
+      s.notice='Previous file receipt not confirmed. No new saved copy was created.';
+    }
+    transfer.frame(s.lane.ws,offer);
+  }
   // One bounded request at a time. Refresh the exact chat between chunks,
   // including a new one-use idle revision before publication. Never replay a POST.
   function sendFrame(lane,msg,direction){
@@ -341,6 +433,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   }
   async function exchange(s,lane,msg,direction,fresh){
     const start=performance.now(),cancel=msg.t==='media-cancel';
+    let answer;
     try{
       if(msg.t==='media-finish'||performance.now()-s.readAt>1950){
         do{await request(s,nextRead(s));}while(scope()===s&&s.partial);
@@ -348,12 +441,20 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       const x=transfer.status(direction);
       if(scope()!==s||lane!==s.lane||performance.now()-start>=4900||fresh&&!s.revision||
          !cancel&&(x?.id!==msg.id||!['sending','receiving'].includes(x.phase)))return;
-      const answer=await request(s,{target:s.target,tab:s.tab,direction,media:msg,...(fresh?{revision:s.revision}:{})});
+      if(!cancel&&!(direction==='down'?transfer.canSendDownload(msg.id):transfer.canSendUpload(msg.id)))return;
+      const savedRoute=direction==='down'?s.downloadRoute:s.uploadRoute;
+      const tab=savedRoute?.lane===lane&&savedRoute.id===msg.id?savedRoute.tab:s.tab;
+      answer=await request(s,{target:s.target,tab,direction,media:msg,...(fresh?{revision:s.revision}:{})});
       if(answer&&!cancel&&scope()===s&&s.lane===lane)transfer.frame(lane.ws,answer);
       else if(!answer&&direction==='down'&&scope()===s&&!cancel)transfer.interrupted(lane,msg);
     }finally{
+      if(!answer&&direction==='up'&&!cancel&&scope()===s&&s.lane===lane)transfer.interrupted(lane,msg);
       s.exchange=false;
-      if(scope()===s){check();schedule(s,!transfer.status(direction)&&(msg.t==='media-finish'||msg.t==='media-received'));}
+      if(scope()===s){
+        const x=transfer.status(direction);
+        const statusSettled=msg.t==='media-status'&&direction==='down'&&(!x||x.phase==='unconfirmed');
+        check();schedule(s,statusSettled||!x&&(msg.t==='media-finish'||msg.t==='media-received'));
+      }
     }
   }
   // A route belongs to this document, target and socket only. Nothing in
@@ -451,6 +552,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     clearTimeout(s.poll);
     const cancel=s.cancel;s.cancel=null;
     if(cancel&&cancel.lane===s.lane&&sendFrame(cancel.lane,cancel.msg,cancel.direction))return;
+    if(!s.partial&&!s.returning&&(transfer?.continueDiscoveryDownload()||transfer?.continueDiscoveryUpload()))return;
     const quick=s.busy||s.queue.length||s.fast>performance.now();
     // Count time spent reading toward the busy poll period. No overlap or idle speed-up.
     const gap=quick?Math.max(80,350-(s.readMs??0)):1800;
@@ -506,13 +608,14 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       notice:s.posting?unknown:s.notice,stopNotice:s.stopAsked?'Stop not confirmed. Check Pi.':s.stopNotice,
       intent:keepIntent?s.intent:null,reloadWork,
       incompatible:s.incompatible&&{target:s.incompatible.target,blocked:reloadWork,note:s.incompatible.note}};
+    parkDownload(s);parkUpload(s);
     current=undefined;
     clearTimeout(warning);clearTimeout(stopTimer);clearTimeout(s.poll);clearTimeout(s.expiry);
     s.request?.abort();disconnect(s);
     // Old DOM handlers can still hold the detached session. Make that
     // session inert and scrub its authority as well as rejecting callbacks.
     Object.assign(s,{request:null,deadline:0,revision:null,partial:null,known:null,lane:null,tab:null,one:null,
-      question:null,stopGrant:null,stopTicket:null,cancel:null,timing:null,sending:null,intent:null,queue:[],echo:[],rows:[]});
+      question:null,stopGrant:null,stopTicket:null,cancel:null,timing:null,sending:null,intent:null,queue:[],echo:[],rows:[],uploadRoute:null});
     log.inert=dock.inert=files.inert=true;
     draft.readOnly=false;updateButton.disabled=true;
     question?.reset();media?.suspend();clearFiles();controls.closeMenu();attachments.close();
@@ -573,6 +676,14 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         else if(!row&&!inconclusive?.(key))saved.needsRead=true;
       }
     }
+    for(const [saved,drop] of [[savedDownload,dropDownload],[savedUpload,dropUpload]])if(saved&&affected(saved.target)){
+      if(!confirmed||inconclusive?.(saved.target)||document.hidden)saved.proof=undefined;
+      else{
+        const match=lookup(saved.target);
+        if(!match||identity(match)!==saved.identity)drop();
+        else saved.proof??=performance.now();
+      }
+    }
     if(!dialog.open)return;
     const selection=current??parked,target=selection?.target,row=target&&lookup(target);
     if(!selection||!affected(target))return;
@@ -606,11 +717,11 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     return mode;
   }
   function capabilities(s,mask,stream,mode){
-    const offer=stream?.offer;
     if(s.lane?.g!==stream?.g||s.mode!==mode){
       if(!s.returning)s.key=null;
+      if(transfer?.status('up')){parkUpload(s);renew();}
       s.resetting=true;clearFiles();s.resetting=false;s.one=undefined;
-      s.mode=mode;s.tab=crypto.randomUUID();
+      s.mode=mode;s.tab=crypto.randomUUID();s.downloadRoute=s.uploadRoute=undefined;
       s.lane=mode?{g:stream.g,base:0,ws:{bufferedAmount:0}}:null;
       if(mode)transfer.frame(s.lane.ws,{t:'media-ready',g:stream.g,base:0,mode});
       drawFiles();
@@ -620,26 +731,27 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(mask)attachments.oneSnapshot(s,mask);
       else attachments.changed();
     }
-    if(offer)transfer.frame(s.lane.ws,offer);
-    else if(transfer?.status('down')?.phase==='offered')transfer.withdrawOffer();
   }
   function close(keep=false,pc,replaced=false,inventoryOnly=false){
     clearTimeout(warning);
     const selection=current??parked;
     if(replaced)drafts.delete(selection.target);
-    else saveDraft(selection,keep!==true);
+    else saveDraft(selection,keep!==true,keep===true);
     if(keep!==true){
       // A device/global denial also affects drafts saved by earlier Back
       // taps. A confirmed inventory change only affects the missing rows.
       for(const [key,saved] of drafts)if(inventoryOnly?key===selection?.target:!pc||device(key)===pc)saved.needsRead=true;
     }
-    if(keep===true)remember(current);
-    else if(pc){
+    if(keep===true){remember(current);parkDownload(current);parkUpload(current);}
+    else for(const [saved,drop] of [[savedDownload,dropDownload],[savedUpload,dropUpload]]){
+      if(saved&&(!pc||(inventoryOnly?saved.target===selection?.target:device(saved.target)===pc)))drop();
+    }
+    if(keep!==true&&pc){
       for(const key of new Set([...previews.keys(),...historyText.keys()])){
         if(device(key)===pc){forget(key);clearText(key);}
       }
       if(pc==='pc1'){discardSpare();tried=canWarm=false;}
-    }else {forget();clearText();discardSpare();tried=canWarm=false;}
+    }else if(keep!==true){forget();clearText();discardSpare();tried=canWarm=false;}
     log.inert=false;picker=parked=undefined;
     const old=current;current=undefined;question?.reset();
     if(old){old.intent=null;disconnect(old);clearTimeout(old.poll);clearTimeout(old.expiry);old.request?.abort();}
@@ -717,7 +829,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(draft.disabled)draft.disabled=false;
     if(draft.readOnly!==locked)draft.readOnly=locked;
     const disabled=!!(asking||picker||locked||editor.exchange||receiving()||error||editor.intent||
-      (chip?(!ready||!s.revision||s.request||s.queue.length||!controls.canSend()||controls.blocked()):
+      (chip?(!ready||!s.revision||s.request||s.queue.length||!controls.canSend()||controls.blocked()||controls.isStream()&&savedUpload):
         !draft.value||editor.queue.length>=16||!ready&&textBlocked(editor)));
     if(send.disabled!==disabled)send.disabled=disabled;
     labelSend(!!editor.intent);
@@ -965,6 +1077,8 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         if(follow){s.established=true;if(s.link)s.link.followMs=performance.now()-start;}
       }else{
       if(s.reading&&!input.page)components.marks?.step?.(log,'post');
+      if(input.direction==='down'&&packet.t==='media-received')transfer.receiptDispatched(packet.id);
+      if(input.direction==='up'&&packet.t==='media-finish'&&!transfer.finishDispatched(packet.id))return;
       const res=await sessionFetch('/newbot/window-chat'+route(s),{method:'POST',mode:'same-origin',credentials:'same-origin',
         cache:'no-store',redirect:'error',referrerPolicy:'origin',signal:controller.signal,
         headers:{'Content-Type':'application/json','X-Pinen-Window-Steps':'1','X-Pinen-Wide':'1',...(media?{'X-Pinen-Window-Features':'1','X-Pinen-Sent':'1'}:{}),
@@ -1196,6 +1310,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         if(!anchor&&preserve!==null)scroll.scrollTop=preserve;
         showQuestion(s,prompt);s.ready=true;s.returning=false;restoreDraft(s,true);restorePick();anchor?.(joined);
         if(view){check();placeView(view);}
+        restoreUpload(s,stream,start);
+        restoreDownload(s,stream,start);
+        showDownloadOffer(s,stream);
         // Only a fully applied logical snapshot (or exact unchanged) can
         // break an unsupported-read streak. A valid prefix cannot.
         return true;
@@ -1217,7 +1334,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     }
     if(!active(s)||s.request||!s.revision||!live(s))return;
     if(controls.isStream()){
-      s.notice='';if(!controls.startStream(draft.value))s.notice='Transfer not started.';check();return;
+      s.notice='';if(!controls.startStream(draft.value,draftEdit))s.notice='Transfer not started.';check();return;
     }
     const chip=controls.hasChip(),capsule=chip?controls.take():null;
     if(chip&&!capsule)return;
@@ -1258,13 +1375,16 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(parked?.target===target&&parked.queue?.length||current?.target===target&&current.queue.length)return 'queued';
     if(parked?.target===target||current?.target===target||dialog.open)return 'busy';
   }
-  return {check,close,suspend,inventory,retireReason,hasDraft:()=>drafts.size>0,opened:pc=>dialog.open&&(!pc||pc===device(current?.target??parked?.target)),open(target,label){
+  return {check,close,suspend,inventory,retireReason,hasDraft:()=>drafts.size>0,
+    hasParkedMedia:()=>!!(savedDownload||savedUpload),opened:pc=>dialog.open&&(!pc||pc===device(current?.target??parked?.target)),open(target,label){
     const row=lookup(target);
     if(current||parked||!row)return;
     const s=session(target,row);
     components.marks?.chat(log,send,()=>selected(s)&&!s.replaced&&!document.querySelector('dialog[open]:not(#bots-menu):not(#window-chat)'),
       ()=>!!active(s)&&live(s)&&s.ready&&!!s.revision&&!s.request&&!s.busy&&!s.sending&&!s.queue.length);
     current=s;identify(label);restoreDraft(s);check();dialog.showModal();
-    waiting(s);previewLast(s);void request(s,nextRead(s));
+    waiting(s);previewLast(s);
+    if([savedDownload,savedUpload].some(saved=>saved?.target===target&&saved.proof===undefined))renew();
+    void request(s,nextRead(s));
   }};
 }

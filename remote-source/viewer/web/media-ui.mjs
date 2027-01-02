@@ -47,7 +47,7 @@ export function transferCard({clone,action,remove}){
   retry.addEventListener('click',()=>{if(!retry.disabled)action();});
   cancel.addEventListener('click',()=>{if(!cancel.disabled)remove();});
   let countdown;
-  return {root,draw(x,live){
+  return {root,draw(x,live,receiveBlocked=false){
     clearTimeout(countdown);
     const offered=x.phase==='offered',unconfirmed=x.phase==='unconfirmed',failed=x.phase==='failed';
     fileLabel(name,x.name);
@@ -55,9 +55,12 @@ export function transferCard({clone,action,remove}){
     meta.textContent=offered?mediaBytes(x.size):`${Math.floor(100*x.at/x.size)}%`; 
     progress.max=x.size;progress.value=x.at;progress.hidden=offered||failed||unconfirmed;
     progress.setAttribute('aria-label',`Transfer ${x.name}`);
-    const status=x.reason==='storage'?'Download failed. Could not assemble the file on this device.':
+    const status=x.reason==='resume-expired'?'Offer expired. Ask for a fresh offer. Tap Receive again when it appears.':
+      x.reason==='resume-denied'?'Previous offer unavailable. Ask for a fresh offer. Tap Receive again when it appears.':
+      x.reason==='storage'?'Download failed. Could not assemble the file on this device.':
       x.reason==='denied'?'Download stopped. The file is no longer available.':
       x.reason==='timeout'?(x.committed?'Receipt not confirmed. Check before requesting another copy.':'Download stopped. Transfer timed out.'):
+      x.resuming&&['paused','receiving'].includes(x.phase)?'Resuming…':
       {sending:x.committed?'Confirming delivery…':'Uploading…',receiving:x.committed?'Confirming receipt…':'Receiving…',
       paused:'Transfer paused.',retry:'Transfer interrupted.',failed:'Transfer stopped.',unconfirmed:'Delivery not confirmed. Nothing was retried.'}[x.phase]??'';
     const mb=n=>(n/1e6).toFixed(2);
@@ -71,11 +74,12 @@ export function transferCard({clone,action,remove}){
         note.textContent=s?`Expires in ${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`:'Offer expired';
         if(s)countdown=setTimeout(()=>{if(root.isConnected)tick();},Math.max(1,ms-(s-1)*1000));
       }
-      tick();
+      if(receiveBlocked)note.textContent='Finish or cancel the paused download before receiving another file.';
+      else tick();
     }else note.textContent=x.reason==='offer-expired'?'Offer expired. Ask the bot to resend.':`${status} ${mb(x.at)} / ${mb(x.size)} MB`;
     const label=offered?'Receive':'Retry';
     retry.hidden=!(offered||x.canRetry||x.phase==='retry');
-    retry.disabled=!live||(!offered&&!x.canRetry);
+    retry.disabled=!live||(offered?receiveBlocked:!x.canRetry);
     if(retry.textContent!==label)retry.textContent=label;
     retry.setAttribute('aria-label',`${label} ${x.name}`);
     cancel.disabled=!live||x.committed&&!unconfirmed;
@@ -85,7 +89,7 @@ export function transferCard({clone,action,remove}){
 
 // Blob URLs belong to this live grant, persisted copies to one conversation.
 export function mediaView({clone,scope,binding,visible,access,change,uploaded,openImage,closeImage,
-  objectURL=URL,room,position=()=>0, ...timing}){
+  objectURL=URL,room,position=()=>0,receiveBlocked=()=>false, ...timing}){
   let sent,offer,book;
   const cards=new Map();
   const address=()=>transfer.available(2)&&visible()&&scope()?room?.():null;
@@ -200,7 +204,7 @@ export function mediaView({clone,scope,binding,visible,access,change,uploaded,op
       uploaded(value,line);
     },
     downloaded({id,name,blob,prefix}){
-      if(offer?.id!==id||blob.size>MEDIA_BYTES)return;
+      if(offer?.id!==id||cards.has(id)||blob.size>MEDIA_BYTES)return;
       const target=address();if(!target)return;
       const row={...offer,name,blob,at:Date.now(),saving:true};
       insert(row,prefix);
@@ -284,14 +288,14 @@ export function mediaView({clone,scope,binding,visible,access,change,uploaded,op
         if(!node.mediaCard){
           node.mediaCard=transferCard({clone,action(){
             if(!active())return;
-            if(transfer.status('down')?.phase==='offered')transfer.accept(row.id);
+            if(transfer.status('down')?.phase==='offered'){if(!receiveBlocked())transfer.accept(row.id);}
             else transfer.retry('down',row.id);
           },remove(){
             if(active()&&!transfer.dismiss('down',row.id))transfer.cancel('down',row.id);
           }});
           root.append(node.mediaCard.root);
         }
-        node.mediaCard.draw(down,live(2));
+        node.mediaCard.draw(down,live(2),receiveBlocked());
       }
     },
   };
