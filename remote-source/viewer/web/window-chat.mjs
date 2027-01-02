@@ -58,6 +58,18 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   const note=footer.querySelector('.pr-feedback');note.dataset.pr='window-note';
   const log=hook(scroll,'thread'),draft=hook(form,'draft'),send=hook(form,'send');
   send.dataset.pr='window-send';log.classList.add('window');
+  const sendIcon=send.querySelector('.send-glyph'),waitingLabel=document.createElement('span');
+  waitingLabel.textContent='Sending…';waitingLabel.hidden=true;
+  waitingLabel.setAttribute('aria-hidden','true');send.append(waitingLabel);
+  function labelSend(waiting){
+    if(waitingLabel.hidden===!waiting)return;
+    waitingLabel.hidden=!waiting;
+    send.setAttribute('aria-label',waiting?'Sending…':'Send message');
+    if(sendIcon)sendIcon.style.display=waiting?'none':'';
+    send.style.width=waiting?'max-content':'';
+    send.style.justifySelf=waiting?'end':'';
+    send.style.paddingInline=waiting?'12px':'';
+  }
   const stopButton=document.createElement('button');
   stopButton.type='button';stopButton.className='pr-button';stopButton.textContent='Stop';stopButton.hidden=true;
   const resumeQueue=document.createElement('button');
@@ -90,7 +102,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     progress(false);components.clearLocal();dot.className='dot offline';
     identify('');state.textContent=note.textContent=earlier.textContent='';log.replaceChildren();
   }
-  let current,parked,warning;
+  let current,parked,warning,draftEdit=0;
   // Single document only. Keep complete display projections, not sessions,
   // connections, revisions, questions, pending input or transfer grants.
   const previews=new Map(),drafts=new Map();
@@ -117,7 +129,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(!lines.length)return;
     historyText.delete(s.target);
     if(historyText.size>=64)historyText.delete(historyText.keys().next().value);
-    historyText.set(s.target,{lines,earlier:s.earlier||lines.length<s.lines.length});
+    historyText.set(s.target,{identity:s.identity,lines,earlier:s.earlier||lines.length<s.lines.length});
   }
   // Capture the live viewport, not a position from the moment we hid.
   // A reader may scroll the inert transcript while a fresh read is pending.
@@ -159,11 +171,19 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       ws.idle=setTimeout(drop,20000);
     }catch{discardSpare();}
   }
-  function saveDraft(s){
-    if(!s||!s.ready&&!s.incompatible||!selected(s)||s.replaced||s.posting||picker||controls.streaming())return;
+  function saveDraft(s,needsRead){
+    if(!s||!draft.value||controls.streaming())return;
+    const prior=drafts.get(s.target);
+    drafts.set(s.target,{identity:s.identity,text:draft.value,start:draft.selectionStart,end:draft.selectionEnd,
+      direction:draft.selectionDirection,needsRead:needsRead||prior?.identity===s.identity&&prior.needsRead});
+  }
+  function restoreDraft(s,authorized=false){
+    const saved=drafts.get(s.target);
+    if(!saved)return;
+    if(saved.identity!==s.identity){drafts.delete(s.target);return;}
+    if(saved.needsRead&&!authorized)return;
     drafts.delete(s.target);
-    if(!draft.value)return;
-    drafts.set(s.target,{text:draft.value,start:draft.selectionStart,end:draft.selectionEnd});
+    if(!draft.value){draft.value=saved.text;draft.setSelectionRange(saved.start,saved.end,saved.direction);}
   }
   function forget(target){
     for(const [key,p] of previews)if(!target||target===key){clearTimeout(p.timer);previews.delete(key);}
@@ -186,12 +206,11 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(!s?.ready||!live(s)||s.partial||s.replaced||s.posting)return;
     forget(s.target);
     if(previews.size>=4)forget(previews.keys().next().value);
-    const p={target:s.target,deadline:s.deadline,lines:s.lines,earlier:s.earlier,steps:s.steps,known:s.known};
+    const p={target:s.target,identity:s.identity,deadline:s.deadline,lines:s.lines,earlier:s.earlier,steps:s.steps,known:s.known};
     previews.set(p.target,p);
     p.timer=setTimeout(()=>{
       if(current?.previewing&&current.target===p.target){
         current.previewing=false;current.key=null;log.replaceChildren();
-        if(!current.incompatible)draft.value='';
       }
       forget(p.target);
     },Math.max(0,Math.ceil(p.deadline-performance.now())));
@@ -199,9 +218,9 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
   function previewLast(s){
     const p=previews.get(s.target);
     if(s.ready||s.previewing)return;
-    if(!p||s.target!==p.target||p.deadline<=performance.now()){
+    if(!p||s.identity!==p.identity||p.deadline<=performance.now()){
       const saved=historyText.get(s.target);
-      if(saved&&listLive()&&lookup(s.target)){
+      if(saved?.identity===s.identity&&listLive()&&lookup(s.target)){
         s.textOnly=s.previewing=true;log.inert=true;
         render(s,saved.lines,saved.earlier);
       }
@@ -356,7 +375,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(e.code!==4001)return lost();
       // Legacy hosts expose only one subscription. Wait for interaction
       // instead of starting a reconnect fight between unattended tabs.
-      s.replaced=s.catching=true;s.revision=null;clearTimeout(s.poll);clearTimeout(s.expiry);
+      s.replaced=s.catching=true;s.intent=s.revision=null;clearTimeout(s.poll);clearTimeout(s.expiry);
       disconnect(s);question?.reset();progress(false);dot.className='dot offline';
       state.textContent='Paused';check();
     };
@@ -469,9 +488,10 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     else if(p.file)s.notice='This window no longer accepts that attachment.';
     check();
   }
-  function suspend(){
+  function suspend(keepIntent=false){
     forget();discardSpare();tried=canWarm=false;
-    const s=current;if(!s)return;
+    const s=current;
+    if(!s){if(parked&&!keepIntent){parked.intent=null;check();}return;}
     const view=viewport(s.rows);
     const reloadWork=!!(s.reloadWork||localReloadWork(s)||s.incompatible?.blocked);
     if(picker&&picker.target===s.target&&!s.posting){picker.interrupted=true;picker.token=null;}
@@ -481,19 +501,20 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     // a page cursor. A possibly submitted item can only be checked by ID.
     parked={target:s.target,identity:s.identity,key:s.key,rows:s.rows,lines:s.lines,earlier:s.earlier,steps:s.steps,
       known:(s.ready||s.returning)&&opaque(s.known)&&s.known!==newest?s.known:undefined,
-      queue:s.queue.map(({id,text,role,expires})=>({id,text,role,expires})),
+      queue:s.queue.map(({id,text,role,expires,edit})=>({id,text,role,expires,edit})),
       echo:[...s.echo.map(item=>({...item})),...(s.sending?[{...s.sending,check:true}]:[])].slice(-16),
       notice:s.posting?unknown:s.notice,stopNotice:s.stopAsked?'Stop not confirmed. Check Pi.':s.stopNotice,
-      reloadWork,incompatible:s.incompatible&&{target:s.incompatible.target,blocked:reloadWork,note:s.incompatible.note}};
+      intent:keepIntent?s.intent:null,reloadWork,
+      incompatible:s.incompatible&&{target:s.incompatible.target,blocked:reloadWork,note:s.incompatible.note}};
     current=undefined;
     clearTimeout(warning);clearTimeout(stopTimer);clearTimeout(s.poll);clearTimeout(s.expiry);
     s.request?.abort();disconnect(s);
     // Old DOM handlers can still hold the detached session. Make that
     // session inert and scrub its authority as well as rejecting callbacks.
     Object.assign(s,{request:null,deadline:0,revision:null,partial:null,known:null,lane:null,tab:null,one:null,
-      question:null,stopGrant:null,stopTicket:null,cancel:null,timing:null,sending:null,queue:[],echo:[],rows:[]});
+      question:null,stopGrant:null,stopTicket:null,cancel:null,timing:null,sending:null,intent:null,queue:[],echo:[],rows:[]});
     log.inert=dock.inert=files.inert=true;
-    draft.readOnly=false;draft.disabled=send.disabled=true;updateButton.disabled=true;
+    draft.readOnly=false;updateButton.disabled=true;
     question?.reset();media?.suspend();clearFiles();controls.closeMenu();attachments.close();
     progress(false);dot.className='dot offline';state.textContent=note.textContent=earlier.textContent='';
     check();placeView(view);
@@ -543,16 +564,22 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(canWarm)prepare();else discardSpare();
       if(document.hidden)tried=false;
     }
-    if(confirmed)for(const key of [...previews.keys(),...drafts.keys()])if(affected(key)&&!lookup(key)&&!inconclusive?.(key)){
-      forget(key);drafts.delete(key);
+    if(confirmed){
+      for(const key of previews.keys())if(affected(key)&&!lookup(key)&&!inconclusive?.(key))forget(key);
+      for(const [key,saved] of drafts){
+        if(!affected(key))continue;
+        const row=lookup(key);
+        if(row&&saved.identity!==identity(row))drafts.delete(key);
+        else if(!row&&!inconclusive?.(key))saved.needsRead=true;
+      }
     }
     if(!dialog.open)return;
     const selection=current??parked,target=selection?.target,row=target&&lookup(target);
     if(!selection||!affected(target))return;
-    if(confirmed&&!inconclusive?.(target)&&(!row||selection.identity!==identity(row)))return close(false,pc);
+    if(confirmed&&!inconclusive?.(target)&&(!row||selection.identity!==identity(row)))return close(false,pc,!!row,true);
     if(document.hidden)return;
     if(!row||inconclusive?.(target)){
-      if(current?.returning)suspend();
+      if(current?.returning)suspend(true);
       else if(current)reconnect(current);
       return;
     }
@@ -563,7 +590,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       if(s.incompatible){
         // Keep the stopped-read/manual update state, but only after a
         // fresh exact inventory. Its previous asynchronous probe is dead.
-        draft.disabled=false;drafts.delete(target);paintIncompatible(s);check();
+        paintIncompatible(s);check();
         if(!s.incompatible.target)void probeChatUpdate(s,s.incompatible);
       }else void request(s,nextRead(s));
     }else if(current&&!current.incompatible&&!current.request&&!current.exchange&&(current.failures||current.queue.length&&!current.queuePaused&&row.state==='idle')){
@@ -596,26 +623,37 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     if(offer)transfer.frame(s.lane.ws,offer);
     else if(transfer?.status('down')?.phase==='offered')transfer.withdrawOffer();
   }
-  function close(keep=false,pc){
+  function close(keep=false,pc,replaced=false,inventoryOnly=false){
     clearTimeout(warning);
-    if(keep===true){remember(current);saveDraft(current);}
+    const selection=current??parked;
+    if(replaced)drafts.delete(selection.target);
+    else saveDraft(selection,keep!==true);
+    if(keep!==true){
+      // A device/global denial also affects drafts saved by earlier Back
+      // taps. A confirmed inventory change only affects the missing rows.
+      for(const [key,saved] of drafts)if(inventoryOnly?key===selection?.target:!pc||device(key)===pc)saved.needsRead=true;
+    }
+    if(keep===true)remember(current);
     else if(pc){
-      for(const key of new Set([...previews.keys(),...drafts.keys(),...historyText.keys()])){
-        if(device(key)===pc){forget(key);drafts.delete(key);clearText(key);}
+      for(const key of new Set([...previews.keys(),...historyText.keys()])){
+        if(device(key)===pc){forget(key);clearText(key);}
       }
       if(pc==='pc1'){discardSpare();tried=canWarm=false;}
-    }else {forget();drafts.clear();clearText();discardSpare();tried=canWarm=false;}
+    }else {forget();clearText();discardSpare();tried=canWarm=false;}
     log.inert=false;picker=parked=undefined;
     const old=current;current=undefined;question?.reset();
-    if(old){disconnect(old);clearTimeout(old.poll);clearTimeout(old.expiry);old.request?.abort();}
+    if(old){old.intent=null;disconnect(old);clearTimeout(old.poll);clearTimeout(old.expiry);old.request?.abort();}
     clearFiles();controls.closeMenu();attachments.close();
     for(const input of dialog.querySelectorAll('input[type=file]'))input.value='';
     draft.value='';draft.readOnly=false;draft.disabled=send.disabled=true;
-    resetView();
+    labelSend(false);resetView();
     if(dialog.open)dialog.close();
     if(keep===true&&old?.established&&lookup(old.target)?.push){tried=false;prepare();}
   }
-  function active(s){return selected(s)&&!s.replaced&&lookup(s.target);}
+  function active(s){
+    const row=selected(s)&&!s.replaced&&lookup(s.target);
+    return row&&s.identity===identity(row)?row:null;
+  }
   const live=s=>!s.catching&&s.deadline>performance.now();
   function clearStop(s){
     s.stopGrant=null;s.stopAsked=false;s.stopTicket=null;s.stopNotice='';s.stopProbeAt=0;
@@ -657,8 +695,11 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     s.stopNotice=ticket.idle?(outcome==='unknown'?'Pi is idle; Stop was not confirmed.':'Pi is idle.'):
       outcome==='requested'?'Stop requested. Waiting for Pi.':outcome==='refused'?'That turn can no longer be stopped.':'Stop not confirmed. Check Pi.';
   }
+  const composeReady=(s,row)=>!!(s?.ready&&!s.returning&&!s.partial&&!s.failedHistory&&row&&live(s));
+  const textBlocked=s=>!!(s.incompatible||s.replaced||s.question||question?.busy()||picker||s.exchange||
+    receiving()||controls.streaming()||controls.hasChip()||controls.blocked());
   function check(){
-    const s=current;
+    const s=current,editor=s??parked;
     const asking=!!question?.busy()&&!s?.incompatible;
     if(form.hidden!==asking)form.hidden=asking;
     dock.inert=!!parked||!!s?.catching||!!s?.request||!!s?.exchange;
@@ -667,20 +708,26 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     const row=active(s);
     resumeQueue.hidden=!(s?.queuePaused&&s.queue.length&&row&&!s.returning);
     resumeQueue.disabled=!row||s.busy||!live(s)||!s.revision||!stopFree(s);
-    if(!s)return;
-    if(s.returning&&!s.incompatible){send.disabled=draft.disabled=true;return;}
-    if(!row||!live(s))s.revision=null;
-    const chip=controls.hasChip();
+    if(!editor)return;
+    if(editor.intent&&editor.intent!==draft.value)editor.intent=null;
+    if(s&&(!row||!live(s)))s.revision=null;
+    const ready=composeReady(s,row),chip=controls.hasChip();
     const error=draft.value&&!literal(draft.value);
-    const locked=!s.incompatible&&(!!s.posting&&!s.sending||controls.streaming());
+    const locked=!!(s&&!s.incompatible&&(s.posting&&!s.sending||controls.streaming()));
+    if(draft.disabled)draft.disabled=false;
     if(draft.readOnly!==locked)draft.readOnly=locked;
-    const disabled=!!(asking||picker||locked||s.exchange||receiving()||error||!s.ready||!row||!live(s)||
-      (chip?(!s.revision||s.request||s.queue.length||!controls.canSend()||controls.blocked()):!draft.value||s.queue.length>=16));
+    const disabled=!!(asking||picker||locked||editor.exchange||receiving()||error||editor.intent||
+      (chip?(!ready||!s.revision||s.request||s.queue.length||!controls.canSend()||controls.blocked()):
+        !draft.value||editor.queue.length>=16||!ready&&textBlocked(editor)));
     if(send.disabled!==disabled)send.disabled=disabled;
-    if(!s.reading||chip||!s.ready||s.controlsUpdated)controls.draw();
-    s.controlsUpdated=false;
-    const message=error?'Use plain text up to 32,768 bytes. Commands aren’t supported.':s.stopNotice||s.notice||
-      (s.queue.length>=16?'Queue full. Wait for Pi.':chip&&!s.revision&&!s.request&&!controls.streaming()?'Attachments need an idle window.':'');
+    labelSend(!!editor.intent);
+    if(s&&!s.returning){
+      if(!s.reading||chip||!s.ready||s.controlsUpdated)controls.draw();
+      s.controlsUpdated=false;
+    }
+    const message=editor.intent?'Sending…':error?'Use plain text up to 32,768 bytes. Commands aren’t supported.':
+      (s&&(!s.returning||s.incompatible)&&(s.stopNotice||s.notice))||(editor.queue.length>=16?'Queue full. Wait for Pi.':
+        chip&&!s?.revision&&!s?.request&&!controls.streaming()?'Attachments need an idle window.':'');
     if(note.textContent!==message)note.textContent=message;
   }
   function projected(p,lines){
@@ -804,17 +851,23 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
       s.notice='Queue expired. Check the draft.';
     }
   }
+  const textItem=text=>({id:crypto.randomUUID(),text,role:'user',expires:performance.now()+600000,edit:draftEdit});
   function drain(s,tap){
-    if(!active(s)||s.incompatible||s.request||s.exchange||s.queuePaused||!s.queue.length||s.sending||s.partial||s.question||controls.streaming())return false;
+    const row=active(s);
+    if(!row||s.incompatible||s.request||s.exchange||s.queuePaused||s.sending||s.partial||s.question||controls.streaming())return false;
     const queued=s.queue.length;expireQueue(s);if(s.queue.length!==queued)render(s);
-    if(!s.queue.length||!s.revision||!live(s))return false;
+    const promote=!s.queue.length&&s.intent===draft.value&&literal(draft.value)&&composeReady(s,row)&&!textBlocked(s);
+    if((!s.queue.length&&!promote)||!s.revision||!live(s))return false;
     // Never submit a queued live text on the last sliver of a lease. The
     // ordinary follow timer obtains a new idle revision before dequeue.
     if(s.link?.ready&&s.deadline-performance.now()<2000)return false;
-    if((!s.link?.ready&&active(s).state!=='idle')||s.deadline-performance.now()<250){
+    if((!s.link?.ready&&row.state!=='idle')||s.deadline-performance.now()<250){
       if(!(s.renewAt>performance.now())){s.renewAt=performance.now()+1500;renew();}
       return false;
     }
+    // Until this very dequeue the tap is not a queued item: a hide, edit
+    // or close must never carry it forward as work to resume.
+    if(promote){s.queue.push(textItem(s.intent));s.intent=null;draft.value='';s.notice='';}
     const item=s.sending=s.queue.shift();item.before=s.lines.filter(x=>x.role==='user'&&x.text===item.text).length;
     // Start the admitted write before layout. The echo is still drawn in
     // this same task, before any response can run.
@@ -871,10 +924,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     disconnect(s);progress(false);dot.className='dot offline';
     // Never install the rejected snapshot or clear local media, question,
     // Stop/receipt state or text. Copy remains possible; writes stay fenced.
-    const saved=drafts.get(s.target);
-    if(!draft.value&&saved){draft.value=saved.text;draft.setSelectionRange(saved.start,saved.end);}
-    if(saved)drafts.delete(s.target);
-    draft.disabled=false;earlier.textContent='';paintIncompatible(s);
+    s.intent=null;earlier.textContent='';paintIncompatible(s);
     void probeChatUpdate(s,s.incompatible);
   }
   async function request(s,input){
@@ -927,6 +977,13 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         return;
       }
       if(res.status===403||res.status===401){
+        const item=s.sending;
+        // Only the same explicitly denied HTTP text write can become a
+        // draft. A newer edit (even a clear) wins; unknown writes stay echoes.
+        if(posting&&!input.attachment&&s.request===controller&&item?.id===input.id&&item.text===input.text&&
+           item.edit===draftEdit&&!draft.value&&!drafts.has(s.target)){
+          drafts.set(s.target,{identity:s.identity,text:item.text,start:item.text.length,end:item.text.length,direction:'none',needsRead:true});
+        }
         const pc=device(s.target);
         return close(false,res.status===403&&(route(s)||res.headers.get('X-Pinen-Device-Denied')===pc)?pc:undefined);
       }
@@ -1130,29 +1187,28 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
         const caption=prompt?'Answer the question below':states[x.state];
         if(state.textContent!==caption)state.textContent=caption;
         if(s.notice===skew)s.notice='';
-        s.revision=x.revision;if(draft.disabled)draft.disabled=false;
-        // A return can be the first complete read since Back and reopen.
-        if(drafts.has(s.target)){
-          const saved=drafts.get(s.target);drafts.delete(s.target);
-          if(!draft.value){draft.value=saved.text;draft.setSelectionRange(saved.start,saved.end);}
-        }
+        s.revision=x.revision;
         if(view){expireQueue(s);s.queuePaused=!!s.queue.length;s.reloadWork=false;}
         if(lines&&JSON.stringify(lines)!==JSON.stringify(s.lines))s.echo=s.echo.filter(item=>item.status||item.check);
         render(s,lines,x.earlier,view);
         if(lines)s.known=x.snapshot;
         retainText(s);
         if(!anchor&&preserve!==null)scroll.scrollTop=preserve;
-        showQuestion(s,prompt);s.ready=true;s.returning=false;restorePick();anchor?.(joined);
+        showQuestion(s,prompt);s.ready=true;s.returning=false;restoreDraft(s,true);restorePick();anchor?.(joined);
         if(view){check();placeView(view);}
         // Only a fully applied logical snapshot (or exact unchanged) can
         // break an unsupported-read streak. A valid prefix cannot.
         return true;
   }
-  send.addEventListener('click',()=>{
-    check();const s=current;
-    if(!selected(s)||send.disabled)return;
+  send.addEventListener('click',e=>{
+    check();const s=current,editor=s??parked;
+    if(!editor||!dialog.open||document.hidden||send.disabled)return;
+    if(!composeReady(s,active(s))){
+      if(e.isTrusted&&!textBlocked(editor)&&literal(draft.value)){editor.intent=draft.value;check();}
+      return;
+    }
     if(!controls.hasChip()){
-      const item={id:crypto.randomUUID(),text:draft.value,role:'user',expires:performance.now()+600000};
+      const item=textItem(draft.value);
       if(!s.busy&&!s.queue.length&&!s.sending&&s.link?.ready)taps.set(item,screenMark(s.link.ws));
       s.queue.push(item);
       draft.value='';s.notice='';
@@ -1179,10 +1235,20 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     reconnect(s);
   }
   window.addEventListener('focus',resumeLegacy);
+  window.addEventListener('pagehide',()=>{
+    // Release editor focus only on document departure, including if a
+    // preceding visibility change already parked this chat.
+    if(dialog.open&&document.activeElement===draft)draft.blur();
+  },true);
   dialog.addEventListener('pointerdown',resumeLegacy,true);
   dialog.addEventListener('keydown',resumeLegacy,true);
   draft.addEventListener('focus',resumeLegacy);
-  draft.addEventListener('input',()=>{resumeLegacy();if(current)current.notice='';check();});
+  draft.addEventListener('input',()=>{
+    draftEdit++;
+    const editor=current??parked;
+    if(editor){editor.intent=null;editor.notice='';drafts.delete(editor.target);}
+    resumeLegacy();check();
+  });
   function backToBots(){components.marks?.list();close(true);}
   back.addEventListener('click',backToBots);
   dialog.addEventListener('cancel',e=>{e.preventDefault();backToBots();});
@@ -1198,7 +1264,7 @@ export function windowChat(lookup,components,renew=()=>{},glyph){
     const s=session(target,row);
     components.marks?.chat(log,send,()=>selected(s)&&!s.replaced&&!document.querySelector('dialog[open]:not(#bots-menu):not(#window-chat)'),
       ()=>!!active(s)&&live(s)&&s.ready&&!!s.revision&&!s.request&&!s.busy&&!s.sending&&!s.queue.length);
-    identify(label);dialog.showModal();
-    current=s;waiting(current);previewLast(current);void request(current,nextRead(current));
+    current=s;identify(label);restoreDraft(s);check();dialog.showModal();
+    waiting(s);previewLast(s);void request(s,nextRead(s));
   }};
 }
