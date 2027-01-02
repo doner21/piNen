@@ -2,12 +2,32 @@ import {createHash,randomUUID} from 'node:crypto';
 import {constants,closeSync,fsyncSync,fstatSync,linkSync,lstatSync,mkdirSync,openSync,realpathSync,unlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {mediaProject} from './media-project.mjs';
+import {mediaLabel} from './media-limits.mjs';
 import {exact} from './protocol.mjs';
 import {noteText} from './peer-wire.mjs';
 import {sensitivePathPart} from './redact.mjs';
 
 export const handoffNote='Prepared PNG handoff for Donald.';
-export const peerFileName=x=>typeof x==='string'&&/^[a-z][a-z0-9_-]{0,39}\.png$/i.test(x)&&noteText(x)&&!sensitivePathPart(x);
+export const peerFileNameMax=160;
+const legacyName=/^[a-z][a-z0-9_-]{0,39}\.png$/i;
+const control=/[\p{C}\u2028\u2029]/u;
+const invalidLeaf=/[\/\\:*?"<>|]/u;
+const device=/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$|clock\$)$/i;
+// Inspect a compatibility-folded spelling as well, but never use it to open
+// a file. A mark, descriptor and read must all use the exact original string.
+export function peerFileNameIssue(name){
+ if(typeof name!=='string'||!name)return 'file-name';
+ if(name.length>peerFileNameMax)return 'file-name-length';
+ const folded=name.normalize('NFKC');
+ if(control.test(name)||control.test(folded))return 'file-name-control';
+ if(invalidLeaf.test(name)||invalidLeaf.test(folded))return 'file-name-path';
+ if(name!==name.trim()||folded!==folded.trim())return 'file-name-space';
+ if(folded.startsWith('.'))return 'file-name-hidden';
+ if(device.test(folded.split('.',1)[0].trimEnd()))return 'file-name-device';
+ if(!name.toLowerCase().endsWith('.png'))return 'file-name-png';
+ if(mediaLabel(name)!==name||!noteText(name)||sensitivePathPart(name)||sensitivePathPart(folded))return 'file-name-safety';
+}
+export const peerFileName=name=>peerFileNameIssue(name)===undefined;
 export const peerFile=x=>exact(x,['name','size','digest'])&&peerFileName(x.name)&&Number.isSafeInteger(x.size)&&x.size>=57&&x.size<=8_000_000&&typeof x.digest==='string'&&/^[0-9a-f]{64}$/.test(x.digest);
 // A hold echoes the caller's original spelling; the Publisher binds and
 // delivers the canonical seat. Compare everything else unchanged.
@@ -38,9 +58,10 @@ function png(bytes){
 // running this operation. The target always gets a new file, never a replace.
 export function receivePreparedPng({source,root,file,live}){
  if(source===root||!peerFile(file)||typeof live!=='function')return null;
- // The existing phone label screen is intentionally stricter on long,
- // hyphenated titles. Keep the original when a short safe label fits.
- const name=file.name.length<=26?'Peer-'+file.name:`Peer-image-${randomUUID().slice(0,8)}.png`;
+ // Keep the legacy short label, but use the established safe short alias
+ // for expanded source names as well as long ones. The source name is not
+ // interpolated into the recipient's prompt or handset offer in those cases.
+ const name=file.name.length<=26&&legacyName.test(file.name)?'Peer-'+file.name:`Peer-image-${randomUUID().slice(0,8)}.png`;
  const relative='remote-outbox/'+name;
  const dir=join(root,'remote-outbox'),final=join(dir,name);
  let rootPin,dirPin,temp,pin,out,fd;

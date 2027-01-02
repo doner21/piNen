@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {peerWork} from './peer-work.mjs';
-import {receivePreparedPng,peerFile,peerFileName,handoffNote,heldRoute} from './peer-file.mjs';
+import {receivePreparedPng,peerFile,peerFileNameIssue,peerFileNameMax,handoffNote,heldRoute} from './peer-file.mjs';
 import {hostBinding} from './peer-binding.mjs';
 import {createRequire} from 'node:module';
 import {writeFileSync} from 'node:fs';
@@ -183,7 +183,19 @@ function result(outcome,reason,input,suggestion,nameMiss=false){
         break;
       }
       case 'peer-text':why='The safety check rejected the note. Use plain prose without credentials, private identifiers or paths. Curly quotes are allowed.';break;
-      case 'file':why='Use a marked, non-secret PNG of up to 8 MB from your own outbox, and a bot on pc1.';break;
+      case 'file-name':why='Give the exact PNG filename from your outbox.';break;
+      case 'file-name-length':why=`Use a PNG filename of at most ${peerFileNameMax} characters.`;break;
+      case 'file-name-control':why='Remove control characters and line separators from the PNG filename.';break;
+      case 'file-name-path':why='Use only the PNG filename, without path separators or Windows-invalid characters such as a colon.';break;
+      case 'file-name-space':why='Remove spaces at the beginning or end of the PNG filename.';break;
+      case 'file-name-hidden':why='Use a non-hidden PNG filename that does not start with a dot.';break;
+      case 'file-name-device':why='Choose a PNG filename that is not a reserved Windows device name.';break;
+      case 'file-name-png':why='The filename must end in .png.';break;
+      case 'file-name-safety':why='The PNG filename did not pass the non-secret safety check. Use a plain, non-sensitive name.';break;
+      case 'file-pc':why='Prepared PNG handoff works only between bots on PC1.';break;
+      case 'file-mark':why='Mark that exact non-secret PNG in your own outbox with prepare_phone_file before handoff.';break;
+      case 'file-size':why='The marked PNG must be 57 bytes to 8 MB.';break;
+      case 'file':why='Could not verify the prepared PNG or the handoff tool.';break;
       case 'file-peer-old':why='The destination did not collect the file. A plain note may have arrived.';break;
       case 'file-note':why='Use peer_send_file for a prepared PNG file handoff.';break;
       case 'turn':why='Another message is still being checked.';break;
@@ -343,7 +355,7 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
   try{
     const parameters={type:'object',additionalProperties:false,required:['text'],properties:{bot:{type:'string'},pc:{type:'string'},text:{type:'string'},replyTo:{type:'string',enum:['sender'],description:'Reply to the verified sender of the active PC1 bot note. Omit bot and pc.'},
       ...(auth.pc==='pc1'?{reportBack:{type:'boolean',enum:[true],description:'Set true on a named PC1 send only if your owner asks you to tell them what the recipient says. Local follow-up; not sent to the recipient.'}}:{})}};
-    const fileParameters={type:'object',additionalProperties:false,required:['bot','pc','name'],properties:{bot:{type:'string'},pc:{type:'string',enum:['pc1']},name:{type:'string',maxLength:44}}};
+    const fileParameters={type:'object',additionalProperties:false,required:['bot','pc','name'],properties:{bot:{type:'string'},pc:{type:'string',enum:['pc1']},name:{type:'string',maxLength:peerFileNameMax}}};
     guard.allows=peerWork({pi,manager,guard,root:row.cwd,messageParameters:parameters,fileParameters,
       preparing:()=>current()&&!!turn()&&!prompts(),watch:()=>chat.watch?.(),
       live:()=>!!teammate&&guard.note===teammate&&current()&&admittedWatch===chat.watch?.()&&!!turn()&&!prompts()});
@@ -360,11 +372,19 @@ export function peerWindow({pi,ctx,chat,row,selected,state,turn,prompts,guard}){
         if(report&&(transfer||origin||auth.pc!=='pc1'||args.reportBack!==true||typeof args.pc!=='string'||args.pc.toLowerCase()!=='pc1'||ownerTurn?.value!==n||!n))return result('refused','report-back');
         if(!replies&&(!exact(args,['bot','pc',transfer?'name':'text',...(report?['reportBack']:[])])||typeof args.pc!=='string'))return result('refused','address');
         if(replies&&!scope)return result('refused','reply');
-        const path=transfer&&peerFileName(args.name)?`remote-outbox/${args.name}`:undefined;
-        const prepared=path?guard.prepared?.(path):undefined;
-        const file=prepared?{name:args.name,size:prepared.size,digest:prepared.digest}:undefined;
-        if(transfer&&(auth.pc!=='pc1'||args.pc!=='pc1'||!peerFile(file)||pi.getAllTools().filter(t=>t.name===tool).length!==1||
-          pi.getAllTools().find(t=>t.name===tool)?.parameters!==fileParameters))return result('refused','file');
+        let path,prepared,file;
+        if(transfer){
+          if(auth.pc!=='pc1'||args.pc!=='pc1')return result('refused','file-pc');
+          const issue=peerFileNameIssue(args.name);
+          if(issue)return result('refused',issue);
+          path=`remote-outbox/${args.name}`;
+          prepared=guard.prepared?.(path);
+          if(!prepared)return result('refused','file-mark');
+          if(prepared.size<57||prepared.size>8_000_000)return result('refused','file-size');
+          file={name:args.name,size:prepared.size,digest:prepared.digest};
+          if(!peerFile(file)||pi.getAllTools().filter(t=>t.name===tool).length!==1||
+            pi.getAllTools().find(t=>t.name===tool)?.parameters!==fileParameters)return result('refused','file');
+        }
         const pc=replies?scope.to.pc:args.pc.toLowerCase(),bot=replies?scope.to.bot.name:peerNameInput(args.bot);
         // An existing caller may address the verified sender by its exact label.
         // Pin that too; a different named send is not silently turned into a reply.
